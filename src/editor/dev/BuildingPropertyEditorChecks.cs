@@ -20,7 +20,9 @@ namespace BusDriver.Editor;
 /// Look, Rnd seed, No Acc, Distance type, read-only edge index/model sequence), strict seed validation
 /// (invalid text keeps the dialog open and leaves the document untouched), OK → write-back of
 /// Seed/FirstBuilding/FbLook/BuildingNum/Flag/Distance/Models, Undo restoring the previous data, the
-/// "no First Building" boundary (Look disabled), and Cancel leaving the document untouched.</para>
+/// "no First Building" boundary (Look disabled), Cancel leaving the document untouched, and the scheme
+/// rebuild path (scheme change regenerates models[]/adds[]/ratio through
+/// <see cref="BuildingSchemeBuilder"/> and Undo restores the previous sequence).</para>
 /// </summary>
 public static class BuildingPropertyEditorChecks {
     public static void Run(MapEditorController controller, Action<bool, string> check) {
@@ -193,7 +195,7 @@ public static class BuildingPropertyEditorChecks {
               && undone.Flag == original.Flag,
             "buildings: Undo restores seed / First Building / look / flag");
 
-        // ---- scheme change writes the u32 scheme id, models[] round-trip untouched -----------
+        // ---- scheme change writes the u32 scheme id and rebuilds the piece list ---------------
         if (TryPickScheme(editor, original.BuildingNum, out int scheme)) {
             if (!Open(controller, document, editor, origin, check, "scheme change")) {
                 return;
@@ -202,18 +204,51 @@ public static class BuildingPropertyEditorChecks {
             check(editor.SelectScheme(scheme), $"buildings: selecting scheme {scheme}");
             check((editor.SchemeCombo?.GetSelectedId() ?? -1) == scheme,
                 $"buildings: the scheme row shows the selected id ({editor.SchemeCombo?.GetSelectedId()}/{scheme})");
+
+            bool generated = BuildingSchemeBuilder.TryGenerate(
+                document.Map,
+                original.Index0,
+                original.Index1,
+                (uint)scheme,
+                original.Length,
+                original.Seed,
+                original.FirstBuilding,
+                original.FbLook,
+                (original.Flag & 1u) != 0,
+                out BuildingSchemeResult expected,
+                out string generateError);
+            check(generated, $"buildings: scheme {scheme} generates a piece list ({generateError})");
+
             editor.Window!.PressButton("OK");
 
             check(TryRead(document, origin, out BuildingSnapshot withScheme)
                   && withScheme.BuildingNum == (uint)scheme,
                 "buildings: the scheme change writes buildingNum");
-            check(withScheme.Models.Length == original.Models.Length,
-                "buildings: the scheme change leaves models[] untouched (derived by the game, recon TODO)");
+            if (generated && withScheme != null) {
+                BuildingSchemeBuilder.ToMbdArrays(expected, out MbdFile.Building.ModelData[] expectedModels,
+                    out MbdFile.Building.AddData[] expectedAdds);
+                check(withScheme.Models.Length == expectedModels.Length,
+                    $"buildings: the scheme change rebuilds models[] ({withScheme.Models.Length}/{expectedModels.Length})");
+                check(ModelArraysEqual(withScheme.Models, expectedModels),
+                    "buildings: regenerated models[] match the scheme generator");
+                check(withScheme.Adds.Length == expectedAdds.Length,
+                    $"buildings: regenerated adds[] length follows the generator ({withScheme.Adds.Length}/{expectedAdds.Length})");
+                check(AddArraysEqual(withScheme.Adds, expectedAdds),
+                    "buildings: regenerated adds[] match the scheme generator");
+                check(MathF.Abs(withScheme.Float1 - expected.Ratio) < 1e-4f,
+                    $"buildings: the scheme change writes the generated ratio ({withScheme.Float1:F5}/{expected.Ratio:F5})");
+                if (expected.Continuous) {
+                    check(withScheme.Adds.Length == 0, "buildings: a continuous scheme writes no add list");
+                }
+            }
+
             check(controller.Undo(out string schemeUndoMessage),
                 $"buildings: Undo after the scheme change ({schemeUndoMessage})");
             check(TryRead(document, origin, out BuildingSnapshot schemeUndone)
                   && schemeUndone.BuildingNum == original.BuildingNum,
                 "buildings: Undo restores the previous scheme id");
+            check(schemeUndone != null && schemeUndone.Models.Length == original.Models.Length,
+                "buildings: Undo restores the previous piece count");
         } else {
             check(false, "buildings: building.def offers no alternative scheme (scheme checks skipped)");
         }
@@ -302,6 +337,40 @@ public static class BuildingPropertyEditorChecks {
 
     static bool TryRead(IMapEditorDocument document, uint origin, out BuildingSnapshot snapshot) =>
         document.TryReadBuilding(origin, out snapshot);
+
+    static bool ModelArraysEqual(BuildingModelSnapshot[] actual, MbdFile.Building.ModelData[] expected) {
+        if (actual.Length != expected.Length) {
+            return false;
+        }
+
+        for (int i = 0; i < expected.Length; i++) {
+            if (actual[i].ModelNum != expected[i].modelNum
+                || actual[i].BaseLook != expected[i].baseLook
+                || actual[i].TopLook != expected[i].topLook
+                || actual[i].AccLook != expected[i].accLook) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    static bool AddArraysEqual(BuildingAddSnapshot[] actual, MbdFile.Building.AddData[] expected) {
+        if (actual.Length != expected.Length) {
+            return false;
+        }
+
+        for (int i = 0; i < expected.Length; i++) {
+            if (actual[i].BaseModel != expected[i].baseModel
+                || actual[i].TopModel != expected[i].topModel
+                || actual[i].AccModel != expected[i].accModel
+                || actual[i].Unbyte != expected[i].unbyte) {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     static bool TryPickFirstBuildingModel(out int modelIndex) {
         for (int i = 0; i <= byte.MaxValue; i++) {

@@ -171,7 +171,7 @@
 
 **Buildings Edge Properties**（`BuildingPropertyEditor`；core `TryReadBuilding/ApplyBuildingEdit`）
 
-- Buildings scheme 下拉（`BuildingDefLoader.Schemes`，来自 `building.def scheme_count/schemeN`；写 `BuildingNum` u32，**不改** `models/adds/index0..3/length`）、First Building（`building.def modelN` + `Generic`→`0xFFFFFFFF`）、Look（PMD looks，`Generic`/`(no model)` 时禁用）、Rnd seed（u32）、No Acc（flag bit0）、Distance type（`Origin.distance`）、只读 `Edge index : %d length : %.2f m`（Edge index 暂用 `buildingNum`，原版 getter 仍 UNKNOWN）、只读 `Model sequence`；OK/Use as defaults/Cancel。
+- Buildings scheme 下拉（`BuildingDefLoader.Schemes`，来自 `building.def scheme_count/schemeN`；写 `BuildingNum` u32，**改 scheme 或 Rnd seed 时按 `BuildingSchemeGenerator` 重建 `models[]/adds[]/float1`**，`index0..3/length` 不动）、First Building（`building.def modelN` + `Generic`→`0xFFFFFFFF`）、Look（PMD looks，`Generic`/`(no model)` 时禁用）、Rnd seed（u32）、No Acc（flag bit0）、Distance type（`Origin.distance`）、只读 `Edge index : %d length : %.2f m`（Edge index 暂用 `buildingNum`，原版 getter 仍 UNKNOWN）、只读 `Model sequence`；OK/Use as defaults/Cancel。
 - `OptionButton.AddItem(text, -1)` 会被 Godot 改写为 item index，用显式哨兵 id（`NoneItemId=1<<20` 等）保住 `0xFFFFFFFF` round-trip；`SelectedLookId` 供自检。
 
 **共用框架补充**（E7 对 `PropertyWindow` 的新增，不破坏 E5/E6）：`AddTextFieldRow`（文本行）、`AddReadOnlyListRow`（只读列表，如 Used in）、`AddGroupRow`（带标题的垂直分组）、`AddGenericGroupRow`（generic StyleBox，避免主题默认 panel 画出"卡片中的卡片"）、`AddStackedButton`/`AddStackedTripleRow`（Mover 右列 Append/Remove 与三数字框窄列）。

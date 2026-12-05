@@ -178,6 +178,20 @@ internal static class Program {
             return code == 0 ? 0 : 4;
         }
 
+        if (args.Length > 0 && args[0] == "--building-scheme-tests") {
+            GamePaths.MountGameData(args.Length > 1 ? args[1] : null);
+            MbdFile? schemeMap = null;
+            if (GamePaths.ValidateBase(out _)) {
+                try {
+                    schemeMap = new MbdFile("/map/bus1.mbd");
+                } catch (Exception e) {
+                    Console.WriteLine($"BuildingSchemeTest: bus1 unavailable: {e.Message}");
+                }
+            }
+
+            return BuildingSchemeTests.Run(schemeMap) == 0 ? 0 : 25;
+        }
+
         if (args.Length > 0 && args[0] == "--mbd-tests") {
             return MissionPointLayoutTest.Run() == 0 ? 0 : 4;
         }
@@ -308,6 +322,7 @@ internal static class Program {
         int sessionUnit = 0;
         int scoringUnit = 0;
         int saveUnit = 0;
+        int buildingUnit = 0;
         try {
             GamePaths.MountGameData(args.Length > 0 && !string.IsNullOrWhiteSpace(args[0]) ? args[0] : null);
             if (GamePaths.ValidateBase(out _)) {
@@ -320,6 +335,7 @@ internal static class Program {
                 sessionUnit = RouteSessionTests.Run();
                 scoringUnit = ScoringTests.Run();
                 saveUnit = SaveDataTests.Run();
+                buildingUnit = BuildingSchemeTests.Run(mbd);
             }
         } catch (Exception e) {
             Console.WriteLine($"Terrain research skipped: {e.Message}");
@@ -339,6 +355,10 @@ internal static class Program {
 
         if (saveUnit != 0) {
             return 10;
+        }
+
+        if (buildingUnit != 0) {
+            return 25;
         }
 
         Console.WriteLine("FsSmokeRunner OK");

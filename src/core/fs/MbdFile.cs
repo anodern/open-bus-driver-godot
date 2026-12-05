@@ -762,6 +762,10 @@ public class MbdFile {
         public uint firstBuilding;
         public uint fbLook;
         public uint seed;
+        /// <summary>
+        /// Stretch ratio persisted by the editor: edge length / sum of the piece natural lengths.
+        /// Kept for byte-exact round-trip; the spawner derives its own ratio from the built span.
+        /// </summary>
         public float float1;
         public uint modelCount;
         public ModelData[] models;

@@ -9,8 +9,18 @@ public sealed class BuildingDefEntry {
     public bool Enabled;
     public string PmdPath = "";
     public int LookIndex;
-    public float Width;
-    public float Depth;
+
+    /// <summary>
+    /// True when <c>modelN</c> declared the look attribute (<c>"pmd | look | …"</c>). The engine then
+    /// pins every piece to <see cref="LookIndex"/> instead of drawing a random look for that model.
+    /// </summary>
+    public bool HasFixedLook;
+
+    /// <summary>Optional placement length along the edge in metres (0 = use the model's own Z span).</summary>
+    public float PlacementLength;
+
+    /// <summary>Optional collider length in metres (0 = use the model's own collider span).</summary>
+    public float ColliderLength;
 }
 
 /// <summary>One <c>schemeN</c> entry of <c>building.def</c> (Buildings dialog scheme list).</summary>
@@ -97,17 +107,15 @@ public static class BuildingDefLoader {
         }
     }
 
+    /// <summary>
+    /// Parses the model list of a <c>schemeN</c> row. The list is dash/space/comma separated model
+    /// indices (e.g. <c>"2-6"</c> means models 2 and 6, not the range 2..6 — the def's model table has
+    /// empty entries inside that range and the original generator's pool only contains the listed
+    /// endpoints).
+    /// </summary>
     static int[] ParseSchemeModels(string text) {
         var list = new List<int>();
-        foreach (string token in text.Split(new[] { ' ', ',', '\t', ';' }, StringSplitOptions.RemoveEmptyEntries)) {
-            int dash = token.IndexOf('-');
-            if (dash > 0 && int.TryParse(token[..dash], out int start) && int.TryParse(token[(dash + 1)..], out int end)
-                && end >= start && end - start <= 1024) {
-                for (int i = start; i <= end; i++) {
-                    list.Add(i);
-                }
-                continue;
-            }
+        foreach (string token in text.Split(new[] { ' ', ',', '\t', ';', '-' }, StringSplitOptions.RemoveEmptyEntries)) {
             if (int.TryParse(token, out int single)) {
                 list.Add(single);
             }
@@ -127,24 +135,29 @@ public static class BuildingDefLoader {
             var parts = temp.Split('|');
             string pmd = parts[0].Trim();
             int look = 0;
-            float width = 0f;
-            float depth = 0f;
-            if (parts.Length > 1 && int.TryParse(parts[1].Trim(), out int parsedLook)) {
-                look = parsedLook;
+            bool hasFixedLook = false;
+            float placementLength = 0f;
+            float colliderLength = 0f;
+            if (parts.Length > 1) {
+                hasFixedLook = true;
+                if (int.TryParse(parts[1].Trim(), out int parsedLook)) {
+                    look = parsedLook;
+                }
             }
             if (parts.Length > 2) {
-                _ = float.TryParse(parts[2].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out width);
+                _ = float.TryParse(parts[2].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out placementLength);
             }
             if (parts.Length > 3) {
-                _ = float.TryParse(parts[3].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out depth);
+                _ = float.TryParse(parts[3].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out colliderLength);
             }
 
             _models[i] = new BuildingDefEntry {
                 Enabled = IsValidPmdPath(pmd),
                 PmdPath = pmd,
                 LookIndex = look,
-                Width = width,
-                Depth = depth,
+                HasFixedLook = hasFixedLook,
+                PlacementLength = placementLength,
+                ColliderLength = colliderLength,
             };
         }
     }

@@ -33,6 +33,9 @@ public sealed class BuildingModelTemplates {
     public bool HasCenterOnlyLayout =>
         Center?.Visual != null && Start?.Visual == null && End?.Visual == null;
 
+    /// <summary>Z length a composite piece occupies before the global stretch ratio is applied.</summary>
+    public float NaturalLength => LegacyVisual?.LengthZ ?? 0f;
+
     public string? MatPath =>
         Start?.Visual?.MatPath ?? Center?.Visual?.MatPath ?? End?.Visual?.MatPath ?? LegacyVisual?.MatPath;
 }
@@ -52,6 +55,8 @@ public static class BuildingMeshTemplateLoader {
         int topIndex,
         int accIndex,
         bool includeAcc,
+        float placementLength,
+        float colliderLength,
         out BuildingModelTemplates templates) {
         templates = new BuildingModelTemplates();
         if (!GamePaths.Vfs.Exists(GamePaths.NormalizeRelativePath(pmdPath))) {
@@ -62,17 +67,26 @@ public static class BuildingMeshTemplateLoader {
             "base" + baseIndex,
             "top" + topIndex,
         };
-        if (includeAcc) {
+        if (includeAcc && accIndex >= 0) {
             groupNames.Add("acc" + accIndex);
         }
 
-        if (!TryExtractNamedGroups(pmdPath, lookIndex, groupNames, out var compositeSurfaces)) {
+        if (!TryExtractNamedGroups(pmdPath, lookIndex, groupNames, placementLength, out var compositeSurfaces)) {
             return false;
         }
 
         templates.LegacyVisualSurfaces = compositeSurfaces;
         templates.LegacyVisual = compositeSurfaces.Length > 0 ? compositeSurfaces[0] : null;
-        if (TryExtractLegacy(pmdPath, lookIndex, colliderOnly: true, out var legacyCollider)) {
+
+        // The collider group is placed in the model frame shared with the visual groups, otherwise
+        // a short collider (for example a tree trunk) would be stretched across the whole piece.
+        // A building.def collider length is an explicit override: the collider then keeps its own
+        // origin and only that length is scaled.
+        var modelBounds = ComputeModelBounds(Cache.LoadPmd(pmdPath));
+        float colliderFrameMin = colliderLength > 0f ? float.NaN : modelBounds.MinZ;
+        float colliderFrameLength = colliderLength > 0f ? colliderLength : placementLength;
+        if (TryExtractLegacy(pmdPath, lookIndex, colliderOnly: true, colliderFrameMin, colliderFrameLength,
+                out var legacyCollider)) {
             templates.LegacyCollider = legacyCollider;
         }
         return true;
@@ -133,6 +147,7 @@ public static class BuildingMeshTemplateLoader {
         string pmdPath,
         int lookIndex,
         IReadOnlyList<string> groupNames,
+        float placementLength,
         out BuildingMeshTemplate[] templates) {
         templates = [];
         if (!GamePaths.Vfs.Exists(GamePaths.NormalizeRelativePath(pmdPath))) {
@@ -142,7 +157,7 @@ public static class BuildingMeshTemplateLoader {
         var pmd = Cache.LoadPmd(pmdPath);
         var pmg = pmd.pmgFile;
         var buckets = new Dictionary<string, MeshBucket>(StringComparer.OrdinalIgnoreCase);
-        var bounds = InitBounds();
+        var modelBounds = ComputeModelBounds(pmd);
 
         for (int groupIndex = 0; groupIndex < pmg.groupCount; groupIndex++) {
             var group = pmg.groups[groupIndex];
@@ -156,11 +171,39 @@ public static class BuildingMeshTemplateLoader {
                 continue;
             }
 
-            AppendGroupVisualMeshes(pmd, pmdPath, lookIndex, pmg, group, buckets, ref bounds);
+            AppendGroupVisualMeshes(pmd, pmdPath, lookIndex, pmg, group, buckets, ref modelBounds);
         }
 
-        templates = BuildSurfaceTemplates(buckets, bounds);
+        float forcedLength = placementLength > 0f ? placementLength : 0f;
+        templates = BuildSurfaceTemplates(buckets, modelBounds, forcedLength);
         return templates.Length > 0;
+    }
+
+    /// <summary>
+    /// Z extent of the whole model (all groups, colliders included). Composite pieces are
+    /// normalised against this frame, so a piece keeps its authored position along the edge.
+    /// </summary>
+    public static (float MinZ, float MaxZ) ComputeModelBounds(PmdFile pmd) {
+        var bounds = InitBounds();
+        var pmg = pmd.pmgFile;
+        for (int groupIndex = 0; groupIndex < pmg.groupCount; groupIndex++) {
+            var group = pmg.groups[groupIndex];
+            if (group.meshCount <= 0) {
+                continue;
+            }
+
+            for (int meshIndex = 0; meshIndex < group.meshCount; meshIndex++) {
+                var mesh = pmg.meshes[group.meshID + meshIndex];
+                int count = (int)mesh.vertsCount;
+                for (int i = 0; i < count; i++) {
+                    float z = mesh.vertex[i].z;
+                    bounds.MinZ = Math.Min(bounds.MinZ, z);
+                    bounds.MaxZ = Math.Max(bounds.MaxZ, z);
+                }
+            }
+        }
+
+        return bounds;
     }
 
     static bool TryExtractGroupVisual(
@@ -250,7 +293,16 @@ public static class BuildingMeshTemplateLoader {
         return true;
     }
 
-    static bool TryExtractLegacy(string pmdPath, int lookIndex, bool colliderOnly, out BuildingMeshTemplate template) {
+    static bool TryExtractLegacy(string pmdPath, int lookIndex, bool colliderOnly, out BuildingMeshTemplate template) =>
+        TryExtractLegacy(pmdPath, lookIndex, colliderOnly, 0f, 0f, out template);
+
+    static bool TryExtractLegacy(
+        string pmdPath,
+        int lookIndex,
+        bool colliderOnly,
+        float fixedMinZ,
+        float fixedLengthZ,
+        out BuildingMeshTemplate template) {
         template = new BuildingMeshTemplate();
         if (!GamePaths.Vfs.Exists(GamePaths.NormalizeRelativePath(pmdPath))) {
             return false;
@@ -280,7 +332,18 @@ public static class BuildingMeshTemplateLoader {
             return false;
         }
 
-        template = BuildTemplate(vertices, uvs, triangles, matPath);
+        if (fixedLengthZ > 0f) {
+            float minZ = fixedMinZ;
+            if (float.IsNaN(minZ)) {
+                minZ = float.MaxValue;
+                foreach (var vertex in vertices) {
+                    minZ = Math.Min(minZ, vertex.z);
+                }
+            }
+            template = BuildTemplate(vertices, uvs, triangles, matPath, minZ, fixedLengthZ);
+        } else {
+            template = BuildTemplate(vertices, uvs, triangles, matPath);
+        }
         return true;
     }
 
@@ -390,12 +453,13 @@ public static class BuildingMeshTemplateLoader {
 
     static BuildingMeshTemplate[] BuildSurfaceTemplates(
         Dictionary<string, MeshBucket> buckets,
-        (float MinZ, float MaxZ) bounds) {
+        (float MinZ, float MaxZ) bounds,
+        float forcedLengthZ = 0f) {
         if (buckets.Count == 0 || bounds.MinZ == float.MaxValue || bounds.MaxZ == float.MinValue) {
             return [];
         }
 
-        float lengthZ = bounds.MaxZ - bounds.MinZ;
+        float lengthZ = forcedLengthZ > 0f ? forcedLengthZ : bounds.MaxZ - bounds.MinZ;
         if (lengthZ < 0.001f) {
             lengthZ = 1f;
         }

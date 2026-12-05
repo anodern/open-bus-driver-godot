@@ -9,13 +9,11 @@ namespace BusDriver.World;
 /// <summary>Procedural building placement along MBD building spline nodes.</summary>
 public static class BuildingSpawner {
     const float MinSpacing = 1.0f;
-    const float MaxSpacing = 18f;
-    const float FallbackSpacing = 8f;
     const float MinCenterFillRatio = 0.95f;
-    const float MinLegacyTailFillRatio = 0.35f;
-    const int CurveProbeSamples = 96;
 
     static readonly HashSet<string> FailedPaths = new();
+
+    static readonly bool DebugSpans = System.Environment.GetEnvironmentVariable("BUSDRIVER_BUILDING_DEBUG") is "1" or "true";
 
     public static void ClearCache() {
         BuildingSpawnerCache.Clear();
@@ -41,30 +39,22 @@ public static class BuildingSpawner {
             return null;
         }
 
-        var curveSamples = BuildChainCurveSamples(mbd, chain);
-        if (curveSamples.Count == 0) {
-            return null;
-        }
-
-        var originRanges = BuildOriginRanges(mbd, chain, curveSamples);
-        if (originRanges.Count == 0) {
-            return null;
-        }
-
         var visualAccs = new BuildingVisualAccumulators();
         var collAcc = new MeshAccumulator();
 
-        for (int i = 0; i < originRanges.Count; i++) {
-            var (segmentBuilding, rangeStart, rangeEnd) = originRanges[i];
-            bool includeStart = i == 0;
-            bool includeEnd = i == originRanges.Count - 1;
-            bool flipX = ShouldFlipBuildingX(mbd, segmentBuilding);
-
-            if (!AppendBuildingForOriginRange(
-                    visualAccs, collAcc, segmentBuilding, curveSamples,
-                    rangeStart, rangeEnd, flipX, includeStart, includeEnd)) {
+        for (int k = 0; k < chain.Count; k++) {
+            var segmentBuilding = chain[k].Building;
+            var curve = BuildCurve(mbd, segmentBuilding);
+            if (!curve.Valid) {
                 continue;
             }
+
+            bool includeStart = k == 0;
+            bool includeEnd = k == chain.Count - 1;
+            bool flipX = ShouldFlipBuildingX(mbd, segmentBuilding);
+
+            AppendBuildingForOriginRange(
+                visualAccs, collAcc, segmentBuilding, curve, flipX, includeStart, includeEnd);
         }
 
         if (visualAccs.VertexCount < 3 || visualAccs.IndexCount < 3) {
@@ -83,9 +73,7 @@ public static class BuildingSpawner {
         BuildingVisualAccumulators visualAccs,
         MeshAccumulator collAcc,
         MbdFile.Building building,
-        List<SegmentSample> curveSamples,
-        float rangeStart,
-        float rangeEnd,
+        BuildingCurve curve,
         bool flipX,
         bool includeStart,
         bool includeEnd) {
@@ -101,48 +89,81 @@ public static class BuildingSpawner {
         bool added = false;
         if (firstTemplates.HasSegmentedLayout) {
             added = AppendSegmentedLayout(
-                visualAccs, collAcc, building, curveSamples,
-                rangeStart, rangeEnd, flipX, includeStart, includeEnd);
+                visualAccs, collAcc, building, curve, flipX, includeStart, includeEnd);
         } else if (firstTemplates.HasCenterOnlyLayout) {
-            TileCenterSegment(visualAccs, collAcc, firstTemplates, curveSamples, rangeStart, rangeEnd, flipX);
+            TileCenterSegment(visualAccs, collAcc, firstTemplates, curve, 0f, curve.Length, flipX);
             added = true;
         } else {
-            int styleIndex = 0;
-            float currentDistance = rangeStart;
-            while (currentDistance < rangeEnd - 1e-4f) {
-                var modelData = building.models[styleIndex % building.models.Length];
-                bool useFirstBuilding = includeStart
-                    && styleIndex == 0
+            // Composite pieces: one rigid instance per model slot. Piece spans are proportional
+            // to each model's natural placement length (the model's own Z span, or the
+            // building.def length override) and share one global stretch ratio, so mixed-model
+            // rows keep the original piece boundaries instead of equal shares.
+            bool includeAcc = !GameFlags.GetFlag(building.flag, 1u);
+            int pieceCount = building.models.Length;
+            float totalLength = curve.Length;
+
+            var pieces = new List<(BuildingModelTemplates templates, int index, float natural)>();
+            float totalNatural = 0f;
+            for (int i = 0; i < pieceCount; i++) {
+                var modelData = building.models[i];
+                bool useFirstBuilding = i == 0
                     && building.firstBuilding != 0xFFFFFFFF
                     && building.firstBuilding <= byte.MaxValue;
                 byte modelNum = useFirstBuilding ? (byte)building.firstBuilding : modelData.modelNum;
                 int materialLook = useFirstBuilding && building.fbLook != 0xFFFFFFFF
                     ? (int)building.fbLook
                     : 0;
-                styleIndex++;
 
-                bool includeAcc = !GameFlags.GetFlag(building.flag, 1u);
-                var templates = GetOrLoadCompositeTemplates(modelNum, materialLook, modelData, includeAcc)
+                int baseLook = modelData.baseLook;
+                int topLook = modelData.topLook;
+                int accLook = modelData.accLook;
+                if (building.adds.Length > 0) {
+                    var add = building.adds[Math.Min(i, building.adds.Length - 1)];
+                    baseLook = add.baseModel;
+                    topLook = add.topModel;
+                    accLook = add.accModel - 1;
+                }
+
+                var templates = GetOrLoadCompositeTemplates(modelNum, materialLook, baseLook, topLook, accLook, includeAcc)
                     ?? GetOrLoadTemplates(modelNum, materialLook);
-                if (templates?.LegacyVisual == null) {
-                    currentDistance += FallbackSpacing;
+                if (templates?.LegacyVisual == null || templates.NaturalLength <= 1e-4f) {
                     continue;
                 }
 
-                float spacing = GetSpacingForModel(templates.LegacyVisual, building.length);
-                float endDistance = Mathf.Min(currentDistance + spacing, rangeEnd);
-                float pieceLength = endDistance - currentDistance;
-                if (pieceLength <= MinSpacing
-                    || (added && pieceLength < spacing * MinLegacyTailFillRatio)) {
-                    break;
-                }
+                float natural = templates.NaturalLength;
+                pieces.Add((templates, i, natural));
+                totalNatural += natural;
+            }
 
-                AppendRigidBuildingSurfaces(visualAccs, templates, curveSamples, currentDistance, endDistance, flipX);
-                if (templates.LegacyCollider != null) {
-                    AppendRigidBuildingSegment(collAcc, templates.LegacyCollider, curveSamples, currentDistance, endDistance, flipX);
+            if (pieces.Count > 0 && totalNatural > 1e-4f) {
+                float ratio = totalLength / totalNatural;
+                float cursor = 0f;
+                if (DebugSpans) {
+                    var bounds = new List<string>(pieces.Count);
+                    foreach (var piece in pieces) {
+                        float pieceStart = cursor;
+                        float pieceEnd = Mathf.Min(cursor + piece.natural * ratio, totalLength);
+                        cursor = pieceEnd;
+                        bounds.Add($"{pieceStart:F2}-{pieceEnd:F2}");
+                    }
+                    CoreLog.Info($"building spans scheme={building.buildingNum} mode=composite pieces={pieces.Count} " +
+                                 $"range={totalLength:F2} natural={totalNatural:F2} ratio={ratio:F4} spans=[{string.Join(" ", bounds)}]");
+                    cursor = 0f;
                 }
-                added = true;
-                currentDistance = endDistance;
+                foreach (var piece in pieces) {
+                    float pieceStart = cursor;
+                    float pieceEnd = Mathf.Min(cursor + piece.natural * ratio, totalLength);
+                    cursor = pieceEnd;
+                    if (pieceEnd <= pieceStart + 1e-4f) {
+                        continue;
+                    }
+
+                    AppendRigidBuildingSurfaces(visualAccs, piece.templates, curve, pieceStart, pieceEnd, flipX);
+                    if (piece.templates.LegacyCollider != null) {
+                        AppendRigidBuildingSegment(collAcc, piece.templates.LegacyCollider, curve, pieceStart, pieceEnd, flipX);
+                    }
+                    added = true;
+                }
             }
         }
 
@@ -153,9 +174,7 @@ public static class BuildingSpawner {
         BuildingVisualAccumulators visualAccs,
         MeshAccumulator collAcc,
         MbdFile.Building building,
-        List<SegmentSample> curveSamples,
-        float rangeStart,
-        float rangeEnd,
+        BuildingCurve curve,
         bool flipX,
         bool includeStart,
         bool includeEnd) {
@@ -164,165 +183,116 @@ public static class BuildingSpawner {
             return false;
         }
 
+        float rangeStart = 0f;
+        float rangeEnd = curve.Length;
         float totalLength = rangeEnd - rangeStart;
         if (totalLength <= 1e-4f) {
             return false;
         }
 
-        var startModel = building.models[0];
-        var startTemplates = GetOrLoadTemplates(startModel.modelNum, SelectLook(startModel));
-        if (startTemplates?.Start?.Visual == null) {
-            return false;
-        }
-
-        if (!includeStart && !includeEnd) {
-            TileCenterSegment(visualAccs, collAcc, startTemplates, curveSamples, rangeStart, rangeEnd, flipX);
-            return visualAccs.VertexCount >= 3;
-        }
-
-        if (modelCount == 1) {
-            if (includeStart && includeEnd) {
-                TileCenterSegment(visualAccs, collAcc, startTemplates, curveSamples, rangeStart, rangeEnd, flipX);
-            } else if (includeStart) {
-                float onlyStartLen = startTemplates.Start.Visual.LengthZ;
-                float singlePieceEnd = Mathf.Min(rangeStart + onlyStartLen, rangeEnd);
-                AppendSegmentPair(
-                    visualAccs, collAcc, startTemplates.Start,
-                    curveSamples, rangeStart, singlePieceEnd, flipX);
-                if (singlePieceEnd < rangeEnd - 1e-4f) {
-                    TileCenterSegment(visualAccs, collAcc, startTemplates, curveSamples, singlePieceEnd, rangeEnd, flipX);
-                }
-            } else if (includeEnd) {
-                float onlyEndLen = startTemplates.End?.Visual?.LengthZ ?? 0f;
-                float singlePieceBegin = Mathf.Max(rangeStart, rangeEnd - onlyEndLen);
-                if (singlePieceBegin > rangeStart + 1e-4f) {
-                    TileCenterSegment(visualAccs, collAcc, startTemplates, curveSamples, rangeStart, singlePieceBegin, flipX);
-                }
-                if (onlyEndLen > 1e-4f && startTemplates.End?.Visual != null) {
-                    AppendSegmentPair(
-                        visualAccs, collAcc, startTemplates.End,
-                        curveSamples, singlePieceBegin, rangeEnd, flipX);
-                }
-            }
-            return visualAccs.VertexCount >= 3;
-        }
-
-        float startLen = startTemplates.Start.Visual.LengthZ;
-        float endLen = 0f;
-        BuildingModelTemplates? endTemplates = startTemplates;
-        if (modelCount >= 2) {
-            var endModel = building.models[modelCount - 1];
-            endTemplates = GetOrLoadTemplates(endModel.modelNum, SelectLook(endModel)) ?? startTemplates;
-            endLen = includeEnd ? endTemplates.End?.Visual?.LengthZ ?? 0f : 0f;
-        }
-
-        if (!includeStart) {
-            startLen = 0f;
-        }
-        if (!includeEnd) {
-            endLen = 0f;
-        }
-
-        float pieceStartEnd = rangeStart + Mathf.Min(startLen, totalLength);
-        float pieceEndBegin = rangeEnd - Mathf.Min(endLen, totalLength);
-        if (pieceEndBegin < pieceStartEnd) {
-            pieceEndBegin = pieceStartEnd;
-        }
-
-        var centerLen = Mathf.Max(startTemplates.Center?.Visual?.LengthZ ?? FallbackSpacing, MinSpacing);
-
-        var middlePieces = new List<(BuildingSegmentTemplates segment, float d0, float d1)>();
-        float centerDistance = pieceStartEnd;
-        bool useExplicitCenterModels = includeStart && includeEnd;
-        int centerCount = useExplicitCenterModels ? Math.Max(0, modelCount - 2) : 0;
-        for (int i = 0; i < centerCount; i++) {
-            var centerModel = building.models[1 + i];
-            var centerTemplates = GetOrLoadTemplates(centerModel.modelNum, SelectLook(centerModel)) ?? startTemplates;
-            var centerSegment = centerTemplates.Center;
-            if (centerSegment?.Visual == null) {
+        // One piece per stored model slot. The group is chosen by the piece position inside this
+        // building item: the first piece of a chain uses "start" only when the chain has a start
+        // cap, the last one uses "end" only when it has an end cap, everything else is "center".
+        // The piece LENGTH follows the original fit rule instead of the group: chain ends use the
+        // center length when the remaining room still fits a cap plus itself, otherwise the cap
+        // length; the whole run is then scaled by one global ratio instead of being tiled locally.
+        var pieces = new List<(BuildingSegmentTemplates segment, float natural)>(modelCount);
+        float totalNatural = 0f;
+        for (int i = 0; i < modelCount; i++) {
+            var modelData = building.models[i];
+            var templates = GetOrLoadTemplates(modelData.modelNum, SelectLook(modelData));
+            if (templates == null) {
                 continue;
             }
 
-            float segmentLen = centerSegment.Visual.LengthZ;
-            float centerEnd = i == centerCount - 1
-                ? pieceEndBegin
-                : Mathf.Min(centerDistance + segmentLen, pieceEndBegin);
-            if (centerEnd <= centerDistance + 1e-4f) {
-                break;
-            }
+            bool first = i == 0;
+            bool last = i == modelCount - 1;
+            float startSpan = templates.Start?.Visual?.LengthZ ?? 0f;
+            float centerSpan = templates.Center?.Visual?.LengthZ ?? 0f;
 
-            middlePieces.Add((centerSegment, centerDistance, centerEnd));
-            centerDistance = centerEnd;
-        }
-
-        float gap = pieceEndBegin - centerDistance;
-        bool tileCenterFill = false;
-        if (gap > 1e-3f && startTemplates.Center?.Visual != null) {
-            if (gap >= centerLen * MinCenterFillRatio) {
-                tileCenterFill = true;
+            BuildingSegmentTemplates? segment;
+            float natural;
+            if (first) {
+                bool useStart = includeStart && templates.Start?.Visual != null;
+                segment = useStart ? templates.Start : templates.Center ?? templates.Start;
+                natural = useStart ? startSpan : centerSpan;
+            } else if (last) {
+                if (includeEnd && templates.End?.Visual != null) {
+                    segment = templates.End;
+                    float maxSpan = Mathf.Max(startSpan, centerSpan);
+                    natural = totalLength >= maxSpan + totalNatural ? centerSpan : startSpan;
+                    if (natural <= 1e-4f) {
+                        natural = templates.End.Visual.LengthZ;
+                    }
+                } else {
+                    segment = templates.Center ?? templates.Start;
+                    natural = centerSpan;
+                }
             } else {
-                AbsorbGapIntoNeighbors(ref pieceStartEnd, ref pieceEndBegin, ref middlePieces, gap);
-                centerDistance = middlePieces.Count > 0 ? middlePieces[^1].d1 : pieceStartEnd;
+                segment = templates.Center ?? templates.Start;
+                natural = centerSpan;
             }
+
+            if (segment?.Visual == null || natural <= 1e-4f) {
+                continue;
+            }
+
+            pieces.Add((segment, natural));
+            totalNatural += natural;
         }
 
-        if (includeStart) {
-            AppendSegmentPair(
-                visualAccs, collAcc,
-                startTemplates.Start,
-                curveSamples, rangeStart, pieceStartEnd, flipX);
+        if (pieces.Count == 0 || totalNatural <= 1e-4f) {
+            var fallback = GetOrLoadTemplates(building.models[0].modelNum, SelectLook(building.models[0]));
+            if (fallback?.Center?.Visual != null || fallback?.Start?.Visual != null) {
+                TileCenterSegment(visualAccs, collAcc, fallback, curve, rangeStart, rangeEnd, flipX);
+            }
+            return visualAccs.VertexCount >= 3;
         }
 
-        foreach (var (segment, d0, d1) in middlePieces) {
-            AppendSegmentPair(visualAccs, collAcc, segment, curveSamples, d0, d1, flipX);
+        float ratio = totalLength / totalNatural;
+        var spans = new List<(BuildingSegmentTemplates segment, float d0, float d1)>(pieces.Count);
+        float cursor = rangeStart;
+        foreach (var (segment, natural) in pieces) {
+            float pieceEnd = Mathf.Min(cursor + natural * ratio, rangeEnd);
+            if (pieceEnd <= cursor + 1e-4f) {
+                continue;
+            }
+
+            spans.Add((segment, cursor, pieceEnd));
+            cursor = pieceEnd;
         }
 
-        if (tileCenterFill) {
-            TileCenterSegment(
-                visualAccs, collAcc, startTemplates, curveSamples, centerDistance, pieceEndBegin, flipX,
-                stretchTailToEnd: true);
-        } else if ((!includeStart || !includeEnd) && centerDistance < pieceEndBegin - 1e-4f) {
-            // 链式 origin 分段：中间段不 absorb 小缝隙，连续 center 铺满至拼接点
-            TileCenterSegment(
-                visualAccs, collAcc, startTemplates, curveSamples, centerDistance, pieceEndBegin, flipX);
+        if (spans.Count == 0) {
+            return false;
         }
 
-        if (includeEnd && endTemplates?.End?.Visual != null && endLen > 1e-4f) {
-            AppendSegmentPair(
-                visualAccs, collAcc,
-                endTemplates.End,
-                curveSamples, pieceEndBegin, rangeEnd, flipX);
+        // The stored list is expected to fill the edge exactly; if a model failed to resolve,
+        // close the remaining tail on the last piece instead of leaving a hole.
+        var lastSpan = spans[^1];
+        lastSpan.d1 = rangeEnd;
+        spans[^1] = lastSpan;
+
+        if (DebugSpans) {
+            var bounds = new List<string>(spans.Count);
+            foreach (var span in spans) {
+                bounds.Add($"{span.d0 - rangeStart:F2}-{span.d1 - rangeStart:F2}");
+            }
+            CoreLog.Info($"building spans scheme={building.buildingNum} mode=segmented pieces={spans.Count} " +
+                         $"range={totalLength:F2} natural={totalNatural:F2} ratio={ratio:F4} spans=[{string.Join(" ", bounds)}]");
+        }
+
+        foreach (var (segment, d0, d1) in spans) {
+            AppendSegmentPair(visualAccs, collAcc, segment, curve, d0, d1, flipX);
         }
 
         return visualAccs.VertexCount >= 3;
-    }
-
-    static void AbsorbGapIntoNeighbors(
-        ref float pieceStartEnd,
-        ref float pieceEndBegin,
-        ref List<(BuildingSegmentTemplates segment, float d0, float d1)> middlePieces,
-        float gap) {
-        if (gap <= 1e-3f) {
-            return;
-        }
-
-        float half = gap * 0.5f;
-        if (middlePieces.Count == 0) {
-            pieceStartEnd += half;
-            pieceEndBegin -= half;
-            return;
-        }
-
-        var last = middlePieces[^1];
-        middlePieces[^1] = (last.segment, last.d0, last.d1 + half);
-        pieceEndBegin -= half;
     }
 
     static void TileCenterSegment(
         BuildingVisualAccumulators visualAccs,
         MeshAccumulator collAcc,
         BuildingModelTemplates templates,
-        List<SegmentSample> curveSamples,
+        BuildingCurve curve,
         float startDistance,
         float endDistance,
         bool flipX,
@@ -344,7 +314,7 @@ public static class BuildingSpawner {
                 pieceEnd = Mathf.Min(currentDistance + centerLen, endDistance);
             }
 
-            AppendSegmentPair(visualAccs, collAcc, centerSegment, curveSamples, currentDistance, pieceEnd, flipX);
+            AppendSegmentPair(visualAccs, collAcc, centerSegment, curve, currentDistance, pieceEnd, flipX);
             if (pieceEnd <= currentDistance + 1e-4f) {
                 break;
             }
@@ -356,137 +326,134 @@ public static class BuildingSpawner {
         BuildingVisualAccumulators visualAccs,
         MeshAccumulator collAcc,
         BuildingSegmentTemplates segment,
-        List<SegmentSample> curveSamples,
+        BuildingCurve curve,
         float startDistance,
         float endDistance,
         bool flipX) {
         if (segment.VisualSurfaces.Length > 0) {
             foreach (var surface in segment.VisualSurfaces) {
-                AppendBuildingSegment(visualAccs.For(surface.MatPath), surface, curveSamples, startDistance, endDistance, flipX);
+                AppendBuildingSegment(visualAccs.For(surface.MatPath), surface, curve, startDistance, endDistance, flipX);
             }
         } else if (segment.Visual != null) {
-            AppendBuildingSegment(visualAccs.For(segment.Visual.MatPath), segment.Visual, curveSamples, startDistance, endDistance, flipX);
+            AppendBuildingSegment(visualAccs.For(segment.Visual.MatPath), segment.Visual, curve, startDistance, endDistance, flipX);
         }
         if (segment.Collider != null) {
-            AppendBuildingSegment(collAcc, segment.Collider, curveSamples, startDistance, endDistance, flipX);
+            AppendBuildingSegment(collAcc, segment.Collider, curve, startDistance, endDistance, flipX);
         }
     }
 
     static void AppendRigidBuildingSurfaces(
         BuildingVisualAccumulators visualAccs,
         BuildingModelTemplates templates,
-        List<SegmentSample> curveSamples,
+        BuildingCurve curve,
         float startDistance,
         float endDistance,
         bool flipX) {
         if (templates.LegacyVisualSurfaces.Length > 0) {
             foreach (var surface in templates.LegacyVisualSurfaces) {
-                AppendRigidBuildingSegment(visualAccs.For(surface.MatPath), surface, curveSamples, startDistance, endDistance, flipX);
+                AppendRigidBuildingSegment(visualAccs.For(surface.MatPath), surface, curve, startDistance, endDistance, flipX);
             }
         } else if (templates.LegacyVisual != null) {
-            AppendRigidBuildingSegment(visualAccs.For(templates.LegacyVisual.MatPath), templates.LegacyVisual, curveSamples, startDistance, endDistance, flipX);
+            AppendRigidBuildingSegment(visualAccs.For(templates.LegacyVisual.MatPath), templates.LegacyVisual, curve, startDistance, endDistance, flipX);
         }
     }
 
-    sealed class SegmentSample {
-        public Vector3 Position;
-        public Vector3 Forward;
-        public float Distance;
-    }
+    /// <summary>
+    /// Cubic Bezier of one building edge: P0/P3 are the two nodes, P1/P2 are offset along the
+    /// node directions by a third of the edge length. Sampling uses the Bezier parameter, which is
+    /// how the original distributes piece boundaries (not an arc-length reparameterisation).
+    /// </summary>
+    readonly struct BuildingCurve {
+        public readonly Vector3 P0;
+        public readonly Vector3 P1;
+        public readonly Vector3 C1;
+        public readonly Vector3 C2;
+        public readonly float Length;
+        public readonly bool Valid;
 
-    static List<SegmentSample> BuildChainCurveSamples(
-        MbdFile mbd,
-        IReadOnlyList<(uint OriginIndex, MbdFile.Building Building)> chain) {
-        var merged = new List<SegmentSample>();
-        foreach (var (_, segmentBuilding) in chain) {
-            AppendCurveSegment(merged, BuildCurveSamples(mbd, segmentBuilding));
+        public BuildingCurve(Vector3 p0, Vector3 p1, Vector3 c1, Vector3 c2, float length, bool valid) {
+            P0 = p0;
+            P1 = p1;
+            C1 = c1;
+            C2 = c2;
+            Length = length;
+            Valid = valid;
         }
-        RecomputeCurveDistances(merged);
-        return merged;
-    }
 
-    static void AppendCurveSegment(List<SegmentSample> merged, List<SegmentSample> segment) {
-        if (segment.Count == 0) {
-            return;
-        }
-
-        int start = 0;
-        if (merged.Count > 0) {
-            var last = merged[^1];
-            if (last.Position.DistanceTo(segment[0].Position) < 0.05f) {
-                start = 1;
+        public float ToT(float distance) {
+            if (Length <= 1e-4f) {
+                return 0f;
             }
+            return Mathf.Clamp(distance / Length, 0f, 1f);
         }
 
-        for (int i = start; i < segment.Count; i++) {
-            merged.Add(new SegmentSample {
-                Position = segment[i].Position,
-                Forward = segment[i].Forward,
-                Distance = 0f,
-            });
+        public (Vector3 Position, Vector3 Forward) Sample(float t) {
+            t = Mathf.Clamp(t, 0f, 1f);
+            float u = 1f - t;
+            var position = u * u * u * P0 + 3f * u * u * t * C1 + 3f * u * t * t * C2 + t * t * t * P1;
+            var tangent = 3f * u * u * (C1 - P0) + 6f * u * t * (C2 - C1) + 3f * t * t * (P1 - C2);
+            if (tangent.LengthSquared() < 1e-8f) {
+                tangent = P1 - P0;
+                if (tangent.LengthSquared() < 1e-8f) {
+                    tangent = Vector3.Forward;
+                }
+            }
+            return (position, tangent.Normalized());
         }
     }
 
-    static void RecomputeCurveDistances(List<SegmentSample> samples) {
-        if (samples.Count == 0) {
-            return;
+    static BuildingCurve BuildCurve(MbdFile mbd, MbdFile.Building building) {
+        if (building.index0 >= mbd.nodes.Length || building.index1 >= mbd.nodes.Length) {
+            return default;
         }
 
-        samples[0].Distance = 0f;
-        for (int i = 1; i < samples.Count; i++) {
-            samples[i].Distance = samples[i - 1].Distance + samples[i - 1].Position.DistanceTo(samples[i].Position);
+        var start = mbd.nodes[building.index0];
+        var end = mbd.nodes[building.index1];
+        var p0 = FsVec.ToGodot(start.position);
+        var p1 = FsVec.ToGodot(end.position);
+        var chord = p1 - p0;
+        if (chord.LengthSquared() < 1e-6f) {
+            return default;
         }
+
+        var dir0 = FsVec.ToGodot(start.direction);
+        var dir1 = FsVec.ToGodot(end.direction);
+        if (dir0.LengthSquared() < 1e-8f) {
+            dir0 = chord;
+        }
+        if (dir1.LengthSquared() < 1e-8f) {
+            dir1 = chord;
+        }
+        dir0 = dir0.Normalized();
+        dir1 = dir1.Normalized();
+
+        // The edge length stored in the map is the arc length of the edge curve, not the chord.
+        // Measure it on a curve whose control offsets use the chord, then build the placed curve
+        // with one third of that length, which is what the piece tangents use.
+        float chordLength = chord.Length();
+        float length = ApproximateArcLength(p0, p1, dir0, dir1, chordLength / 3f);
+        if (length < 0.01f) {
+            length = chordLength;
+        }
+
+        float tangent = length / 3f;
+        return new BuildingCurve(p0, p1, p0 + dir0 * tangent, p1 - dir1 * tangent, length, true);
     }
 
-    /// <summary>按 origin 链分段：每段起止落在对应 building 的 index0/index1 节点弧长上。</summary>
-    static List<(MbdFile.Building Building, float Start, float End)> BuildOriginRanges(
-        MbdFile mbd,
-        IReadOnlyList<(uint OriginIndex, MbdFile.Building Building)> chain,
-        List<SegmentSample> curveSamples) {
-        var ranges = new List<(MbdFile.Building, float, float)>();
-        float curveEnd = curveSamples[^1].Distance;
-
-        for (int i = 0; i < chain.Count; i++) {
-            var building = chain[i].Building;
-            if (building.index0 >= mbd.nodes.Length || building.index1 >= mbd.nodes.Length) {
-                continue;
-            }
-
-            float rangeStart = i == 0
-                ? 0f
-                : FindDistanceAtPosition(curveSamples, FsVec.ToGodot(mbd.nodes[building.index0].position));
-            float rangeEnd = i == chain.Count - 1
-                ? curveEnd
-                : FindDistanceAtPosition(curveSamples, FsVec.ToGodot(mbd.nodes[building.index1].position));
-
-            rangeStart = Mathf.Clamp(rangeStart, 0f, curveEnd);
-            rangeEnd = Mathf.Clamp(rangeEnd, rangeStart, curveEnd);
-            if (rangeEnd <= rangeStart + 1e-4f) {
-                continue;
-            }
-
-            ranges.Add((building, rangeStart, rangeEnd));
+    static float ApproximateArcLength(Vector3 p0, Vector3 p1, Vector3 dir0, Vector3 dir1, float tangent) {
+        var c1 = p0 + dir0 * tangent;
+        var c2 = p1 - dir1 * tangent;
+        const int steps = 300;
+        float total = 0f;
+        var previous = p0;
+        for (int i = 1; i <= steps; i++) {
+            float t = i / (float)steps;
+            float u = 1f - t;
+            var point = u * u * u * p0 + 3f * u * u * t * c1 + 3f * u * t * t * c2 + t * t * t * p1;
+            total += previous.DistanceTo(point);
+            previous = point;
         }
-
-        return ranges;
-    }
-
-    static float FindDistanceAtPosition(List<SegmentSample> samples, Vector3 position) {
-        if (samples.Count == 0) {
-            return 0f;
-        }
-
-        float bestDistance = samples[0].Distance;
-        float bestError = samples[0].Position.DistanceTo(position);
-        for (int i = 1; i < samples.Count; i++) {
-            float error = samples[i].Position.DistanceTo(position);
-            if (error < bestError) {
-                bestError = error;
-                bestDistance = samples[i].Distance;
-            }
-        }
-
-        return bestDistance;
+        return total;
     }
 
     static List<(uint OriginIndex, MbdFile.Building Building)> ResolveBuildingChain(
@@ -529,35 +496,12 @@ public static class BuildingSpawner {
         return chain;
     }
 
-    static bool CanChainBuildings(
-        uint leftOriginIndex,
-        uint rightOriginIndex,
-        MbdFile.Building left,
-        MbdFile.Building right) {
-        if (left.buildingNum != right.buildingNum) {
-            return false;
-        }
-
-        if (left.models.Length == 0 || right.models.Length == 0) {
-            return false;
-        }
-
-        if (left.models[0].modelNum != right.models[0].modelNum) {
-            return false;
-        }
-
-        if (GameFlags.GetFlag(left.flag, 1u) != GameFlags.GetFlag(right.flag, 1u)) {
-            return false;
-        }
-
-        if (Math.Abs((long)leftOriginIndex - rightOriginIndex) <= 1) {
-            return true;
-        }
-
-        // Some continuous walls are split by unrelated origins in the MBD list.
-        // distance=0 entries observed so far still expect origin-order-local caps.
-        return left.distance != 0 && left.distance == right.distance;
-    }
+    /// <summary>
+    /// Two building edges belong to the same continuous run when they share an MBD node and use
+    /// the same scheme. Model slot 0, No Acc and distance are not part of the test.
+    /// </summary>
+    static bool CanChainBuildings(MbdFile.Building left, MbdFile.Building right) =>
+        left.buildingNum == right.buildingNum;
 
     static bool ShouldFlipBuildingX(MbdFile mbd, MbdFile.Building building) {
         if (building.index0 >= mbd.nodes.Length
@@ -601,7 +545,7 @@ public static class BuildingSpawner {
             if (mbd.origins[candidate] is not MbdFile.Building other) {
                 continue;
             }
-            if (other.index1 != building.index0 || !CanChainBuildings(candidate, originIndex, other, building)) {
+            if (other.index1 != building.index0 || !CanChainBuildings(other, building)) {
                 continue;
             }
 
@@ -623,7 +567,7 @@ public static class BuildingSpawner {
             if (mbd.origins[candidate] is not MbdFile.Building other) {
                 continue;
             }
-            if (other.index0 != building.index1 || !CanChainBuildings(originIndex, candidate, building, other)) {
+            if (other.index0 != building.index1 || !CanChainBuildings(building, other)) {
                 continue;
             }
 
@@ -633,131 +577,25 @@ public static class BuildingSpawner {
         return null;
     }
 
-    static List<SegmentSample> BuildCurveSamples(MbdFile mbd, MbdFile.Building building) {
-        var result = new List<SegmentSample>();
-
-        if (building.index0 < mbd.nodes.Length && building.index1 < mbd.nodes.Length) {
-            SampleBezierSegment(mbd.nodes[building.index0], mbd.nodes[building.index1], result);
-        }
-
-        if (result.Count == 0) {
-            var node = mbd.nodes[building.index0];
-            var dir = FsVec.ToGodot(node.direction);
-            dir.Y = 0f;
-            if (dir.LengthSquared() < 1e-8f) {
-                dir = Vector3.Forward;
-            } else {
-                dir = dir.Normalized();
-            }
-            result.Add(new SegmentSample {
-                Position = FsVec.ToGodot(node.position),
-                Forward = dir,
-                Distance = 0f,
-            });
-        }
-
-        return result;
-    }
-
-    static void SampleBezierSegment(MbdNode start, MbdNode end, List<SegmentSample> result) {
-        var p0 = FsVec.ToGodot(start.position);
-        var p1 = FsVec.ToGodot(end.position);
-        float chord = p0.DistanceTo(p1);
-        if (chord < 0.01f) {
-            return;
-        }
-
-        float tangentLen = Mathf.Max(chord / 3f, 2f);
-        var startDir = FsVec.ToGodot(start.direction);
-        var endDir = FsVec.ToGodot(end.direction);
-        startDir.Y = 0f;
-        endDir.Y = 0f;
-        var c1 = p0 + startDir * tangentLen;
-        var c2 = p1 - endDir * tangentLen;
-
-        float running = 0f;
-        Vector3 prev = p0;
-        for (int i = 0; i <= CurveProbeSamples; i++) {
-            float t = i / (float)CurveProbeSamples;
-            var pos = CubicBezier(p0, p1, c1, c2, t);
-            pos.Y = Mathf.Lerp(p0.Y, p1.Y, t);
-            var tangent = CubicBezierTangent(p0, p1, c1, c2, t);
-            tangent.Y = 0f;
-            if (tangent.LengthSquared() < 1e-8f) {
-                tangent = endDir.LengthSquared() > 1e-8f ? endDir : Vector3.Forward;
-            }
-            tangent = tangent.Normalized();
-
-            if (i > 0) {
-                running += prev.DistanceTo(pos);
-            }
-
-            result.Add(new SegmentSample {
-                Position = pos,
-                Forward = tangent,
-                Distance = running,
-            });
-            prev = pos;
-        }
-    }
-
-    static SegmentSample SampleAtDistance(List<SegmentSample> samples, float distance) {
-        if (samples.Count == 0) {
-            return new SegmentSample { Position = Vector3.Zero, Forward = Vector3.Forward, Distance = 0f };
-        }
-        if (distance <= 0f) {
-            return samples[0];
-        }
-        if (distance >= samples[^1].Distance) {
-            return samples[^1];
-        }
-
-        for (int i = 1; i < samples.Count; i++) {
-            var a = samples[i - 1];
-            var b = samples[i];
-            if (distance > b.Distance) {
-                continue;
-            }
-
-            float segmentLength = b.Distance - a.Distance;
-            if (segmentLength < 1e-5f) {
-                return b;
-            }
-
-            float t = (distance - a.Distance) / segmentLength;
-            var forward = a.Forward.Lerp(b.Forward, t);
-            if (forward.LengthSquared() < 1e-8f) {
-                forward = b.Forward;
-            } else {
-                forward = forward.Normalized();
-            }
-            return new SegmentSample {
-                Position = a.Position.Lerp(b.Position, t),
-                Forward = forward,
-                Distance = distance,
-            };
-        }
-
-        return samples[^1];
-    }
-
     static void AppendBuildingSegment(
         MeshAccumulator acc,
         BuildingMeshTemplate template,
-        List<SegmentSample> curveSamples,
+        BuildingCurve curve,
         float startDistance,
         float endDistance,
         bool flipX) {
         float templateLength = template.LengthZ;
         int vertBase = acc.VertexCount;
+        float tStart = curve.ToT(startDistance);
+        float tEnd = curve.ToT(endDistance);
 
         for (int j = 0; j < template.Vertices.Length; j++) {
             var templateVert = template.Vertices[j];
             float vertexProgress = templateLength > 1e-5f
                 ? (templateVert.z - template.MinZ) / templateLength
                 : 0f;
-            float distance = Mathf.Lerp(startDistance, endDistance, vertexProgress);
-            var sample = SampleAtDistance(curveSamples, distance);
+            float t = Mathf.Lerp(tStart, tEnd, vertexProgress);
+            var sample = curve.Sample(t);
 
             var curveFwd = sample.Forward.LengthSquared() > 1e-8f ? sample.Forward.Normalized() : Vector3.Forward;
             var curveRight = ComputeRight(curveFwd);
@@ -785,27 +623,38 @@ public static class BuildingSpawner {
     static void AppendRigidBuildingSegment(
         MeshAccumulator acc,
         BuildingMeshTemplate template,
-        List<SegmentSample> curveSamples,
+        BuildingCurve curve,
         float startDistance,
         float endDistance,
         bool flipX) {
         float templateLength = template.LengthZ;
-        float targetLength = Mathf.Max(endDistance - startDistance, 0f);
-        float scaleZ = templateLength > 1e-5f ? targetLength / templateLength : 1f;
-        var sample = SampleAtDistance(curveSamples, startDistance);
-        var curveFwd = sample.Forward.LengthSquared() > 1e-8f ? sample.Forward.Normalized() : Vector3.Forward;
-        var curveRight = ComputeRight(curveFwd);
-        var curveUp = curveFwd.Cross(curveRight);
-        var axisX = flipX ? -curveRight : curveRight;
+        float tStart = curve.ToT(startDistance);
+        float tEnd = curve.ToT(endDistance);
+        var frameStart = curve.Sample(tStart);
+        var frameEnd = curve.Sample(tEnd);
         int vertBase = acc.VertexCount;
 
         for (int j = 0; j < template.Vertices.Length; j++) {
             var templateVert = template.Vertices[j];
-            var localVert = new Vector3(
-                templateVert.x,
-                -templateVert.y,
-                (templateVert.z - template.MinZ) * scaleZ);
-            var worldVert = axisX * localVert.X + curveUp * localVert.Y + curveFwd * localVert.Z + sample.Position;
+            float progress = templateLength > 1e-5f
+                ? Mathf.Clamp((templateVert.z - template.MinZ) / templateLength, 0f, 1f)
+                : 0f;
+
+            // Consecutive piece frames: the piece is stretched between the two boundary frames
+            // instead of being sampled per vertex on the curve (which twists tall models).
+            var forward = frameStart.Forward.Lerp(frameEnd.Forward, progress);
+            if (forward.LengthSquared() < 1e-8f) {
+                forward = frameStart.Forward;
+            } else {
+                forward = forward.Normalized();
+            }
+            var position = frameStart.Position.Lerp(frameEnd.Position, progress);
+            var curveRight = ComputeRight(forward);
+            var curveUp = forward.Cross(curveRight);
+            var axisX = flipX ? -curveRight : curveRight;
+            var worldVert = position
+                            + axisX * templateVert.x
+                            - curveUp * templateVert.y;
             acc.Add(worldVert);
             acc.AddUv(new Vector2(template.Uvs[j].x, -template.Uvs[j].y));
         }
@@ -879,7 +728,9 @@ public static class BuildingSpawner {
     static BuildingModelTemplates? GetOrLoadCompositeTemplates(
         byte modelNum,
         int materialLook,
-        MbdFile.Building.ModelData modelData,
+        int baseLook,
+        int topLook,
+        int accLook,
         bool includeAcc) {
         var entry = BuildingDefLoader.GetModel(modelNum);
         if (entry == null) {
@@ -888,7 +739,8 @@ public static class BuildingSpawner {
 
         int lookIndex = materialLook != 0 ? materialLook : entry.LookIndex;
         string normalized = GamePaths.NormalizeRelativePath(entry.PmdPath);
-        string cacheKey = $"{normalized}|{lookIndex}|base{modelData.baseLook}|top{modelData.topLook}|acc{modelData.accLook}|includeAcc{includeAcc}";
+        string cacheKey = $"{normalized}|{lookIndex}|base{baseLook}|top{topLook}|acc{accLook}|includeAcc{includeAcc}" +
+                          $"|len{entry.PlacementLength:F2}|coll{entry.ColliderLength:F2}";
 
         if (BuildingSpawnerCache.TryGetTemplates(cacheKey, out var cached)) {
             return cached;
@@ -897,10 +749,12 @@ public static class BuildingSpawner {
         if (!BuildingMeshTemplateLoader.TryLoadComposite(
                 entry.PmdPath,
                 lookIndex,
-                modelData.baseLook,
-                modelData.topLook,
-                modelData.accLook,
+                baseLook,
+                topLook,
+                accLook,
                 includeAcc: includeAcc,
+                placementLength: entry.PlacementLength,
+                colliderLength: entry.ColliderLength,
                 out var templates)) {
             return null;
         }
@@ -932,14 +786,6 @@ public static class BuildingSpawner {
         return templates;
     }
 
-    static float GetSpacingForModel(BuildingMeshTemplate template, float buildingLength) {
-        float spacing = template.LengthZ;
-        if (spacing <= 0f) {
-            spacing = buildingLength > 0f ? buildingLength : FallbackSpacing;
-        }
-        return Mathf.Clamp(spacing, MinSpacing, MaxSpacing);
-    }
-
     static void AddTriangleCw(MeshAccumulator acc, int a, int b, int c) {
         acc.AddTriangle(a, c, b);
     }
@@ -949,17 +795,6 @@ public static class BuildingSpawner {
             return;
         }
         CoreLog.Warn($"Building model {modelNum} skipped: {detail}");
-    }
-
-    static Vector3 CubicBezier(Vector3 p0, Vector3 p1, Vector3 c1, Vector3 c2, float t) {
-        float u = 1f - t;
-        return u * u * u * p0 + 3f * t * u * u * c1 + 3f * t * t * u * c2 + t * t * t * p1;
-    }
-
-    static Vector3 CubicBezierTangent(Vector3 p0, Vector3 p1, Vector3 c1, Vector3 c2, float t) {
-        float u = 1f - t;
-        var tan = -3f * u * u * p0 + 3f * (u * u - 2f * t * u) * c1 + 3f * (2f * t * u - t * t) * c2 + 3f * t * t * p1;
-        return tan.LengthSquared() > 1e-8f ? tan.Normalized() : Vector3.Forward;
     }
 
     static Vector3 ComputeRight(Vector3 fwd) {
