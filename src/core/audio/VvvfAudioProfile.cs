@@ -140,13 +140,13 @@ public sealed record VvvfPwmLineSettings {
     public float InverterGain { get; init; } = 0.18f;
 
     /// <summary>Actuator 层最终增益（线性；0 = 关闭）。</summary>
-    public float ActuatorGain { get; init; } = 0.10f;
+    public float ActuatorGain { get; init; } = 0.13f;
 
     /// <summary>输出低通（Hz；抗混叠后的听觉带限）。</summary>
-    public float FilterHz { get; init; } = 3500f;
+    public float FilterHz { get; init; } = 2600f;
 
     /// <summary>Actuator 层低通（Hz）。</summary>
-    public float ActuatorFilterHz { get; init; } = 1200f;
+    public float ActuatorFilterHz { get; init; } = 1800f;
 
     /// <summary>Actuator 参照基频（Hz per km/h；视频坐标拟合，不是物理 fe）。</summary>
     public float ToneHzPerKph { get; init; } = 1.24f;
@@ -509,8 +509,8 @@ public sealed record VvvfAudioProfile {
             });
         }
 
-        // Video-reference audition maps: these are deliberately separate from the unvalidated
-        // ref_a_* corner-fold experiment (which remains on force_response_v1).
+        // Video-reference audition maps: these are deliberately separate from ref_a_* (which inherits
+        // global acoustic_model: legacy_spectral by default, or force_response_v1 when overridden).
         AddPwm("ref_va_async300", VvvfAcousticModel.ReferencePwmLine);
         AddPwm("ref_va_sync15", VvvfAcousticModel.ReferencePwmLine);
         AddPwm("ref_va_sync9", VvvfAcousticModel.ReferencePwmLine);

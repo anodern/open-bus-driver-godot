@@ -1,18 +1,17 @@
 {
   "schema_version": 1,
-  // Global fallback stays legacy so the untouched dev/legacy maps keep their original sound.
-  // Reference banks select their own backend explicitly (A experiment: force_response_v1; A video:
-  // reference_pwm_line; B video: reference_pwm_actuator). Parameters are engineering reference
-  // values, not measured calibration.
+  // Global fallback stays legacy so dev/legacy maps and the default ref_a_* carrier-led maps run
+  // on legacy_spectral unless acoustic_model is explicitly overridden to force_response_v1.
+  // Video-reference banks select their own backend explicitly (A video: reference_pwm_line;
+  // B video: reference_pwm_actuator). Parameters are engineering reference values, not measured calibration.
   "acoustic_model": "legacy_spectral",
-  // Video-reference audition parameters (engineering fit; not vendor calibration). A uses
-  // reference_pwm_line maps, B uses reference_pwm_actuator maps; explicit map backends below keep the
-  // unvalidated corner-fold experiment on force_response_v1.
+  // Video-reference audition parameters (engineering fit; not vendor calibration). A video uses
+  // reference_pwm_line maps, B video uses reference_pwm_actuator maps.
   "pwm_line": {
     "inverter_gain": 0.18,
-    "actuator_gain": 0.10,
-    "filter_hz": 3500,
-    "actuator_filter_hz": 1200,
+    "actuator_gain": 0.13,
+    "filter_hz": 2600,
+    "actuator_filter_hz": 1800,
     "tone_hz_per_kph": 1.24,
     "min_modulation": 0.012,
     "carrier_phase_offset_rad": 0.0,

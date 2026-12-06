@@ -389,6 +389,7 @@ internal static class VvvfProgramPreview {
         ElectricDriveState lastDrive = default;
         ProbeState lastProgram = default;
         float lastMotorRpm = 0f;
+        float lastSpeedKph = 0f;
 
         // Warm-up: reach HV READY at standstill before the audible sequence begins.
         bool ready = false;
@@ -449,6 +450,7 @@ internal static class VvvfProgramPreview {
             lastDrive = drive;
             lastProgram = state;
             lastMotorRpm = proposal.MotorRpm;
+            lastSpeedKph = speedKph;
             step++;
             physicsTime += PhysicsDt;
         }
@@ -495,7 +497,9 @@ internal static class VvvfProgramPreview {
                         Enabled = true,
                         ExcitationEnabled = lastDrive.ExcitationEnabled,
                         Driving = lastProgram.OperatingMode == ElectricOperatingMode.Motoring,
-                        Regenerating = lastProgram.OperatingMode == ElectricOperatingMode.Regenerating,
+                        Regenerating = lastProgram.OperatingMode == ElectricOperatingMode.Regenerating
+                                       || (lastProgram.OperatingMode == ElectricOperatingMode.Coasting
+                                           && lastDrive.Slip < -1e-4f),
                         Coasting = lastProgram.OperatingMode is ElectricOperatingMode.Coasting
                             or ElectricOperatingMode.ExcitedIdle,
                         PolePairs = lastDrive.PolePairs,
@@ -527,6 +531,12 @@ internal static class VvvfProgramPreview {
                         PhaseAnchored = lastProgram.PatternLock == PatternLockState.PhaseAnchored,
                         CarrierStep = lastProgram.CarrierTransition == CarrierTransitionKind.Step,
                         PulseNumber = lastProgram.Pattern?.PulseNumberNominal ?? 0,
+                        ActualFundamentalV = lastProgram.ActualFundamentalV,
+                        AvailableFundamentalV = lastProgram.AvailableFundamentalV,
+                        VoltageDemandV = lastProgram.VoltageDemandV,
+                        ModulationIndex = lastProgram.ModulationIndex,
+                        ControlTimeSeconds = physicsTime,
+                        SpeedKph = lastSpeedKph,
                     };
                     synth.SetControl(control);
                     synth.Render(block.AsSpan(0, frames * 2));
@@ -586,6 +596,10 @@ internal static class VvvfProgramPreview {
         public PatternLockState PatternLock;
         public float ElectricalPhaseRad;
         public CarrierTransitionKind CarrierTransition;
+        public float ActualFundamentalV;
+        public float AvailableFundamentalV;
+        public float VoltageDemandV;
+        public float ModulationIndex;
 
         public static ProbeState Of(in DriveProgramState state) => new() {
             StageId = state.StageId,
@@ -608,6 +622,10 @@ internal static class VvvfProgramPreview {
             PatternLock = state.PatternLock,
             ElectricalPhaseRad = state.ElectricalPhaseRad,
             CarrierTransition = state.CarrierTransition,
+            ActualFundamentalV = state.ActualFundamentalV,
+            AvailableFundamentalV = state.AvailableFundamentalV,
+            VoltageDemandV = state.VoltageDemandV,
+            ModulationIndex = state.ModulationIndex,
         };
     }
 

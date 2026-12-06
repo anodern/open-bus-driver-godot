@@ -97,8 +97,9 @@ unit 之间或两个 unit 之间。`powertrain/profiles.json` 不受此限制（
 ## VVVF 声学模型（VA1–VA4）
 
 `config/audio/vvvf.json` 全局 `acoustic_model=legacy_spectral`，由每个 stage map 的 `backend` 选择：
-`ref_a_*` 显式 `force_response_v1`（实验折角）、`ref_va_*` `reference_pwm_line`（视频 A）、`ref_b_*`
-`reference_pwm_actuator`（视频 B）。force 链是“三相图案→复数电流/磁场→电磁力→结构响应”，旧
+`ref_va_*` 显式走 `reference_pwm_line`（视频 A）、`ref_b_*` 显式走 `reference_pwm_actuator`（视频 B）；
+`ref_a_*` 默认继承全局 `legacy_spectral`（避免实验力模型在主线程占用过多预算），显式切换全局
+`acoustic_model=force_response_v1` 时按前缀命中进入实验力模型。force 链是“三相图案→复数电流/磁场→电磁力→结构响应”，旧
 dev/legacy/bydbus3 仍走 `legacy_spectral`。参考 R/L、结构模态、`field_scale`/`force_gain` 是工程参考参数，
 不是厂家标定。当前实现按实际三相段提取正/反序，使用 winding bank（p·{1,5,7}）空间阶次、共同磁链基值、
 撤励磁门控、时间戳相位时钟与复数合并/结构裁剪；异步用实际 `fc/fe` 的采样三相比较器网格。视频参照

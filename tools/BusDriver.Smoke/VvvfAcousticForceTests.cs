@@ -39,6 +39,7 @@ internal static class VvvfAcousticForceTests {
         TestContinuousPhaseClocking();
         TestPwmLineBackend();
         TestPwmActuatorBackend();
+        TestPwmAudioQualityRegressions();
         TestSweepDoesNotRestartEnvelope();
         TestSixStepHighSpeedHasMidHighContent();
         TestForceRenderFiniteLimitedAndAllocationFree();
@@ -736,11 +737,16 @@ internal static class VvvfAcousticForceTests {
         var asyncBuffer = new float[16384 * 2];
         asyncSynth.SetControl(asyncControl);
         asyncSynth.Render(asyncBuffer);
-        double carrierLine = MaxLine(asyncBuffer, 250, 350, 1);
+        // Three-phase line-to-line SPWM cancels 1*fc at low modulation; the audible switching
+        // family sits at 2*fc ± fe (598/602 Hz), and must NOT collapse to fc/4 (75 Hz) or 2*(fc/4) (150 Hz).
+        double carrierLine = MaxLine(asyncBuffer, 580, 620, 1);
+        double quarterCarrierBugLine = MaxLine(asyncBuffer, 65, 165, 2);
         Check(Rms(asyncBuffer) > 1e-3,
             $"low-speed PWM line backend is audible (rms={Rms(asyncBuffer):F5})");
-        Check(carrierLine > 1e-4,
-            $"low-speed PWM line backend retains the carrier-region line (carrier={carrierLine:E3})");
+        Check(carrierLine > 3e-4,
+            $"low-speed PWM line backend retains the true 2*fc±fe switching family around 600 Hz (carrier={carrierLine:E3})");
+        Check(carrierLine > 5.0 * Math.Max(quarterCarrierBugLine, 1e-9),
+            $"low-speed PWM carrier advances at true fc, not fc/oversample (600Hz={carrierLine:E3}, sub={quarterCarrierBugLine:E3})");
 
         for (int i = 0; i < 8; i++) {
             synth.SetControl(control);
@@ -785,6 +791,163 @@ internal static class VvvfAcousticForceTests {
             $"inverter Off keeps the rotary actuator audible (rms={Rms(offBuffer):F5})");
         Check(offCarrier < 0.05 * Math.Max(1e-9, offActuator),
             $"inverter Off suppresses the carrier region (carrier={offCarrier:E3}, actuator={offActuator:E3})");
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // P0/P1 audio quality regressions: true carrier rate (no fc/oversample divide), clock-offset
+    // phase stability, zero-speed actuator DC silence, CarrierStep immediacy and click-free declick.
+    // ---------------------------------------------------------------------------------------------
+    static void TestPwmAudioQualityRegressions() {
+        VvvfAudioProfile profile = VvvfAudioProfile.Default;
+
+        // 1. True async carrier rate with oversample=4: fc=500 Hz, fe=20 Hz -> 2*fc±fe (980/1020 Hz)
+        //    must dominate over the buggy fc/4 (125 Hz) and 2*(fc/4) (250 Hz) bins.
+        var carrierSynth = new VvvfMotorSynth(SampleRate, profile);
+        var async500 = AsyncControl(fe: 20f, carrier: 500f);
+        async500.AcousticMapId = "ref_va_async300";
+        async500.CarrierFrequencyHz = 500f;
+        async500.ModulationIndex = 0.25f;
+        var asyncBuf = new float[24000 * 2];
+        carrierSynth.SetControl(async500);
+        carrierSynth.Render(asyncBuf);
+        double true2Fc = MaxLine(asyncBuf, 960, 1040, 2);
+        double bugQuarter = MaxLine(asyncBuf, 110, 270, 2);
+        Check(true2Fc > 5e-3,
+            $"PWM async 500 Hz renders strong 2*fc±fe (980/1020 Hz) sidebands (mag={true2Fc:E3})");
+        Check(true2Fc > 8.0 * Math.Max(bugQuarter, 1e-9),
+            $"PWM async 500 Hz has no fc/4 sub-harmonic bug (1kHz={true2Fc:E3}, sub={bugQuarter:E3})");
+
+        // 2. Large simulation-clock offset (e.g. voice started at t=42.5 s) + 120 Hz repeated
+        //    snapshots must NOT snap electrical phase or inject 60 Hz buzz into sync-5 output.
+        var offsetSynth = new VvvfMotorSynth(SampleRate, profile);
+        var syncCtrl = Sync5Control();
+        syncCtrl.AcousticMapId = "ref_va_sync5";
+        syncCtrl.ElectricalFrequencyHz = 70f;
+        syncCtrl.CarrierFrequencyHz = 350f;
+        syncCtrl.ModulationIndex = 0.85f;
+        syncCtrl.PhaseAnchored = true;
+        const int blockFrames = 400; // 120 Hz render blocks reading 60 Hz physics snapshots
+        var block = new float[blockFrames * 2];
+        var clockedOut = new float[48000 * 2];
+        int written = 0;
+        float baseSimTime = 42.5f;
+        int tick = 0;
+        while (written < 48000) {
+            int frames = Math.Min(blockFrames, 48000 - written);
+            int physStep = tick / 2; // repeat each 60 Hz snapshot across two 120 Hz render ticks
+            float physTime = baseSimTime + physStep / 60f;
+            syncCtrl.ControlTimeSeconds = physTime;
+            syncCtrl.ElectricalPhaseRad = WrapPhase(2f * MathF.PI * 70f * physTime);
+            offsetSynth.SetControl(syncCtrl);
+            offsetSynth.Render(block.AsSpan(0, frames * 2));
+            Array.Copy(block, 0, clockedOut, written * 2, frames * 2);
+            written += frames;
+            tick++;
+        }
+        double syncFundamental = MaxLine(clockedOut, 65, 75, 1);
+        double buzz60 = MaxLine(clockedOut, 58, 62, 0.5);
+        double maxClockedStep = MaxConsecutiveDiff(clockedOut, 8000);
+        Check(syncFundamental > 1e-2,
+            $"clock-offset sync-5 keeps clear fundamental (mag={syncFundamental:E3})");
+        Check(buzz60 < 0.15 * Math.Max(syncFundamental, 1e-9),
+            $"clock-offset sync-5 has no 60 Hz phase-snap buzz (60Hz={buzz60:E3}, fund={syncFundamental:E3})");
+        Check(maxClockedStep < 0.08,
+            $"clock-offset sync-5 stays smooth without phase-jump clicks (maxStep={maxClockedStep:F4})");
+
+        // 3. Actuator at 0 km/h produces exact silence (no static phase-offset DC step).
+        var idleActSynth = new VvvfMotorSynth(SampleRate, profile);
+        var idleCoast = AsyncControl(fe: 0f, carrier: 0f);
+        idleCoast.AcousticMapId = "ref_b_coast";
+        idleCoast.SpeedKph = 0f;
+        idleCoast.Rpm = 0f;
+        idleCoast.CarrierAvailable = false;
+        var idleBuf = new float[4096 * 2];
+        idleActSynth.SetControl(idleCoast);
+        idleActSynth.Render(idleBuf);
+        Check(Peak(idleBuf) < 1e-5,
+            $"standstill actuator/coast emits no DC offset or residual buzz (peak={Peak(idleBuf):E3})");
+
+        // 4. Stage/map switch declick must be C1-smooth (never the inverted sawtooth 1->0 cliff).
+        //    Test both LegacySpectral and ReferencePwmActuator across a stage switch.
+        var legSynth = new VvvfMotorSynth(SampleRate, profile);
+        var legA = AsyncControl(fe: 60f, carrier: 3000f);
+        legA.AcousticMapId = "traction_async";
+        legA.ModulationKind = ModulationKind.LegacyCarrier;
+        legA.Pattern = null;
+        var legB = legA with { AcousticMapId = "traction_sync15", CarrierFrequencyHz = 900f };
+        var legWarm = new float[12000 * 2];
+        legSynth.SetControl(legA);
+        legSynth.Render(legWarm);
+        double legSteadyStep = MaxConsecutiveDiff(legWarm, 4000);
+        var legSwitch = new float[2048 * 2];
+        legSynth.SetControl(legB);
+        legSynth.Render(legSwitch);
+        // Check seam between last sample of legWarm and first sample of legSwitch plus full switch window.
+        double legSeamDiff = Math.Abs(legSwitch[0] - legWarm[^2]);
+        double legSwitchStep = Math.Max(legSeamDiff, MaxConsecutiveDiff(legSwitch, 0));
+        Check(legSwitchStep <= Math.Max(2.5 * legSteadyStep, 0.08),
+            $"legacy stage switch has no declick cliff (switchStep={legSwitchStep:F4}, steady={legSteadyStep:F4})");
+
+        var pwmSwitchSynth = new VvvfMotorSynth(SampleRate, profile);
+        var pwmA = AsyncControl(fe: 70f, carrier: 350f);
+        pwmA.AcousticMapId = "ref_b_taper";
+        pwmA.SpeedKph = 32.9f;
+        pwmA.ModulationIndex = 0.8f;
+        var pwmB = Sync5Control();
+        pwmB.AcousticMapId = "ref_b_sync5";
+        pwmB.ElectricalFrequencyHz = 70f;
+        pwmB.CarrierFrequencyHz = 350f;
+        pwmB.SpeedKph = 33.1f;
+        pwmB.ModulationIndex = 0.8f;
+        var pwmWarm = new float[12000 * 2];
+        pwmSwitchSynth.SetControl(pwmA);
+        pwmSwitchSynth.Render(pwmWarm);
+        double pwmSteadyStep = MaxConsecutiveDiff(pwmWarm, 4000);
+        var pwmSwitch = new float[2048 * 2];
+        pwmSwitchSynth.SetControl(pwmB);
+        pwmSwitchSynth.Render(pwmSwitch);
+        double pwmSeamDiff = Math.Abs(pwmSwitch[0] - pwmWarm[^2]);
+        double pwmSwitchStep = Math.Max(pwmSeamDiff, MaxConsecutiveDiff(pwmSwitch, 0));
+        Check(pwmSwitchStep <= Math.Max(2.5 * pwmSteadyStep, 0.08),
+            $"PWM stage switch has no declick cliff (switchStep={pwmSwitchStep:F4}, steady={pwmSteadyStep:F4})");
+
+        // 5. Coasting with active coast-regen torque (bydbus5 throttle released at speed):
+        //    must produce both audible mid-band mechanical/gear whine AND a moderate regen VVVF
+        //    inverter switching layer (around 2*fc = 800 Hz), while staying quiet at <3.3 km/h Off.
+        var coastRegenSynth = new VvvfMotorSynth(SampleRate, profile);
+        var coastRegen = AsyncControl(fe: 70f, carrier: 400f);
+        coastRegen.AcousticMapId = "ref_b_coast";
+        coastRegen.OperatingMode = ElectricOperatingMode.Coasting;
+        coastRegen.Driving = false;
+        coastRegen.Regenerating = true;
+        coastRegen.Coasting = true;
+        coastRegen.Slip = -0.02f;
+        coastRegen.Load01 = 0.32f;
+        coastRegen.SpeedKph = 35f;
+        coastRegen.ModulationIndex = 0.65f;
+        var coastRegenBuf = new float[24000 * 2];
+        coastRegenSynth.SetControl(coastRegen);
+        coastRegenSynth.Render(coastRegenBuf);
+        double gearMidBand = MaxLine(coastRegenBuf, 240, 520, 2); // 6x/11x gear mesh (~260 / 477 Hz)
+        double coastRegenInverter = MaxLine(coastRegenBuf, 710, 890, 2); // 2*fc ± fe (730 / 870 Hz)
+        Check(Rms(coastRegenBuf) > 0.02,
+            $"bydbus5 coast-regen stays clearly audible (rms={Rms(coastRegenBuf):F4})");
+        Check(gearMidBand > 1e-3,
+            $"bydbus5 coast-regen has audible mid-band mechanical/gear whine (gear={gearMidBand:E3})");
+        Check(coastRegenInverter > 2e-3,
+            $"bydbus5 coast-regen retains a moderate regen VVVF switching sound (inv={coastRegenInverter:E3})");
+    }
+
+    static double MaxConsecutiveDiff(float[] stereo, int startFrame) {
+        int frames = stereo.Length / 2;
+        double max = 0.0;
+        for (int f = Math.Max(1, startFrame); f < frames; f++) {
+            double dL = Math.Abs(stereo[f * 2] - stereo[(f - 1) * 2]);
+            double dR = Math.Abs(stereo[f * 2 + 1] - stereo[(f - 1) * 2 + 1]);
+            if (dL > max) max = dL;
+            if (dR > max) max = dR;
+        }
+        return max;
     }
 
     static double Peak(float[] stereo) {

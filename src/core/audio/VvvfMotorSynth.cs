@@ -272,6 +272,16 @@ public sealed class VvvfMotorSynth : IMotorSynth {
     private int _patternHarmonicCount;
     private int _patternSwitchDeclickSamples;
     private int _patternSwitchDeclickTotal;
+    private double _syncCarrierLockDecay;
+    private bool _wasSyncCarrierLocked;
+    private double _syncCarrierPhaseOffset;
+    private bool _legacyHasRendered;
+    private float _outputWarmthCoeff;
+    private float _outputWarmthL;
+    private float _outputWarmthR;
+    private double _legacyAudioTime;
+    private double _legacyLastControlTime = -1.0;
+    private bool _legacyClockInitialized;
 
     private readonly int[] _patternOrders = new int[PatternHarmonicSlots];
     private readonly float[] _patternWeights = new float[PatternHarmonicSlots];
@@ -520,6 +530,8 @@ public sealed class VvvfMotorSynth : IMotorSynth {
         _patternWeightCoefficient = SmoothingCoefficient(PatternWeightSeconds, sampleRate);
         _patternLowPassCoeff = 1f - MathF.Exp(-2f * MathF.PI * PatternLowPassHz / sampleRate);
         _orderFamilyBlendCoefficient = SmoothingCoefficient(OrderFamilyBlendSeconds, sampleRate);
+        _syncCarrierLockDecay = Math.Exp(-1.0 / (0.025 * sampleRate));
+        _outputWarmthCoeff = OnePoleCoefficient(6500f, sampleRate);
         _patternBankBlendStep = 1f;
 
         Reset();
@@ -661,7 +673,7 @@ public sealed class VvvfMotorSynth : IMotorSynth {
             }
         } else if (_acousticBackend is VvvfAcousticModel.ReferencePwmLine
                    or VvvfAcousticModel.ReferencePwmActuator) {
-            ResolvePwmMapGains(control.AcousticMapId, out float inverterGain, out float actuatorGain);
+            ResolvePwmMapGains(in control, out float inverterGain, out float actuatorGain);
             _pwm.SetActuatorInputs(control.SpeedKph, control.Load01);
             _pwm.Update(control, _acousticBackend, inverterGain, actuatorGain);
         }
@@ -686,10 +698,10 @@ public sealed class VvvfMotorSynth : IMotorSynth {
         return _profile.AcousticModel;
     }
 
-    private void ResolvePwmMapGains(string? acousticMapId, out float inverterGain, out float actuatorGain) {
+    private void ResolvePwmMapGains(in MotorSynthControl control, out float inverterGain, out float actuatorGain) {
         inverterGain = 1f;
         actuatorGain = 1f;
-        if (!_profile.TryGetStageMap(acousticMapId, out VvvfAcousticMapSettings map)) {
+        if (!_profile.TryGetStageMap(control.AcousticMapId, out VvvfAcousticMapSettings map)) {
             return;
         }
 
@@ -699,6 +711,18 @@ public sealed class VvvfMotorSynth : IMotorSynth {
 
         if (map.PwmActuatorGain >= 0f) {
             actuatorGain = Math.Clamp(map.PwmActuatorGain, 0f, 2f);
+        }
+
+        // Coasting regenerative deceleration (throttle released with active coast-regen torque, e.g.
+        // bydbus5's 700 Nm coast regen): physical branch stays Coasting (ref_b_coast has
+        // PwmInverterGain=0 for true zero-torque coast / <3.3 km/h brake-Off), so blend in a
+        // moderate load-scaled regen inverter layer while genuine regenerative power is flowing
+        // above the low-speed cutoff, alongside the mechanical/gear actuator layer.
+        if (inverterGain <= 0f
+            && _regenerating
+            && control.OperatingMode == ElectricOperatingMode.Coasting
+            && control.SpeedKph >= 3.3f) {
+            inverterGain = Math.Clamp(0.52f + 0.38f * _targetLoad, 0.52f, 0.90f);
         }
     }
 
@@ -880,16 +904,29 @@ public sealed class VvvfMotorSynth : IMotorSynth {
             AdvancePhase(ref _phaseElectrical, electricalHz, nyquistGuard);
             float phaseE = (float)_phaseElectrical;
             float phaseC;
-            // Strict synchronous PWM: the carrier phase is *derived* from the same electrical phase
-            // (φ_c = q·φ_e), so an exact q·f_e relation is phase-locked rather than smoothed separately.
+            // Strict synchronous PWM: the carrier phase is derived from the same electrical phase
+            // (φ_c = q·φ_e) with smooth capture on entry and continuous tracking into _phaseCarrier
+            // so entering/leaving synchronous mode never jumps carrier phase.
             bool syncCarrierLocked = _patternSyncLocked && _patternSyncPulseNumber > 0
                                      && electricalHz * _patternSyncPulseNumber < nyquistGuard;
             if (syncCarrierLocked) {
-                phaseC = WrapFloat(phaseE * _patternSyncPulseNumber);
+                double lockedTarget = WrapPositiveDouble(_phaseElectrical * _patternSyncPulseNumber);
+                if (!_wasSyncCarrierLocked && _legacyHasRendered) {
+                    _syncCarrierPhaseOffset = WrapSignedDouble(_phaseCarrier - lockedTarget);
+                }
+                _syncCarrierPhaseOffset *= _syncCarrierLockDecay;
+                if (Math.Abs(_syncCarrierPhaseOffset) < 1e-6) {
+                    _syncCarrierPhaseOffset = 0.0;
+                }
+                _phaseCarrier = WrapPositiveDouble(lockedTarget + _syncCarrierPhaseOffset);
+                phaseC = (float)_phaseCarrier;
             } else {
+                _syncCarrierPhaseOffset = 0.0;
                 AdvancePhase(ref _phaseCarrier, _carrierHz, nyquistGuard);
                 phaseC = (float)_phaseCarrier;
             }
+            _wasSyncCarrierLocked = syncCarrierLocked;
+            _legacyHasRendered = true;
             float slipPlusHz = Math.Clamp(electricalHz * (1f + _slip), 0f, nyquistGuard);
             float slipMinusHz = Math.Clamp(electricalHz * (1f - _slip), 0f, nyquistGuard);
             AdvancePhase(ref _phaseSlipPlus, slipPlusHz, nyquistGuard);
@@ -979,27 +1016,40 @@ public sealed class VvvfMotorSynth : IMotorSynth {
                 }
             }
 
-            // ---- carrier band: discrete f_c ± k·f_e sidebands (anti-aliased) ----
+            // ---- carrier band: discrete f_c ± k·f_e and 2·f_c ± f_e sidebands (anti-aliased) ----
+            // Balanced three-phase sideband weighting: suppresses harsh >100% AM tremolo on f_c
+            // while emphasizing the characteristic f_c ± 2·f_e and 2·f_c ± f_e switching families.
             float carrierSumL = 0f;
             float carrierSumR = 0f;
             if (carrierAmp > 0f) {
-                carrierSumL += 0.55f * MathF.Sin(phaseC);
-                carrierSumR += 0.55f * MathF.Sin(phaseC + 0.11f);
+                carrierSumL += 0.48f * MathF.Sin(phaseC);
+                carrierSumR += 0.48f * MathF.Sin(phaseC + 0.09f);
                 if (_carrierHz + electricalHz < nyquistGuard) {
-                    carrierSumL += 0.45f * MathF.Sin(phaseC + phaseE);
-                    carrierSumR += 0.45f * MathF.Sin(phaseC + phaseE + 0.11f);
+                    carrierSumL += 0.16f * MathF.Sin(phaseC + phaseE);
+                    carrierSumR += 0.16f * MathF.Sin(phaseC + phaseE + 0.09f);
                 }
                 if (_carrierHz - electricalHz > 0f && _carrierHz - electricalHz < nyquistGuard) {
-                    carrierSumL += 0.45f * MathF.Sin(phaseC - phaseE);
-                    carrierSumR += 0.45f * MathF.Sin(phaseC - phaseE + 0.11f);
+                    carrierSumL += 0.16f * MathF.Sin(phaseC - phaseE);
+                    carrierSumR += 0.16f * MathF.Sin(phaseC - phaseE + 0.09f);
                 }
                 if (_carrierHz + 2f * electricalHz < nyquistGuard) {
-                    carrierSumL += 0.20f * MathF.Sin(phaseC + 2f * phaseE);
-                    carrierSumR += 0.20f * MathF.Sin(phaseC + 2f * phaseE + 0.11f);
+                    carrierSumL += 0.32f * MathF.Sin(phaseC + 2f * phaseE);
+                    carrierSumR += 0.32f * MathF.Sin(phaseC + 2f * phaseE + 0.09f);
                 }
                 if (_carrierHz - 2f * electricalHz > 0f && _carrierHz - 2f * electricalHz < nyquistGuard) {
-                    carrierSumL += 0.20f * MathF.Sin(phaseC - 2f * phaseE);
-                    carrierSumR += 0.20f * MathF.Sin(phaseC - 2f * phaseE + 0.11f);
+                    carrierSumL += 0.32f * MathF.Sin(phaseC - 2f * phaseE);
+                    carrierSumR += 0.32f * MathF.Sin(phaseC - 2f * phaseE + 0.09f);
+                }
+                float doubleCarrierHz = 2f * _carrierHz;
+                if (doubleCarrierHz + electricalHz < nyquistGuard) {
+                    float twoC = 2f * phaseC;
+                    carrierSumL += 0.16f * MathF.Sin(twoC + phaseE);
+                    carrierSumR += 0.16f * MathF.Sin(twoC + phaseE + 0.09f);
+                }
+                if (doubleCarrierHz - electricalHz > 0f && doubleCarrierHz - electricalHz < nyquistGuard) {
+                    float twoC = 2f * phaseC;
+                    carrierSumL += 0.16f * MathF.Sin(twoC - phaseE);
+                    carrierSumR += 0.16f * MathF.Sin(twoC - phaseE + 0.09f);
                 }
             }
 
@@ -1016,9 +1066,7 @@ public sealed class VvvfMotorSynth : IMotorSynth {
                 carrierNoiseR = _carrierNoiseLowPassR * _carrierNoiseNormalization * MathF.Sin(phaseC + 0.11f);
             }
 
-            // ---- structural resonances: biquad band-pass excited by the order/pattern family ----
-            float resonanceInputL = orderSumL + patternSumL;
-            float resonanceInputR = orderSumR + patternSumR;
+            // ---- structural resonances: each biquad band-pass is driven by its configured DriveOrder ----
             float resonanceSumL = 0f;
             float resonanceSumR = 0f;
             for (int i = 0; i < _resonanceCoefficients.Length; i++) {
@@ -1031,10 +1079,20 @@ public sealed class VvvfMotorSynth : IMotorSynth {
                 if (gain <= 0f) {
                     continue;
                 }
+                int driveOrder = _resonanceDriveOrder[i];
+                float driveL = patternSumL;
+                float driveR = patternSumR;
+                if (_orderFamilyBlendSmoothed > 0f
+                    && electricalHz > 0f
+                    && electricalHz * driveOrder < nyquistGuard) {
+                    float radians = phaseE * driveOrder;
+                    driveL += _orderFamilyBlendSmoothed * MathF.Sin(radians);
+                    driveR += _orderFamilyBlendSmoothed * MathF.Sin(radians + 0.05f * (i + 1));
+                }
                 resonanceSumL += gain * Biquad.Process(
-                    in _resonanceCoefficients[i], ref _resonanceStateL[i], resonanceInputL);
+                    in _resonanceCoefficients[i], ref _resonanceStateL[i], driveL);
                 resonanceSumR += gain * Biquad.Process(
-                    in _resonanceCoefficients[i], ref _resonanceStateR[i], resonanceInputR);
+                    in _resonanceCoefficients[i], ref _resonanceStateR[i], driveR);
             }
 
             // ---- broadband texture (low-passed seeded noise) ----
@@ -1051,35 +1109,33 @@ public sealed class VvvfMotorSynth : IMotorSynth {
 
             float hum = _humGain * _humEnvelope * MathF.Sin(phaseHum);
 
-            float tonalL = orderAmp * orderSumL
-                           + patternAmp * patternSumL
-                           + sideAmp * slipSumL
-                           + carrierAmp * carrierSumL
-                           + carrierNoiseAmpEffective * carrierNoiseL
-                           + resonanceSumL * orderAmp
-                           + textureAmp * textureL;
-            float tonalR = orderAmp * orderSumR
-                           + patternAmp * patternSumR
-                           + sideAmp * slipSumR
-                           + carrierAmp * carrierSumR
-                           + carrierNoiseAmpEffective * carrierNoiseR
-                           + resonanceSumR * orderAmp
-                           + textureAmp * textureR;
+            float tonalRawL = orderAmp * orderSumL
+                              + patternAmp * patternSumL
+                              + sideAmp * slipSumL
+                              + carrierAmp * carrierSumL
+                              + carrierNoiseAmpEffective * carrierNoiseL
+                              + resonanceSumL * orderAmp
+                              + textureAmp * textureL;
+            float tonalRawR = orderAmp * orderSumR
+                              + patternAmp * patternSumR
+                              + sideAmp * slipSumR
+                              + carrierAmp * carrierSumR
+                              + carrierNoiseAmpEffective * carrierNoiseR
+                              + resonanceSumR * orderAmp
+                              + textureAmp * textureR;
 
-            float declick = 1f;
-            if (_patternSwitchDeclickSamples > 0) {
-                _patternSwitchDeclickSamples--;
-                float progress = 1f - _patternSwitchDeclickSamples /
-                    (float)Math.Max(1, _patternSwitchDeclickTotal);
-                declick = progress < (1f / 3f)
-                    ? progress * 3f
-                    : (progress - (1f / 3f)) * 1.5f;
-                declick = Math.Clamp(declick, 0f, 1f);
-            }
+            // Gentle high-frequency warmth rolloff (6.5 kHz) placed before the enable gate so
+            // disabling still reaches exact bit-zero silence.
+            _outputWarmthL += _outputWarmthCoeff * (tonalRawL - _outputWarmthL);
+            _outputWarmthR += _outputWarmthCoeff * (tonalRawR - _outputWarmthR);
+            float tonalL = _outputWarmthL;
+            float tonalR = _outputWarmthR;
 
+            float declick = AdvanceDeclick();
             float enable = _enableGain;
             interleavedStereo[frame * 2] = SoftLimit((speedEnvelope * tonalL + hum) * enable * declick);
             interleavedStereo[frame * 2 + 1] = SoftLimit((speedEnvelope * tonalR + hum) * enable * declick);
+            _legacyAudioTime += _invSampleRate;
         }
     }
 
@@ -1114,18 +1170,12 @@ public sealed class VvvfMotorSynth : IMotorSynth {
                 _carrierHz = MathF.Max(_targetCarrierHz, _carrierHz - _slewPerSample);
             }
 
-            float declick = 1f;
-            if (_patternSwitchDeclickSamples > 0) {
-                _patternSwitchDeclickSamples--;
-                float progress = 1f - _patternSwitchDeclickSamples /
-                    (float)Math.Max(1, _patternSwitchDeclickTotal);
-                declick = progress < (1f / 3f)
-                    ? progress * 3f
-                    : (progress - (1f / 3f)) * 1.5f;
-                declick = Math.Clamp(declick, 0f, 1f);
-            }
+            float declick = AdvanceDeclick();
 
             _enableGain += ((_enabled ? 1f : 0f) - _enableGain) * _enableCoeff;
+            if (_enableGain < EnableSilenceThreshold) {
+                _enableGain = 0f;
+            }
             _modeGain += (targetModeGain - _modeGain) * _gainCoeff;
             float gain = _enableGain * _modeGain * declick;
             interleavedStereo[frame * 2] = SoftLimit(interleavedStereo[frame * 2] * gain);
@@ -1160,23 +1210,32 @@ public sealed class VvvfMotorSynth : IMotorSynth {
                 _carrierHz = MathF.Max(_targetCarrierHz, _carrierHz - _slewPerSample);
             }
 
-            float declick = 1f;
-            if (_patternSwitchDeclickSamples > 0) {
-                _patternSwitchDeclickSamples--;
-                float progress = 1f - _patternSwitchDeclickSamples /
-                    (float)Math.Max(1, _patternSwitchDeclickTotal);
-                declick = progress < (1f / 3f)
-                    ? progress * 3f
-                    : (progress - (1f / 3f)) * 1.5f;
-                declick = Math.Clamp(declick, 0f, 1f);
-            }
+            float declick = AdvanceDeclick();
 
             _enableGain += ((_enabled ? 1f : 0f) - _enableGain) * _enableCoeff;
+            if (_enableGain < EnableSilenceThreshold) {
+                _enableGain = 0f;
+            }
             _modeGain += (targetModeGain - _modeGain) * _gainCoeff;
             float gain = _enableGain * _modeGain * declick;
             interleavedStereo[frame * 2] = SoftLimit(interleavedStereo[frame * 2] * gain);
             interleavedStereo[frame * 2 + 1] = SoftLimit(interleavedStereo[frame * 2 + 1] * gain);
         }
+    }
+
+    /// <summary>
+    /// Smooth C1-continuous raised-cosine soft dip (1.0 -> 0.88 -> 1.0) on stage/map transitions.
+    /// Never steps discontinuously to 0.
+    /// </summary>
+    private float AdvanceDeclick() {
+        if (_patternSwitchDeclickSamples <= 0) {
+            return 1f;
+        }
+        _patternSwitchDeclickSamples--;
+        float progress = 1f - _patternSwitchDeclickSamples /
+            (float)Math.Max(1, _patternSwitchDeclickTotal);
+        float dip = 0.5f * (1f - MathF.Cos(TwoPiFloat * Math.Clamp(progress, 0f, 1f)));
+        return 1f - 0.12f * dip;
     }
 
     /// <summary>
@@ -1202,6 +1261,15 @@ public sealed class VvvfMotorSynth : IMotorSynth {
         _textureLowPassR = 0f;
         _carrierNoiseLowPassL = 0f;
         _carrierNoiseLowPassR = 0f;
+        _outputWarmthL = 0f;
+        _outputWarmthR = 0f;
+        _wasSyncCarrierLocked = false;
+        _syncCarrierPhaseOffset = 0.0;
+        _legacyHasRendered = false;
+        _legacyAudioTime = 0.0;
+        _legacyLastControlTime = -1.0;
+        _legacyClockInitialized = false;
+        _patternSwitchDeclickSamples = 0;
 
         Array.Clear(_resonanceStateL);
         Array.Clear(_resonanceStateR);
@@ -1652,9 +1720,34 @@ public sealed class VvvfMotorSynth : IMotorSynth {
         if (_patternPhaseAnchored) {
             float shared = WrapTwoPi(FiniteOr(control.ElectricalPhaseRad, 0f));
             // The physical phase is signed by rotation direction; the audio oscillator is always
-            // positive (|f_e|), so compare magnitudes.
+            // positive (|f_e|), so compare magnitudes. When a live advancing ControlTimeSeconds is
+            // present (real gameplay / clocked simulation), predict the audio oscillator at that
+            // exact timestamp instead of dragging the pitch back by the audio buffer latency.
             float sign = _rpm < 0f ? -1f : 1f;
-            _patternPhaseErrorRad = WrapPi(sign * shared - (float)_phaseElectrical);
+            float controlTime = control.ControlTimeSeconds;
+            bool hasPositiveTime = float.IsFinite(controlTime) && controlTime > 0f;
+            if (hasPositiveTime) {
+                if (!_legacyClockInitialized) {
+                    _legacyAudioTime = controlTime;
+                    _legacyLastControlTime = controlTime;
+                    _legacyClockInitialized = true;
+                    _patternPhaseErrorRad = 0f;
+                } else {
+                    double clockDelta = controlTime - _legacyAudioTime;
+                    if (Math.Abs(clockDelta) > 0.25) {
+                        _legacyAudioTime = controlTime;
+                        _legacyLastControlTime = controlTime;
+                        _patternPhaseErrorRad = 0f;
+                    } else if (controlTime > _legacyLastControlTime + 1e-6) {
+                        _legacyLastControlTime = controlTime;
+                        double predicted = _phaseElectrical + TwoPi * _electricalHz * clockDelta;
+                        _patternPhaseErrorRad = WrapPi(sign * shared - WrapFloat(predicted));
+                    }
+                }
+            } else {
+                // Static/unclocked fixtures keep direct bounded phase-anchor tracking.
+                _patternPhaseErrorRad = WrapPi(sign * shared - (float)_phaseElectrical);
+            }
         } else {
             _patternPhaseErrorRad = 0f;
         }
@@ -1854,11 +1947,25 @@ public sealed class VvvfMotorSynth : IMotorSynth {
     }
 
     private static float WrapFloat(double angle) {
+        return (float)WrapPositiveDouble(angle);
+    }
+
+    private static double WrapPositiveDouble(double angle) {
         double wrapped = angle % TwoPi;
         if (wrapped < 0.0) {
             wrapped += TwoPi;
         }
-        return (float)wrapped;
+        return wrapped;
+    }
+
+    private static double WrapSignedDouble(double angle) {
+        double wrapped = angle % TwoPi;
+        if (wrapped > Math.PI) {
+            wrapped -= TwoPi;
+        } else if (wrapped < -Math.PI) {
+            wrapped += TwoPi;
+        }
+        return wrapped;
     }
 
     // ---------------------------------------------------------------------------------------------
