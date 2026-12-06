@@ -38,11 +38,13 @@ public sealed class PlayerVehicleAudioSource : IDisposable {
     private Vector3 _lastPosition;
     private string _lastDiscontinuityReason = "";
     private ulong _discontinuityCount;
+    private double _lastCrashSeconds = -1.0;
 
     public PlayerVehicleAudioSource(VehicleController vehicle, AudioEntityKey key) {
         _vehicle = vehicle ?? throw new ArgumentNullException(nameof(vehicle));
         _key = key.IsValid ? key : DeriveKey(vehicle, key);
         _vehicle.PhysicsStepCompleted += OnPhysicsStep;
+        _vehicle.BodyEntered += OnBodyEntered;
     }
 
     /// <summary>本车稳定声音实体键（无效输入会在构造时派生一个合法键）。</summary>
@@ -132,6 +134,7 @@ public sealed class PlayerVehicleAudioSource : IDisposable {
         _disposed = true;
         try {
             _vehicle.PhysicsStepCompleted -= OnPhysicsStep;
+            _vehicle.BodyEntered -= OnBodyEntered;
         } catch {
             // The vehicle may already be freed; the subscription dies with it.
         }
@@ -183,8 +186,33 @@ public sealed class PlayerVehicleAudioSource : IDisposable {
         _captureCount++;
     }
 
-    private void MarkDiscontinuityThenCapture(string reason) {
-        _events.Clear();
+    /// <summary>
+    /// Body contact → crash transient. The original collision path gates on a 15 km/h impact and a
+    /// short per-actor lock; the audio controller applies the same threshold/variant selection.
+    /// </summary>
+    private void OnBodyEntered(Node body) {
+        if (_disposed || !_hasBaseline || _vehicle == null || !GodotObject.IsInstanceValid(_vehicle)) {
+            return;
+        }
+        float speed = MathF.Abs(_vehicle.ForwardSpeed);
+        if (!float.IsFinite(speed) || speed < 4.17f) {
+            return;
+        }
+        double now = Time.GetTicksMsec() / 1000.0;
+        if (_lastCrashSeconds >= 0.0 && now - _lastCrashSeconds < 0.25) {
+            return;
+        }
+        _lastCrashSeconds = now;
+        _events.TryEnqueue(new VehicleAudioEvent {
+            Key = _key,
+            Sequence = _lastSequence,
+            TimeSeconds = _current.SimulationTimeSeconds,
+            Kind = VehicleAudioEventKind.Crash,
+            FloatPayload = speed,
+        });
+    }
+
+    private void MarkDiscontinuityThenCapture(string reason) {        _events.Clear();
         _lastDiscontinuityReason = reason;
         _discontinuityCount++;
         _events.TryEnqueue(new VehicleAudioEvent {
@@ -236,6 +264,11 @@ public sealed class PlayerVehicleAudioSource : IDisposable {
         }
 
         _current.HornHeld = vehicle.Commands != null && vehicle.Commands.Horn;
+        if (vehicle.Lights != null) {
+            _current.IndicatorLeft = vehicle.Lights.IndicatorLeft;
+            _current.IndicatorRight = vehicle.Lights.IndicatorRight;
+            _current.Hazard = vehicle.Lights.Hazard;
+        }
     }
 
     private static EngineAudioFrame BuildEngineFrame(

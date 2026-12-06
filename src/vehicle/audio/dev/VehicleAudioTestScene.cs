@@ -822,15 +822,17 @@ public partial class VehicleAudioTestScene : Node3D {
         // Original XMQ parity constants (recon §11.5): four layers share the same base gain 0.330
         // (GainDb=-9.63), rpm/load are slew-filtered inputs, and no equal-power normalization is applied.
         float baseGain = EngineAudioDerivation.DbToLinear(-9.63f); // 0.330
+        float rpmScale = diesel.Engine.RpmScale;
         int idleIndex = IndexOfLayerId(diesel.Engine, "idle");
         int lowIndex = IndexOfLayerId(diesel.Engine, "combustion_low");
         int highIndex = IndexOfLayerId(diesel.Engine, "combustion_high");
         int tickIndex = IndexOfLayerId(diesel.Engine, "mechanical_tick");
         int layerCount = model.LayerCount;
-        float expectedIdle600 = baseGain * (1f - 600f / 1500f);   // 0.198
-        float expectedIdle1200 = baseGain * (1f - 1200f / 1500f); // 0.066
-        float highClampX1500 = LayerClampX(diesel.Engine.Layers[highIndex], 1500f);
-        float tickClampX1500 = LayerClampX(diesel.Engine.Layers[tickIndex], 1500f);
+        float expectedIdle600 = baseGain * (1f - 600f * rpmScale / 1500f);
+        float expectedIdle1200 = baseGain * (1f - 1200f * rpmScale / 1500f);
+        float expectedIdle2200 = baseGain * Mathf.Clamp(1f - 2200f * rpmScale / 1500f, 0f, 1f);
+        float highClampX1500 = LayerClampX(diesel.Engine.Layers[highIndex], 1500f * rpmScale);
+        float tickClampX1500 = LayerClampX(diesel.Engine.Layers[tickIndex], 1500f * rpmScale);
 
         // ---- idle baseline: idle = base×(1−rpm/max_rpm), Natural pitch; low constant; high/tick need load ----
         EngineAudioFrame idleFrame = MakeEngineFrame(600f, 0f, 60f, 60f, 1000f, dragNm: 20f, throttle01: 0f);
@@ -847,7 +849,7 @@ public partial class VehicleAudioTestScene : Node3D {
                       && model.CombustionLoad01 > 0.001f
                       && Mathf.IsEqualApprox(model.SmoothedRpm, 600f);
         Check("[A3]", "idle-baseline", idleOk,
-            $"rpm={model.SmoothedRpm:F0} idle={idleLayer.Gain01:F4} (expect {expectedIdle600:F4}=base×0.6) "
+            $"rpm={model.SmoothedRpm:F0} idle={idleLayer.Gain01:F4} (expect {expectedIdle600:F4}=base×k) "
             + $"idlePitch={idleLayer.PitchScale:F3} low={lowBaseline:F4} high={highBaseline:F4} "
             + $"tick={tickBaseline:F4} combustionLoad={model.CombustionLoad01:F3} audible={idleLayer.Audible}");
 
@@ -873,8 +875,8 @@ public partial class VehicleAudioTestScene : Node3D {
             if (config.PitchMode != EngineAudioPitchMode.RpmMapped) {
                 continue;
             }
-            if (!(stagePitches[0][layer] < stagePitches[1][layer]
-                  && stagePitches[1][layer] < stagePitches[2][layer])) {
+            if (!(stagePitches[0][layer] <= stagePitches[1][layer]
+                  && stagePitches[1][layer] <= stagePitches[2][layer])) {
                 pitchMonotonic = false;
             }
             for (int s = 0; s < stages.Length; s++) {
@@ -884,20 +886,20 @@ public partial class VehicleAudioTestScene : Node3D {
         }
         float expectedHighAt2200 = baseGain * Mathf.Clamp(
             diesel.Engine.Layers[highIndex].GainRpmWeight
-            * LayerClampX(diesel.Engine.Layers[highIndex], 2200f), 0f, 1f);
+            * LayerClampX(diesel.Engine.Layers[highIndex], 2200f * rpmScale), 0f, 1f);
         float expectedTickAt2200 = baseGain * Mathf.Clamp(
             diesel.Engine.Layers[tickIndex].GainRpmWeight
-            * LayerClampX(diesel.Engine.Layers[tickIndex], 2200f), 0f, 1f);
+            * LayerClampX(diesel.Engine.Layers[tickIndex], 2200f * rpmScale), 0f, 1f);
         bool gainsOk = Mathf.Abs(stageGains[0][idleIndex] - expectedIdle600) < 0.002f
                        && Mathf.Abs(stageGains[1][idleIndex] - expectedIdle1200) < 0.002f
-                       && stageGains[2][idleIndex] < 0.002f
+                       && Mathf.Abs(stageGains[2][idleIndex] - expectedIdle2200) < 0.002f
                        && Mathf.Abs(stageGains[0][lowIndex] - baseGain) < 0.002f
                        && Mathf.Abs(stageGains[2][lowIndex] - baseGain) < 0.002f
                        && Mathf.Abs(stageGains[2][highIndex] - expectedHighAt2200) < 0.002f
                        && Mathf.Abs(stageGains[2][tickIndex] - expectedTickAt2200) < 0.002f;
         Check("[A3]", "free-rev-gains", gainsOk,
             $"idle 600/1200/2200=[{stageGains[0][idleIndex]:F3},{stageGains[1][idleIndex]:F3},{stageGains[2][idleIndex]:F3}] "
-            + $"(expect {expectedIdle600:F3},{expectedIdle1200:F3},0) low@2200={stageGains[2][lowIndex]:F3} "
+            + $"(expect {expectedIdle600:F3},{expectedIdle1200:F3},{expectedIdle2200:F3}) low@2200={stageGains[2][lowIndex]:F3} "
             + $"(Constant {baseGain:F3}) high@2200={stageGains[2][highIndex]:F3} (expect {expectedHighAt2200:F3}) "
             + $"tick@2200={stageGains[2][tickIndex]:F3} (expect {expectedTickAt2200:F3})");
         Check("[A3]", "free-rev-pitch", idlePitchNatural && pitchMonotonic && pitchInWindow,
@@ -916,20 +918,22 @@ public partial class VehicleAudioTestScene : Node3D {
         float expectedHigh1 = baseGain * Mathf.Clamp(1.3f * highClampX1500 + 0.5f, 0f, 1f);
         float expectedTick0 = baseGain * Mathf.Clamp(tickClampX1500, 0f, 1f);
         float expectedTick1 = baseGain * Mathf.Clamp(tickClampX1500 + 0.3f, 0f, 1f);
+        float expectedIdle1500 = baseGain * Mathf.Clamp(1f - 1500f * rpmScale / 1500f, 0f, 1f);
         bool loadOk = Mathf.Abs(load0[lowIndex] - baseGain) < 0.002f
                       && Mathf.Abs(load1[lowIndex] - baseGain) < 0.002f
                       && Mathf.Abs(load0[highIndex] - expectedHigh0) < 0.002f
                       && Mathf.Abs(load1[highIndex] - expectedHigh1) < 0.002f
                       && Mathf.Abs(load0[tickIndex] - expectedTick0) < 0.002f
                       && Mathf.Abs(load1[tickIndex] - expectedTick1) < 0.002f
-                      && load0[idleIndex] < 0.002f && load1[idleIndex] < 0.002f;
+                      && Mathf.Abs(load0[idleIndex] - expectedIdle1500) < 0.002f
+                      && Mathf.Abs(load1[idleIndex] - expectedIdle1500) < 0.002f;
         Check("[A3]", "load-modulation", loadOk,
             $"low {load0[lowIndex]:F3}->{load1[lowIndex]:F3} (Constant {baseGain:F3}); "
             + $"high {load0[highIndex]:F3}->{load1[highIndex]:F3} "
             + $"(expect {expectedHigh0:F3}->{expectedHigh1:F3}); "
             + $"tick {load0[tickIndex]:F3}->{load1[tickIndex]:F3} "
             + $"(expect {expectedTick0:F3}->{expectedTick1:F3}); "
-            + $"idle {load0[idleIndex]:F4}->{load1[idleIndex]:F4} (rpm 1500 ≥ max 1500)");
+            + $"idle {load0[idleIndex]:F4}->{load1[idleIndex]:F4} (expect {expectedIdle1500:F4} at 1500)");
 
         // ---- rpm slew (FUN_005040c0): +800 rpm/s up, −400 rpm/s down ----
         model.UpdateDiscontinuous(MakeEngineFrame(600f, 0f, 60f, 60f, 1000f, throttle01: 0f), 0.01f);
@@ -1038,7 +1042,7 @@ public partial class VehicleAudioTestScene : Node3D {
                        && Mathf.Abs(coastLow - baseGain) < 0.002f
                        && Mathf.Abs(coastHigh - expectedCoastHigh) < 0.002f
                        && Mathf.Abs(coastTick - expectedCoastTick) < 0.002f
-                       && coastIdle < 0.002f;
+                       && Mathf.Abs(coastIdle - expectedIdle1500) < 0.002f;
         Check("[A3]", "coasting-overrun", coastOk,
             $"combustionLoad={model.CombustionLoad01:F4} overrunLoad={model.OverrunLoad01:F3} "
             + $"shaftW={model.ShaftPowerW:F0} low={coastLow:F3} (Constant {baseGain:F3}) "
@@ -1150,7 +1154,7 @@ public partial class VehicleAudioTestScene : Node3D {
         fresh.Update(idleAgain, 0.01f);
         bool snap = Mathf.IsEqualApprox(model.SmoothedRpm, 600f)
                     && Mathf.Abs(model.SmoothedLoad01) < 1e-6f
-                    && Mathf.IsEqualApprox(model.RpmUsed, 600f);
+                    && Mathf.IsEqualApprox(model.RpmUsed, 600f * rpmScale);
         for (int layer = 0; layer < layerCount; layer++) {
             EngineAudioLayerOutput a = model.GetLayerOutput(layer);
             EngineAudioLayerOutput b = fresh.GetLayerOutput(layer);
@@ -2341,7 +2345,7 @@ public partial class VehicleAudioTestScene : Node3D {
                          && xmqProfile.ProfileId == "sii:sound.xmq.ext"
                          && xmqProfile.Fidelity == "sii"
                          && xmqProfile.Engine.Layers.Count == 4
-                         && xmqProfile.Samples.Count == 7
+                         && xmqProfile.Samples.Count == 45
                          && xmqProfile.Samples.All(sample => sample.Available)
                          && idle is { Kind: EngineAudioLayerKind.Idle, MinRpm: 100f, MaxRpm: 500f,
                                       PitchMode: EngineAudioPitchMode.Natural,
@@ -2361,6 +2365,12 @@ public partial class VehicleAudioTestScene : Node3D {
                                           && Mathf.IsEqualApprox(tick.MaxPitch, 1f)
                          && xmqProfile.Door.OpenSampleId == "sii_door_open"
                          && xmqProfile.Horn.SampleId == "sii_horn"
+                         && xmqProfile.Body.Get(VehicleBodySoundKind.AirBrake).Count == 6
+                         && xmqProfile.Body.Get(VehicleBodySoundKind.AirBrake)[0].Looped == false
+                         && xmqProfile.Body.Get(VehicleBodySoundKind.CrashMetal).Count == 5
+                         && xmqProfile.Body.Get(VehicleBodySoundKind.PassengerScream).Count == 6
+                         && xmqProfile.Body.First(VehicleBodySoundKind.Reverse) is { Is2D: true }
+                         && xmqProfile.Body.First(VehicleBodySoundKind.ChangeGear) is { Is2D: false }
                          && xmqProfile.IsSampleAvailable("sii_engine_idle");
         Check("[A9]", "compile-xmq-profile", profileOk,
             xmqProfile == null
@@ -2401,6 +2411,8 @@ public partial class VehicleAudioTestScene : Node3D {
                             && audio.ProfileStatus == VehicleAudioProfileLoadStatus.LoadedFromSii
                             && audio.Profile?.ProfileId == "sii:sound.xmq.ext"
                             && audio.Profile?.Engine.Layers.Count == 4
+                            && audio.BodyVoiceCount == 38
+                            && audio.Profile?.Body.Get(VehicleBodySoundKind.AirBrake).Count == 6
                             && audio.ProfileMessage.Contains("sound.xmq.ext", StringComparison.Ordinal);
             Check("[A9]", "loader-attaches-sii-profile", attached,
                 audio == null
@@ -2408,6 +2420,47 @@ public partial class VehicleAudioTestScene : Node3D {
                     : $"source={audio.ProfileSource} status={audio.ProfileStatus} "
                       + $"id={audio.Profile?.ProfileId} layers={audio.Profile?.Engine.Layers.Count} "
                       + $"msg='{Shorten(audio.ProfileMessage, 100)}'");
+
+            bool bodyTriggered = false;
+            if (audio != null) {
+                await WaitProcessUntil(() => audio.IsAudible, MaxFrames(3f));
+                audio.PlayCurrentStop();
+                await ProcessFrames(2);
+                bodyTriggered = audio.IsBodySoundPlaying(VehicleBodySoundKind.CurrentStop);
+            }
+            Check("[A9]", "body-one-shot", bodyTriggered,
+                audio == null
+                    ? "audio=null"
+                    : $"audible={audio.IsAudible} bodyVoices={audio.BodyVoiceCount} "
+                      + $"currentStopPlaying={bodyTriggered}");
+
+            bool bonusPlayed = false;
+            bool crashPlayed = false;
+            if (audio != null) {
+                audio.PlayBonus(true);
+                await ProcessFrames(2);
+                bonusPlayed = audio.IsBodySoundPlaying(VehicleBodySoundKind.PlusBonus);
+                audio.PlayCrash(20f);
+                await ProcessFrames(2);
+                crashPlayed = audio.IsBodySoundPlaying(VehicleBodySoundKind.CrashMetal)
+                              || audio.IsBodySoundPlaying(VehicleBodySoundKind.CrashSoft)
+                              || audio.IsBodySoundPlaying(VehicleBodySoundKind.CrashScratch);
+            }
+            Check("[A9]", "body-event-oneshots", bonusPlayed && crashPlayed,
+                $"plusBonus={bonusPlayed} crash={crashPlayed}");
+
+            // Hold the service brake for 3 s and count air-brake one-shots. The original schedules a
+            // random release hiss roughly once per second while braking, not one every frame.
+            int airBrakeCount = 0;
+            if (audio != null) {
+                loaded.Input.Brake = 1f;
+                await Frames(180);
+                airBrakeCount = audio.AirBrakePlayCount;
+                loaded.Input.Brake = 0f;
+                await Frames(2);
+            }
+            Check("[A9]", "air-brake-rate", airBrakeCount is >= 1 and <= 2,
+                $"3s brake held -> airBrakePlays={airBrakeCount} (expect 1..2, never overlapping)");
         } catch (Exception e) {
             RecordFailure("[A9]", "loader-attaches-sii-profile", $"{e.GetType().Name}: {e.Message}");
         } finally {

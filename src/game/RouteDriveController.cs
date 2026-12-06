@@ -113,6 +113,7 @@ public partial class RouteDriveController : Node {
     bool _closingDoors;
     bool _serviceParkingBrakeOwned;
     VehicleController? _contactVehicle;
+    VehicleAudioController? _vehicleAudio;
 
     // Stop-skip detection ("冲站"): arm once the bus has been on the approach side of the target
     // stop, then score the skip when it is more than ArrivalRadius past the stop on the same lane.
@@ -312,6 +313,7 @@ public partial class RouteDriveController : Node {
         }
         _contactVehicle = Vehicle;
         _contactVehicle.BodyEntered += OnVehicleBodyEntered;
+        _vehicleAudio = VehicleAudioController.Find(Vehicle);
     }
 
     void OnVehicleBodyEntered(Node body) {
@@ -349,6 +351,7 @@ public partial class RouteDriveController : Node {
             _contactVehicle.BodyEntered -= OnVehicleBodyEntered;
         }
         _contactVehicle = null;
+        _vehicleAudio = null;
     }
 
     public override void _PhysicsProcess(double delta) {
@@ -465,6 +468,9 @@ public partial class RouteDriveController : Node {
                     ? $"Drove past stop #{stop.Order} without serving it: {points} ({StopLabel(target)})"
                     : $"Drove past stop #{stop.Order} without serving it ({StopLabel(target)})";
                 GD.Print($"RouteDriveController: {LastMessage} (next stop {Session.NextStopIndex})");
+                if (points != 0) {
+                    _vehicleAudio?.PlayBonus(false);
+                }
                 _skipArmed = false;
                 _skipArmStop = -1;
                 _stoppedTimer = 0f;
@@ -538,6 +544,16 @@ public partial class RouteDriveController : Node {
         }
         LastArrival = arrival;
 
+        // Original body sound slots: current-stop announcement + boarding reaction / score jingle.
+        _vehicleAudio?.PlayCurrentStop();
+        if (arrival.PassengersBoarding > 0) {
+            _vehicleAudio?.PlayPassengerEnter();
+            _vehicleAudio?.PlayMoney();
+        }
+        if (arrival.PassengersLeftBehind > 0) {
+            _vehicleAudio?.PlayBonus(false);
+        }
+
         // Original 0x15: precision reward for stopping close to the marker and aligned with the
         // approach direction (decompiled FUN_004e2150: lateral 0.25→0.5 m, longitudinal 1.0→2.5 m,
         // heading 11→23°, each term up to 20 points). The retail controller emits it during the
@@ -556,6 +572,7 @@ public partial class RouteDriveController : Node {
                 if (precision > 0) {
                     LastMessage = $"Stop precision bonus: +{precision}";
                     GD.Print($"RouteDriveController: stop precision at stop #{stop.Order} +{precision}");
+                    _vehicleAudio?.PlayBonus(true);
                 }
             }
         }
@@ -705,6 +722,7 @@ public partial class RouteDriveController : Node {
         Session.CompleteStop();
         if (Session.Phase != RouteSessionPhase.Finished) {
             ReleaseServiceParkingBrake();
+            _vehicleAudio?.PlayNextStop();
         }
         LastMessage = Session.Phase == RouteSessionPhase.Finished
             ? "All stops served - mission finished"

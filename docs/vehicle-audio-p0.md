@@ -121,7 +121,7 @@ src/vehicle/audio/dev/VehicleAudioTestScene.cs
     "idleRpmReference": 600, "maxRpmReference": 2200,
     "dragTorqueReferenceNm": 300, "exhaustBrakeReferenceNm": 420,
     "normalizeLayerGains": false,
-    "rpmScale": 1.0, "rpmSlewUpPerSecond": 800, "rpmSlewDownPerSecond": 400,
+    "rpmScale": 0.63, "rpmSlewUpPerSecond": 800, "rpmSlewDownPerSecond": 400,
     "loadSlewUpPerSecond": 1.7, "loadSlewDownPerSecond": 1.8, "useThrottleLoad": true,
     "layers": [
       { "id": "idle", "kind": "Idle", "sample": "engine_idle", "minRpm": 100, "maxRpm": 1500,
@@ -153,8 +153,8 @@ src/vehicle/audio/dev/VehicleAudioTestScene.cs
 >    `tick = base×clamp(1.0×clampx+0.3×load)`。用 110 ms 驾驶采样复核：high 拟合 R²=1.000。
 > 2. `clampx = clamp((rpm−minRpm)/(maxRpm−minRpm))`；音高公式 `pitch = lerp(minPitch,maxPitch,clampx)`
 >    （low/high 各自反推 RPM 平均差 4.5）。
-> 3. 输入平滑：rpm 按 +800/−400 rpm/s 斜率再乘 `rpmScale`（原版 0.63，把物理转速换到 SII 窗口域；
->    本移植的 rpm 与窗口同域，取 1.0）；load 取油门（actor+0x13C），按 +1.7/−1.8 /s 平滑；
+> 3. 输入平滑：rpm 按 +800/−400 rpm/s 斜率再乘 `rpmScale`（原版 0.63；本轮内置/SII/JSON 统一 0.63）；
+>    load 取油门（actor+0x13C），按 +1.7/−1.8 /s 平滑；
 >    原版释放条件是 actor+0x140（低速蠕行/自动油门斜坡，`veh+0xB8`）> 0.05，本移植以制动/收油近似
 >    （实践中目标=油门，制动/收油都会使目标低于当前，行为等价）。
 > 4. idle 层**从不写音高字段**，构造默认 1.0 → `pitchMode=Natural`；`normalizeLayerGains=false`
@@ -385,14 +385,19 @@ SII 只提供素材、RPM 窗口和音高窗口；四层增益公式是原版代
 目标与 `normalizeLayerGains=false` 均沿用内置 parity 配置。门/喇叭取同组 `door_open/door_close/horn`；
 喇叭循环、门一次性。
 
+同一 `sound_group_data` 里的其余槽位也全部编译为 `CompiledBodyAudioProfile`：`air_brake[6]`、
+`change_gear`、`reverse`、`blinker`、`exit_request`、`next_stop`、`current_stop`、`money`、
+`plus_bonus`、`minus_bonus`、`passenger_happy/unhappy/enter`、`crash_metal/soft/scratch`、
+`passenger_scream`。`is_2d` 随采样保留，播放层据此选择 2D/3D player。
+
 ### 10.3 回退与边界
 
 - `sdata_ext` 缺失 / 未能在 `def/vehicle/sound/*.sii` 找到 / 四层全部无效 → builder 返回 null，
   沿用内置 `default_diesel`（不静音、不阻断加载）。
 - 单个层 RPM 窗口非法（`max_rpm <= min_rpm`）只跳过该层，其余层仍生效（诊断写入 `ProfileMessage`）。
 - `sdata_int` 已解析但**尚未使用**：发行数据里是空组，且当前没有车内传递/遮挡音频阶段。
-- 原版单位换算（`RpmScale=0.63`）未用于本链：本移植的物理 RPM 与 SII 窗口同域，取 1.0（与内置
-  parity 配置一致）；若某 mod 的窗口与物理量程明显不同，可在后续 profile 层增加标定，而不是改代码。
+- 原版单位换算 `RpmScale=0.63` 现已用于本链（内置配置、SII 配置、JSON 缺省值统一 0.63）。若某 mod
+  的窗口与物理量程明显不同，仍应通过 profile 的 `rpmScale` 标定，而不是改代码。
 - 不同车辆现在会选不同声组（如 `XMQ61271 → sound.xmq.ext`、`remark1 → sound.old.ext`），
   不再全部共用 `old-ext` 素材。
 
@@ -400,6 +405,58 @@ SII 只提供素材、RPM 窗口和音高窗口；四层增益公式是原版代
 
 | 命令 | 结果 |
 |---|---|
-| `dotnet run --project tools/BusDriver.Smoke -- --sii-audio-tests` | 6/6 PASS（四层映射、窗口/音高、VFS 可用性、null/skip 回退） |
-| `… --headless --fixed-fps 60 scenes/dev/VehicleAudioTest.tscn` | **PASS 87/87，0 skipped，exit 0**；A9 覆盖 `sdata_ext` 解析、XMQ profile 编译、按车型选择（XMQ vs old-ext）、`VehicleLoader` 端到端挂接 `LoadedFromSii` |
-| `… --headless --fixed-fps 60 scenes/dev/VehicleSystemsTest.tscn` | PASS 40/40（车辆加载/门/灯/HUD 无回归） |
+| `dotnet run --project tools/BusDriver.Smoke -- --sii-audio-tests` | 7/7 PASS（四层映射、body 槽位/2D 标记、窗口/音高、VFS 可用性、null/skip 回退） |
+| `… --headless --fixed-fps 60 scenes/dev/VehicleAudioTest.tscn` | **PASS 91/91，0 skipped，exit 0**；A9 覆盖 `sdata_ext` 解析、XMQ profile 编译（45 个采样 / 38 个 body 声部）、按车型选择（XMQ vs old-ext）、`VehicleLoader` 端到端挂接 `LoadedFromSii` |
+| `… --headless --fixed-fps 60 scenes/dev/VehicleSystemsTest.tscn` | PASS 89/89（车辆加载/门/灯/HUD 无回归） |
+
+## 11. 按原版声组补全车辆音频（2026-12-05）
+
+本轮把 `sound_group_data` 的**全部**槽位接入运行时，不再只保留四个引擎层 + 门 + 喇叭。
+
+### 11.1 数据与声部
+
+- `SoundGroupData.Init` 现在解析索引数组（`air_brake[0..5]`、`crash_metal/soft/scratch`、
+  `passenger_scream`），此前这些属性存在但从未填充。
+- `SiiVehicleSoundProfileBuilder` 把所有槽位映射为 `SiiVehicleSoundDefinition`；
+  `SiiVehicleAudioProfileBuilder` 编译为 `CompiledBodyAudioProfile`。XMQ 组实测 45 个采样、
+  38 个 body 声部。
+- 每个 body 槽创建一个 player：`is_2d` 用 `AudioStreamPlayer`，其余用 `AudioStreamPlayer3D`
+  （Godot 默认衰减，`UnitSize=20`、`MaxDistance=40`，对应原版 20/40 m 量级）。
+
+### 11.2 播放行为
+
+- 四个引擎层在发动机运行期间**一直循环播放**，只改音量/音高；不再因增益低于阈值而 `Stop()`
+  造成循环相位重置。熄火时 0.5 s 包络淡出后停止，再启动时淡入。
+- RPM 四个层仍按原版公式，`rpmScale=0.63`。
+- 车门改为 2D（原版 `door_open/door_close` 的 `is_2d: true`），喇叭与引擎/气刹/换挡/碰撞保持 3D。
+- 事件与状态：
+  - 挡位变化 → `change_gear` 一次性；
+  - 挡位 = −1 → `reverse` 2D 循环，退出倒挡停止；
+  - 左/右转向灯或双闪 → `blinker` 2D 循环；
+  - 服务制动 > 0.1 时按原版 1 s 计时器播放随机 `air_brake`；同一时间只允许一个该样本在播，
+    播完才会重新武装，避免 0.6–1.9 s 的样本重叠成持续气刹声；
+  - 车身接触且相对速度 ≥15 km/h → 随机 `crash_metal/soft/scratch`（0.25 s 冷却）；
+  - 到站 → `current_stop`；发车 → `next_stop`；精准停站 → `plus_bonus`；
+    乘客遗留 → `minus_bonus`；上客 → `passenger_enter`。
+- 暂停/静音/销毁/传送：停止全部 body 声部并释放声部租约；恢复/继续后循环声按当前状态重新起播，
+  一次性声不补播。
+
+### 11.3 验证
+
+| 命令 | 结果 |
+|---|---|
+| `dotnet run --project tools/BusDriver.Smoke -- --sii-audio-tests` | 7/7 PASS |
+| `… --headless --fixed-fps 60 scenes/dev/VehicleAudioTest.tscn` | PASS 91/91，exit 0 |
+| `… --headless --fixed-fps 60 scenes/dev/VehicleSystemsTest.tscn` | PASS 89/89 |
+| `… --headless --fixed-fps 60 scenes/dev/VehicleDynamicsTest.tscn` | PASS 14/14 |
+| `BUSDRIVER_ROUTE_SELFTEST=1 … scenes/dev/RouteDriveTest.tscn` | PASS，exit 0 |
+
+### 11.4 仍与录音/听感标定有关的边界
+
+- SII 的 `min_rpm/max_rpm` 是旧声组参数，本轮按原版 0.63 缩放后直接使用；某车型若物理 RPM 域
+  与窗口明显不符，应通过 `rpmScale` 或 profile 标定，而不是改公式。
+- Godot 默认 3D 衰减不是原版的线性 20→40 m 曲线；本轮按“用引擎默认衰减”的约定只设置量级，
+  未自行实现衰减函数。
+- `passenger_happy/unhappy/enter` 在原版是循环槽，本轮按一次性触发（上车/遗留事件），
+  未接“持续上下客循环”状态。
+- `exit_request`/`money` 已编译并暴露 API，但任务层目前没有对应的请求/金钱事件可挂。

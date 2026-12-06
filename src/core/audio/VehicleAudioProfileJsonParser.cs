@@ -34,7 +34,7 @@ namespace BusDriver.Core.Audio;
 ///     "dragTorqueReferenceNm": 300,            // 可选；缺省 300；(0, 1e6]
 ///     "exhaustBrakeReferenceNm": 420,          // 可选；缺省 420；(0, 1e6]
 ///     "normalizeLayerGains": true,             // 可选；缺省 true（等功率余量）；原版 parity 配置应为 false
-///     "rpmScale": 1.0,                         // 可选；缺省 1；(0, 16]；原版 0.63（物理 rpm→SII 窗口域）
+///     "rpmScale": 0.63,                        // 可选；缺省 0.63；(0, 16]；SII 窗口前的转速缩放
 ///     "rpmSlewUpPerSecond": 800,               // 可选；缺省 800；> 0
 ///     "rpmSlewDownPerSecond": 400,             // 可选；缺省 400；> 0
 ///     "loadSlewUpPerSecond": 1.7,              // 可选；缺省 1.7；> 0
@@ -287,7 +287,7 @@ internal static class VehicleAudioProfileJsonParser {
         bool normalizeLayerGains = ReadBool(
             engineElement, "normalizeLayerGains", "engine", fallback: true);
 
-        float rpmScale = ReadFloat(engineElement, "rpmScale", "engine", fallback: 1f);
+        float rpmScale = ReadFloat(engineElement, "rpmScale", "engine", fallback: 0.63f);
         if (!float.IsFinite(rpmScale) || rpmScale <= 0f || rpmScale > 16f) {
             throw Error("engine.rpmScale", "must be within (0, 16]");
         }

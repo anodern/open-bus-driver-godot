@@ -363,6 +363,12 @@ public struct VehicleAudioFrame {
     public AudioValue DoorOpenFraction;
     /// <summary>喇叭命令保持态（level，不是边沿）。</summary>
     public bool HornHeld;
+    /// <summary>左转向灯选中（不要求处于点亮半周期）。</summary>
+    public bool IndicatorLeft;
+    /// <summary>右转向灯选中。</summary>
+    public bool IndicatorRight;
+    /// <summary>双闪开启。</summary>
+    public bool Hazard;
 
     public readonly bool IsValid => Key.IsValid;
 }
@@ -385,6 +391,12 @@ public enum VehicleAudioEventKind : byte {
 
     /// <summary>挡位变化（<see cref="VehicleAudioEvent.IntPayload"/> = 新挡位）。</summary>
     GearChanged = 5,
+
+    /// <summary>
+    /// 车辆与其它刚体接触（<see cref="VehicleAudioEvent.FloatPayload"/> = 接触相对速度 m/s）。
+    /// 控制器按原版阈值/冷却选择 crash 变体。
+    /// </summary>
+    Crash = 7,
 
     /// <summary>重生/传送/世界重置：丢弃此前瞬态，重建平滑基准。</summary>
     Discontinuity = 6,

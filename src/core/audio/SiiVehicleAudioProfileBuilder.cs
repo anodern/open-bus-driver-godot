@@ -11,6 +11,8 @@ namespace BusDriver.Core.Audio;
 public sealed class SiiAudioSampleDefinition {
     public string VfsPath { get; init; } = "";
     public bool Looped { get; init; } = true;
+    /// <summary>SII <c>is_2d</c>: true = non-positional playback.</summary>
+    public bool Is2D { get; init; }
     public float GainDb { get; init; }
 }
 
@@ -50,6 +52,30 @@ public sealed class SiiVehicleSoundDefinition {
     public SiiAudioSampleDefinition? DoorOpen { get; init; }
     public SiiAudioSampleDefinition? DoorClose { get; init; }
     public SiiAudioSampleDefinition? Horn { get; init; }
+
+    // Legacy body/event slots. Arrays keep the SII order (air_brake[0..5], crash_* variants ...).
+    public IReadOnlyList<SiiAudioSampleDefinition> AirBrake { get; init; } =
+        Array.Empty<SiiAudioSampleDefinition>();
+    public SiiAudioSampleDefinition? ChangeGear { get; init; }
+    public SiiAudioSampleDefinition? Reverse { get; init; }
+    public SiiAudioSampleDefinition? Blinker { get; init; }
+    public SiiAudioSampleDefinition? StopRequest { get; init; }
+    public SiiAudioSampleDefinition? NextStop { get; init; }
+    public SiiAudioSampleDefinition? CurrentStop { get; init; }
+    public SiiAudioSampleDefinition? Money { get; init; }
+    public SiiAudioSampleDefinition? PlusBonus { get; init; }
+    public SiiAudioSampleDefinition? MinusBonus { get; init; }
+    public SiiAudioSampleDefinition? PassengerHappy { get; init; }
+    public SiiAudioSampleDefinition? PassengerUnhappy { get; init; }
+    public SiiAudioSampleDefinition? PassengerEnter { get; init; }
+    public IReadOnlyList<SiiAudioSampleDefinition> CrashMetal { get; init; } =
+        Array.Empty<SiiAudioSampleDefinition>();
+    public IReadOnlyList<SiiAudioSampleDefinition> CrashSoft { get; init; } =
+        Array.Empty<SiiAudioSampleDefinition>();
+    public IReadOnlyList<SiiAudioSampleDefinition> CrashScratch { get; init; } =
+        Array.Empty<SiiAudioSampleDefinition>();
+    public IReadOnlyList<SiiAudioSampleDefinition> PassengerScream { get; init; } =
+        Array.Empty<SiiAudioSampleDefinition>();
 }
 
 /// <summary>
@@ -110,6 +136,7 @@ public static class SiiVehicleAudioProfileBuilder {
                 Id = sampleId,
                 VfsPath = layer.Sample.VfsPath,
                 Looped = layer.Sample.Looped,
+                Is2D = layer.Sample.Is2D,
                 GainDb = layer.Sample.GainDb,
                 Available = true,
             });
@@ -139,9 +166,68 @@ public static class SiiVehicleAudioProfileBuilder {
             return null;
         }
 
-        string doorOpenId = AddBodySample(samples, "sii_door_open", definition.DoorOpen, looped: false);
-        string doorCloseId = AddBodySample(samples, "sii_door_close", definition.DoorClose, looped: false);
-        string hornId = AddBodySample(samples, "sii_horn", definition.Horn, looped: true);
+        CompiledAudioSample? doorOpen = AddBodySample(samples, "sii_door_open", definition.DoorOpen);
+        CompiledAudioSample? doorClose = AddBodySample(samples, "sii_door_close", definition.DoorClose);
+        CompiledAudioSample? horn = AddBodySample(samples, "sii_horn", definition.Horn);
+
+        // Every remaining legacy slot is a plain one-shot/loop instance in the original group.
+        // The arrays are kept in SII order so random selection matches the shipped data.
+        var body = new Dictionary<VehicleBodySoundKind, IReadOnlyList<CompiledBodySound>>();
+        AddSingleBody(VehicleBodySoundKind.ChangeGear, "sii_change_gear", definition.ChangeGear);
+        AddSingleBody(VehicleBodySoundKind.Reverse, "sii_reverse", definition.Reverse);
+        AddSingleBody(VehicleBodySoundKind.Blinker, "sii_blinker", definition.Blinker);
+        AddSingleBody(VehicleBodySoundKind.StopRequest, "sii_stop_request", definition.StopRequest);
+        AddSingleBody(VehicleBodySoundKind.NextStop, "sii_next_stop", definition.NextStop);
+        AddSingleBody(VehicleBodySoundKind.CurrentStop, "sii_current_stop", definition.CurrentStop);
+        AddSingleBody(VehicleBodySoundKind.Money, "sii_money", definition.Money);
+        AddSingleBody(VehicleBodySoundKind.PlusBonus, "sii_plus_bonus", definition.PlusBonus);
+        AddSingleBody(VehicleBodySoundKind.MinusBonus, "sii_minus_bonus", definition.MinusBonus);
+        AddSingleBody(VehicleBodySoundKind.PassengerHappy, "sii_passenger_happy", definition.PassengerHappy);
+        AddSingleBody(VehicleBodySoundKind.PassengerUnhappy, "sii_passenger_unhappy", definition.PassengerUnhappy);
+        AddSingleBody(VehicleBodySoundKind.PassengerEnter, "sii_passenger_enter", definition.PassengerEnter);
+        AddBodyArray(VehicleBodySoundKind.AirBrake, "sii_air_brake", definition.AirBrake);
+        AddBodyArray(VehicleBodySoundKind.CrashMetal, "sii_crash_metal", definition.CrashMetal);
+        AddBodyArray(VehicleBodySoundKind.CrashSoft, "sii_crash_soft", definition.CrashSoft);
+        AddBodyArray(VehicleBodySoundKind.CrashScratch, "sii_crash_scratch", definition.CrashScratch);
+        AddBodyArray(VehicleBodySoundKind.PassengerScream, "sii_passenger_scream", definition.PassengerScream);
+
+        void AddSingleBody(VehicleBodySoundKind kind, string id, SiiAudioSampleDefinition? source) {
+            CompiledAudioSample? sample = AddBodySample(samples, id, source);
+            if (sample == null) {
+                return;
+            }
+            body[kind] = new[] {
+                new CompiledBodySound {
+                    SampleId = sample.Id,
+                    Is2D = sample.Is2D,
+                    Looped = sample.Looped,
+                },
+            };
+        }
+
+        void AddBodyArray(
+            VehicleBodySoundKind kind,
+            string idPrefix,
+            IReadOnlyList<SiiAudioSampleDefinition> sources) {
+            if (sources == null || sources.Count == 0) {
+                return;
+            }
+            var list = new List<CompiledBodySound>(sources.Count);
+            for (int i = 0; i < sources.Count; i++) {
+                CompiledAudioSample? sample = AddBodySample(samples, $"{idPrefix}_{i}", sources[i]);
+                if (sample == null) {
+                    continue;
+                }
+                list.Add(new CompiledBodySound {
+                    SampleId = sample.Id,
+                    Is2D = sample.Is2D,
+                    Looped = sample.Looped,
+                });
+            }
+            if (list.Count > 0) {
+                body[kind] = list;
+            }
+        }
 
         SiiEngineLayerDefinition? idle = FindLayer(definition, "idle");
         SiiEngineLayerDefinition? high = FindLayer(definition, "combustion_high");
@@ -157,7 +243,7 @@ public static class SiiVehicleAudioProfileBuilder {
                 DragTorqueReferenceNm = 300f,
                 ExhaustBrakeReferenceNm = 420f,
                 NormalizeLayerGains = false,
-                RpmScale = 1f,
+                RpmScale = 0.63f,
                 RpmSlewUpPerSecond = 800f,
                 RpmSlewDownPerSecond = 400f,
                 LoadSlewUpPerSecond = 1.7f,
@@ -166,15 +252,16 @@ public static class SiiVehicleAudioProfileBuilder {
                 Layers = layers,
             },
             Door = new CompiledDoorAudioProfile {
-                OpenSampleId = doorOpenId,
-                CloseSampleId = doorCloseId,
+                OpenSampleId = doorOpen?.Id ?? "",
+                CloseSampleId = doorClose?.Id ?? "",
                 GainDb = 0f,
             },
             Horn = new CompiledHornAudioProfile {
-                SampleId = hornId,
+                SampleId = horn?.Id ?? "",
                 GainDb = 0f,
                 MaxHoldSeconds = DefaultHornMaxHoldSeconds,
             },
+            Body = new CompiledBodyAudioProfile { Sounds = body },
             Mix = new CompiledMixProfile {
                 MasterGainDb = 0f,
                 EngineGainDb = 0f,
@@ -190,22 +277,23 @@ public static class SiiVehicleAudioProfileBuilder {
         return profile;
     }
 
-    private static string AddBodySample(
+    private static CompiledAudioSample? AddBodySample(
         List<CompiledAudioSample> samples,
         string id,
-        SiiAudioSampleDefinition? definition,
-        bool looped) {
+        SiiAudioSampleDefinition? definition) {
         if (definition == null || string.IsNullOrWhiteSpace(definition.VfsPath)) {
-            return "";
+            return null;
         }
-        samples.Add(new CompiledAudioSample {
+        var sample = new CompiledAudioSample {
             Id = id,
             VfsPath = definition.VfsPath,
-            Looped = looped,
+            Looped = definition.Looped,
+            Is2D = definition.Is2D,
             GainDb = definition.GainDb,
             Available = true,
-        });
-        return id;
+        };
+        samples.Add(sample);
+        return sample;
     }
 
     private static SiiEngineLayerDefinition? FindLayer(SiiVehicleSoundDefinition definition, string id) {

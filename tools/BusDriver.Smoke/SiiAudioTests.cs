@@ -26,6 +26,7 @@ internal static class SiiAudioTests {
         _failures = 0;
 
         TestMapsFourLayersAndSamples();
+        TestBodySlotsMapping();
         TestFrequencySanitization();
         TestSkipAndNullRules();
 
@@ -73,7 +74,7 @@ internal static class SiiAudioTests {
                       && profile.Door.CloseSampleId == "sii_door_close"
                       && profile.Horn.SampleId == "sii_horn"
                       && !profile.Engine.NormalizeLayerGains
-                      && Math.Abs(profile.Engine.RpmScale - 1f) < 1e-6f
+                      && Math.Abs(profile.Engine.RpmScale - 0.63f) < 1e-6f
                       && profile.Engine.Layers.All(layer => Math.Abs(layer.GainDb
                           - SiiVehicleAudioProfileBuilder.LayerBaseGainDb) < 1e-6f)
                       && Math.Abs(profile.Engine.IdleRpmReference - 100f) < 1e-6f
@@ -178,6 +179,81 @@ internal static class SiiAudioTests {
             && mixed.Engine.Layers[0].Id == "idle"
             && mixedMessage.Contains("invalid rpm window", StringComparison.OrdinalIgnoreCase),
             $"layers={mixed?.Engine.Layers.Count} msg='{mixedMessage}'");
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Legacy body/event slots: arrays, 2D flags, loop flags and the per-kind mapping.
+    // -------------------------------------------------------------------------------------------
+    static void TestBodySlotsMapping() {
+        string root = NewTempRoot();
+        try {
+            string[] samples = {
+                "sound/test/idle.ogg",
+                "sound/test/low.ogg",
+                "sound/test/high.ogg",
+                "sound/test/tick.ogg",
+                "sound/test/horn.ogg",
+                "sound/test/air0.ogg",
+                "sound/test/air1.ogg",
+                "sound/test/gear.ogg",
+                "sound/test/reverse.ogg",
+                "sound/test/blinker.ogg",
+                "sound/test/next.ogg",
+                "sound/test/crash0.ogg",
+                "sound/test/crash1.ogg",
+            };
+            foreach (string path in samples) {
+                WriteFile(root, path);
+            }
+
+            var definition = new SiiVehicleSoundDefinition {
+                GroupUnit = "sound.body.ext",
+                EngineLayers = new[] {
+                    Layer("idle", EngineAudioLayerKind.Idle, "sound/test/idle.ogg", 100f, 500f, 0.78f, 1.65f,
+                        EngineAudioPitchMode.Natural, EngineAudioGainMode.RpmFadeOut),
+                },
+                Horn = new SiiAudioSampleDefinition { VfsPath = "sound/test/horn.ogg", Looped = true },
+                AirBrake = new[] {
+                    new SiiAudioSampleDefinition { VfsPath = "sound/test/air0.ogg" },
+                    new SiiAudioSampleDefinition { VfsPath = "sound/test/air1.ogg" },
+                },
+                ChangeGear = new SiiAudioSampleDefinition { VfsPath = "sound/test/gear.ogg" },
+                Reverse = new SiiAudioSampleDefinition { VfsPath = "sound/test/reverse.ogg", Looped = true, Is2D = true },
+                Blinker = new SiiAudioSampleDefinition { VfsPath = "sound/test/blinker.ogg", Looped = true, Is2D = true },
+                NextStop = new SiiAudioSampleDefinition { VfsPath = "sound/test/next.ogg", Is2D = true, Looped = false },
+                CrashMetal = new[] {
+                    new SiiAudioSampleDefinition { VfsPath = "sound/test/crash0.ogg" },
+                    new SiiAudioSampleDefinition { VfsPath = "sound/test/crash1.ogg" },
+                },
+            };
+
+            CompiledVehicleAudioProfile? profile =
+                SiiVehicleAudioProfileBuilder.Build(definition, new DirectoryFs(root), out string message);
+            IReadOnlyList<CompiledBodySound> air = profile?.Body.Get(VehicleBodySoundKind.AirBrake)
+                                                   ?? Array.Empty<CompiledBodySound>();
+            CompiledBodySound? reverse = profile?.Body.First(VehicleBodySoundKind.Reverse);
+            CompiledBodySound? blinker = profile?.Body.First(VehicleBodySoundKind.Blinker);
+            CompiledBodySound? next = profile?.Body.First(VehicleBodySoundKind.NextStop);
+            CompiledBodySound? gear = profile?.Body.First(VehicleBodySoundKind.ChangeGear);
+            IReadOnlyList<CompiledBodySound> crash = profile?.Body.Get(VehicleBodySoundKind.CrashMetal)
+                                                     ?? Array.Empty<CompiledBodySound>();
+            bool ok = profile != null
+                      && profile.Samples.Count == 10
+                      && air.Count == 2 && air[0].Is2D == false && air[1].Is2D == false
+                      && gear is { Is2D: false }
+                      && reverse is { Is2D: true, Looped: true }
+                      && blinker is { Is2D: true, Looped: true }
+                      && next is { Is2D: true, Looped: false }
+                      && crash.Count == 2
+                      && profile.FindSample("sii_air_brake_1") is { Available: true }
+                      && profile.FindSample("sii_crash_metal_1") is { Available: true };
+            Check("body-slots-mapping", ok,
+                $"samples={profile?.Samples.Count} air={air.Count} gear2d={gear?.Is2D} "
+                + $"reverse2d={reverse?.Is2D}/{reverse?.Looped} next2d={next?.Is2D} crash={crash.Count} "
+                + $"msg='{message}'");
+        } finally {
+            DeleteRoot(root);
+        }
     }
 
     // -------------------------------------------------------------------------------------------

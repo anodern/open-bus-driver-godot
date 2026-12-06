@@ -56,6 +56,23 @@ public static class SiiVehicleSoundProfileBuilder {
             DoorOpen = ToSample(group.DoorOpen),
             DoorClose = ToSample(group.DoorClose),
             Horn = ToSample(group.Horn),
+            AirBrake = ToSamples(group.AirBrake),
+            ChangeGear = ToSample(group.ChangeGear),
+            Reverse = ToSample(group.Reverse),
+            Blinker = ToSample(group.Blinker),
+            StopRequest = ToSample(group.ExitRequest),
+            NextStop = ToSample(group.NextStop),
+            CurrentStop = ToSample(group.CurrentStop),
+            Money = ToSample(group.Money),
+            PlusBonus = ToSample(group.PlusBonus),
+            MinusBonus = ToSample(group.MinusBonus),
+            PassengerHappy = ToSample(group.PassengerHappy),
+            PassengerUnhappy = ToSample(group.PassengerUnhappy),
+            PassengerEnter = ToSample(group.PassengerEnter),
+            CrashMetal = ToSamples(group.CrashMetal),
+            CrashSoft = ToSamples(group.CrashSoft),
+            CrashScratch = ToSamples(group.CrashScratch),
+            PassengerScream = ToSamples(group.PassengerScream),
         };
 
         return SiiVehicleAudioProfileBuilder.Build(definition, vfs, out message);
@@ -103,6 +120,21 @@ public static class SiiVehicleSoundProfileBuilder {
         return new SiiAudioSampleDefinition {
             VfsPath = path,
             Looped = unit.Looped,
+            Is2D = unit.Is2d,
         };
+    }
+
+    private static IReadOnlyList<SiiAudioSampleDefinition> ToSamples(SoundData[]? units) {
+        if (units == null || units.Length == 0) {
+            return System.Array.Empty<SiiAudioSampleDefinition>();
+        }
+        var list = new List<SiiAudioSampleDefinition>(units.Length);
+        foreach (SoundData unit in units) {
+            SiiAudioSampleDefinition? sample = ToSample(unit);
+            if (sample != null) {
+                list.Add(sample);
+            }
+        }
+        return list;
     }
 }

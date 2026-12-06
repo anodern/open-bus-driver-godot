@@ -68,6 +68,7 @@ internal static class DefaultDieselProfileFactory {
                 Id = SampleDoorOpen,
                 VfsPath = "sound/vehicle/ext/door_open1.ogg",
                 Looped = false,
+                Is2D = true,
                 GainDb = 0f,
                 Available = true,
             },
@@ -75,6 +76,7 @@ internal static class DefaultDieselProfileFactory {
                 Id = SampleDoorClose,
                 VfsPath = "sound/vehicle/ext/door_close1.ogg",
                 Looped = false,
+                Is2D = true,
                 GainDb = 0f,
                 Available = true,
             },
@@ -95,7 +97,7 @@ internal static class DefaultDieselProfileFactory {
         //     tick  = base × clamp(1.0×clampx + 0.3×load, 0, 1)   （FUN_00503aa0；实测 0→0.099）
         //   其中 clampx = clamp((rpm−min_rpm)/(max_rpm−min_rpm))；
         //   load 是油门类信号，按斜率 1.7/s 升、1.8/s 降平滑（FUN_00504180，制动 >0.05 时释放）；
-        //   rpm 先按 800/400 rpm/s 斜率平滑再乘 0.63（FUN_005040c0，本移植 rpm 与窗口同域，取 1.0）。
+        //   rpm 先按 800/400 rpm/s 斜率平滑再乘 0.63（本移植沿用原版缩放，使 SII 窗口语义一致）。
         // - 音高：low/tick/high = lerp(minPitch,maxPitch,clampx)，clamp；idle 恒 1.0。
         // - 四层固定 base 增益直接混合，不做等功率归一化（峰值由 Vehicles 总线 limiter 兜底）。
         const float baseGainDb = -9.63f; // 0.330 线性幅度。
@@ -177,7 +179,7 @@ internal static class DefaultDieselProfileFactory {
                 DragTorqueReferenceNm = 300f,
                 ExhaustBrakeReferenceNm = 420f,
                 NormalizeLayerGains = false,
-                RpmScale = 1f,
+                RpmScale = 0.63f,
                 RpmSlewUpPerSecond = 800f,
                 RpmSlewDownPerSecond = 400f,
                 LoadSlewUpPerSecond = 1.7f,

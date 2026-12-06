@@ -36,10 +36,15 @@ public partial class VehicleAudioController : Node3D {
     private const int PrimaryVoicePriority = 20;
     private const int HornVoicePriority = 10;
     private const int DoorVoicePriority = 8;
+    private const int BodyVoicePriority = 6;
     private const float VoiceRetrySeconds = 0.5f;
     private const float EngineStopGain = 0.002f;
+    private const float EngineFadeSeconds = 0.5f;
     private const float HornFadeSeconds = 0.05f;
     private const float FastFadeSeconds = 0.04f;
+    private const float AirBrakeReleaseSeconds = 1.0f;
+    private const float CrashImpactThresholdMs = 4.17f;
+    private const float CrashCooldownSeconds = 0.25f;
     private const int MaxDegradeReasons = 10;
 
     // P0 mount approximations on the vehicle-local frame (+Z forward, -X right). No verified locators
@@ -47,6 +52,7 @@ public partial class VehicleAudioController : Node3D {
     private static readonly Vector3 EngineMountLocal = new(0f, 0.8f, -1.2f);
     private static readonly Vector3 HornMountLocal = new(0f, 0.95f, 2.4f);
     private static readonly Vector3 DoorMountLocal = new(-1.2f, 0.9f, 1.0f);
+    private static readonly Vector3 BodyMountLocal = new(0f, 0.8f, 0f);
     // P3 generic motor mount (rear/under-floor axle area). Also a documented approximation.
     private static readonly Vector3 MotorMountLocal = new(0f, 0.45f, -2.0f);
 
@@ -64,6 +70,21 @@ public partial class VehicleAudioController : Node3D {
         public float CurrentGain;
         public float CurrentPitch = 1f;
 
+        public bool Available => Stream != null;
+    }
+
+    /// <summary>
+    /// One legacy body/event sound instance. The original keeps one instance per SII slot and only
+    /// starts/stops it; 2D slots use a non-positional player, 3D slots the positional one.
+    /// </summary>
+    private sealed class BodyVoice {
+        public VehicleBodySoundKind Kind;
+        public CompiledBodySound Sound = null!;
+        public Node Player = null!;
+        public AudioStream? Stream;
+        public AudioVoiceTicket Ticket;
+
+        public bool Is3D => Player is AudioStreamPlayer3D;
         public bool Available => Stream != null;
     }
 
@@ -332,12 +353,15 @@ public partial class VehicleAudioController : Node3D {
     private EngineAudioModel? _engineModel;
 
     private readonly List<EngineLayerVoice> _layers = new();
+    private readonly Dictionary<VehicleBodySoundKind, List<BodyVoice>> _bodyVoices = new();
+    private readonly List<BodyVoice> _allBodyVoices = new();
+    private readonly Random _random = new();
     private readonly List<string> _degradeReasons = new();
     private Node3D? _engineRoot;
     private AudioStreamPlayer3D? _hornPlayer;
     private AudioStream? _hornStream;
-    private AudioStreamPlayer3D? _doorOpenPlayer;
-    private AudioStreamPlayer3D? _doorClosePlayer;
+    private AudioStreamPlayer? _doorOpenPlayer;
+    private AudioStreamPlayer? _doorClosePlayer;
     private AudioStream? _doorOpenStream;
     private AudioStream? _doorCloseStream;
     private EngineGeneratorVoice? _generatorVoice;
@@ -345,6 +369,10 @@ public partial class VehicleAudioController : Node3D {
     private bool _motorCapable;
     private bool _motorOnly;
     private float _motorGain;
+    private float _engineEnvelope;
+    private bool _engineEnvelopeInitialized;
+    private float _airBrakeDelay;
+    private float _crashCooldown;
 
     // P3.5 selectable motor sound backend (generic | vvvf). Resolution: BUSDRIVER_AUDIO_MODEL env
     // override > electrified definition/preset choice > Generic. Audio only: never feeds physics.
@@ -406,6 +434,27 @@ public partial class VehicleAudioController : Node3D {
     /// <summary>当前状态的补充原因（空 = 正常）。</summary>
     public string StateReason => _stateReason;
 
+    /// <summary>当前编译出的 legacy body/event 声部数量（SII 组预加载；无 body 组时为 0）。</summary>
+    public int BodyVoiceCount => _allBodyVoices.Count;
+
+    /// <summary>累计触发的 air-brake 一次性声次数（验收/诊断）。</summary>
+    public int AirBrakePlayCount { get; private set; }
+
+    /// <summary>某类 body/event 声部当前是否在播放（调试/验收）。</summary>
+    public bool IsBodySoundPlaying(VehicleBodySoundKind kind) {        if (!_bodyVoices.TryGetValue(kind, out List<BodyVoice>? list)) {
+            return false;
+        }
+        foreach (BodyVoice voice in list) {
+            switch (voice.Player) {
+                case AudioStreamPlayer player when player.Playing:
+                    return true;
+                case AudioStreamPlayer3D player3D when player3D.Playing:
+                    return true;
+            }
+        }
+        return false;
+    }
+
     /// <summary>本控制器当前持有的声部数。</summary>
     public int ActiveVoiceCount {
         get {
@@ -421,6 +470,11 @@ public partial class VehicleAudioController : Node3D {
             }
             if (_doorCloseTicket.IsValid) {
                 count++;
+            }
+            foreach (BodyVoice voice in _allBodyVoices) {
+                if (voice.Ticket.IsValid) {
+                    count++;
+                }
             }
             return count;
         }
@@ -829,6 +883,57 @@ public partial class VehicleAudioController : Node3D {
         }
     }
 
+    /// <summary>
+    /// Crash/impact sound. Mirrors the original threshold (15 km/h) and 0.25 s contact lock; the
+    /// variant is picked from the three crash arrays. Called by the capture source on body contact.
+    /// </summary>
+    public void PlayCrash(float impactSpeedMs) {
+        if (!float.IsFinite(impactSpeedMs) || impactSpeedMs < CrashImpactThresholdMs) {
+            return;
+        }
+        if (_crashCooldown > 0f) {
+            return;
+        }
+        _crashCooldown = CrashCooldownSeconds;
+        VehicleBodySoundKind[] candidates = {
+            VehicleBodySoundKind.CrashMetal,
+            VehicleBodySoundKind.CrashSoft,
+            VehicleBodySoundKind.CrashScratch,
+        };
+        VehicleBodySoundKind kind = candidates[_random.Next(candidates.Length)];
+        TryPlayBody(kind);
+        // The original collision path can fire a second array for a heavier hit.
+        if (impactSpeedMs > 10f) {
+            TryPlayBody(candidates[_random.Next(candidates.Length)]);
+        }
+    }
+
+    /// <summary>Passenger stop-request bell (2D one-shot).</summary>
+    public void PlayStopRequest() => TryPlayBody(VehicleBodySoundKind.StopRequest);
+
+    /// <summary>Next-stop announcement (2D one-shot).</summary>
+    public void PlayNextStop() => TryPlayBody(VehicleBodySoundKind.NextStop);
+
+    /// <summary>Current-stop announcement (2D one-shot).</summary>
+    public void PlayCurrentStop() => TryPlayBody(VehicleBodySoundKind.CurrentStop);
+
+    /// <summary>Money/passenger-count jingle (2D one-shot).</summary>
+    public void PlayMoney() => TryPlayBody(VehicleBodySoundKind.Money);
+
+    /// <summary>Positive/negative score jingle (2D one-shot).</summary>
+    public void PlayBonus(bool plus) =>
+        TryPlayBody(plus ? VehicleBodySoundKind.PlusBonus : VehicleBodySoundKind.MinusBonus);
+
+    /// <summary>Passenger boarding reaction (one-shot; the SII sample is looped in the original).</summary>
+    public void PlayPassengerEnter() => TryPlayBody(VehicleBodySoundKind.PassengerEnter);
+
+    /// <summary>Passenger happy/unhappy reaction (one-shot).</summary>
+    public void PlayPassengerReaction(bool happy) =>
+        TryPlayBody(happy ? VehicleBodySoundKind.PassengerHappy : VehicleBodySoundKind.PassengerUnhappy);
+
+    /// <summary>Passenger scream (2D one-shot, used by accidents).</summary>
+    public void PlayPassengerScream() => TryPlayBody(VehicleBodySoundKind.PassengerScream);
+
     /// <summary>静音/取消静音（与暂停独立；静音时释放播放并虚拟化）。</summary>
     public void SetMuted(bool muted) {
         if (_muted == muted) {
@@ -838,8 +943,9 @@ public partial class VehicleAudioController : Node3D {
         if (muted) {
             IsAudible = false;
             SetState(PlaybackState.Virtualized, "muted");
-            // Muting means silence: do not let a door one-shot keep sounding.
+            // Muting means silence: do not let a door/body one-shot keep sounding.
             StopDoorPlayback(true);
+            StopBodyPlayback(true);
         } else {
             SetState(PlaybackState.Priming, "unmuted");
         }
@@ -1024,6 +1130,7 @@ public partial class VehicleAudioController : Node3D {
             bool allow = IsAudible && !_paused && !_muted && LiveWorld is { } liveWorld && liveWorld.IsUsable();
             UpdateEnginePlayers(dt, allow);
             UpdateHorn(dt, allow);
+            UpdateBodyState(dt, allow);
             UpdateGenerator(dt, allow);
             UpdateMotor(dt, allow);
             MaybeReleasePrimaryVoice();
@@ -1202,8 +1309,8 @@ public partial class VehicleAudioController : Node3D {
                     PitchScale = 1f,
                     MaxPolyphony = 1,
                     DopplerTracking = AudioStreamPlayer3D.DopplerTrackingEnum.Disabled,
-                    UnitSize = 10f,
-                    MaxDistance = 150f,
+                    UnitSize = 20f,
+                    MaxDistance = 40f,
                 };
                 _engineRoot.AddChild(player);
                 _layers.Add(new EngineLayerVoice { Config = layer, Player = player, Stream = stream });
@@ -1223,8 +1330,8 @@ public partial class VehicleAudioController : Node3D {
                     PitchScale = 1f,
                     MaxPolyphony = 1,
                     DopplerTracking = AudioStreamPlayer3D.DopplerTrackingEnum.Disabled,
-                    UnitSize = 12f,
-                    MaxDistance = 200f,
+                    UnitSize = 20f,
+                    MaxDistance = 40f,
                 };
                 AddChild(_hornPlayer);
             }
@@ -1236,6 +1343,8 @@ public partial class VehicleAudioController : Node3D {
         // Door one-shots (open/close).
         (_doorOpenStream, _doorOpenPlayer) = CreateDoorVoice(profile.Door.OpenSampleId, "DoorOpen");
         (_doorCloseStream, _doorClosePlayer) = CreateDoorVoice(profile.Door.CloseSampleId, "DoorClose");
+
+        BuildBodyVoices();
 
         // Optional generic synth fallback when every engine loop sample is missing (diesel/hybrid
         // only; the BEV is handled exclusively by the motor layer).
@@ -1255,7 +1364,7 @@ public partial class VehicleAudioController : Node3D {
         }
     }
 
-    private (AudioStream? Stream, AudioStreamPlayer3D? Player) CreateDoorVoice(string sampleId, string name) {
+    private (AudioStream? Stream, AudioStreamPlayer? Player) CreateDoorVoice(string sampleId, string name) {
         if (string.IsNullOrEmpty(sampleId) || _profile == null || _world == null) {
             AddDegradeReason($"{name} sample id missing in profile");
             return (null, null);
@@ -1264,21 +1373,225 @@ public partial class VehicleAudioController : Node3D {
         if (stream == null) {
             return (null, null);
         }
-        var player = new AudioStreamPlayer3D {
+        // The original door slots are is_2d: open/close play without positional attenuation.
+        var player = new AudioStreamPlayer {
             Name = name,
-            Position = DoorMountLocal,
             Bus = AudioWorld.VehiclesBusName,
             Stream = stream,
             VolumeDb = -80f,
             PitchScale = 1f,
             MaxPolyphony = 1,
-            DopplerTracking = AudioStreamPlayer3D.DopplerTrackingEnum.Disabled,
-            UnitSize = 8f,
-            MaxDistance = 120f,
         };
         player.Finished += name == "DoorOpen" ? OnDoorOpenFinished : OnDoorCloseFinished;
         AddChild(player);
         return (stream, player);
+    }
+
+    /// <summary>
+    /// Creates the legacy body/event voices. Every non-engine slot in the group gets one player
+    /// (matching the original preload), but only reverse/blinker are started as loops; everything
+    /// else is a one-shot. 2D slots use <see cref="AudioStreamPlayer"/>.
+    /// </summary>
+    private void BuildBodyVoices() {
+        if (_profile == null) {
+            return;
+        }
+        foreach (KeyValuePair<VehicleBodySoundKind, IReadOnlyList<CompiledBodySound>> pair in _profile.Body.Sounds) {
+            VehicleBodySoundKind kind = pair.Key;
+            foreach (CompiledBodySound sound in pair.Value) {
+                if (sound == null || string.IsNullOrEmpty(sound.SampleId)) {
+                    continue;
+                }
+                bool loop = kind is VehicleBodySoundKind.Reverse or VehicleBodySoundKind.Blinker
+                            && sound.Looped;
+                AudioStream? stream = ResolveSampleStream(sound.SampleId, loop, $"body {kind}");
+                if (stream == null) {
+                    continue;
+                }
+                var voice = new BodyVoice {
+                    Kind = kind,
+                    Sound = sound,
+                    Stream = stream,
+                };
+                if (sound.Is2D) {
+                    var player = new AudioStreamPlayer {
+                        Name = $"Body{kind}",
+                        Bus = AudioWorld.VehiclesBusName,
+                        Stream = stream,
+                        VolumeDb = -80f,
+                        PitchScale = 1f,
+                        MaxPolyphony = 1,
+                    };
+                    player.Finished += () => OnBodyFinished(voice);
+                    AddChild(player);
+                    voice.Player = player;
+                } else {
+                    var player = new AudioStreamPlayer3D {
+                        Name = $"Body{kind}",
+                        Position = BodyMountLocal,
+                        Bus = AudioWorld.VehiclesBusName,
+                        Stream = stream,
+                        VolumeDb = -80f,
+                        PitchScale = 1f,
+                        MaxPolyphony = 1,
+                        DopplerTracking = AudioStreamPlayer3D.DopplerTrackingEnum.Disabled,
+                        UnitSize = 20f,
+                        MaxDistance = 40f,
+                    };
+                    player.Finished += () => OnBodyFinished(voice);
+                    AddChild(player);
+                    voice.Player = player;
+                }
+                _allBodyVoices.Add(voice);
+                if (!_bodyVoices.TryGetValue(kind, out List<BodyVoice>? list)) {
+                    list = new List<BodyVoice>();
+                    _bodyVoices[kind] = list;
+                }
+                list.Add(voice);
+            }
+        }
+    }
+
+    private void OnBodyFinished(BodyVoice voice) {
+        if (voice.Ticket.IsValid) {
+            LiveWorld?.ReleaseVoice(voice.Ticket);
+            voice.Ticket = default;
+        }
+    }
+
+    private bool CanPlayBody() {
+        return !_paused && !_muted && _state == PlaybackState.Audible
+               && LiveWorld is { } world && world.IsUsable();
+    }
+
+    private bool TryPlayBody(VehicleBodySoundKind kind, bool restart = false) {
+        if (!CanPlayBody() || !_bodyVoices.TryGetValue(kind, out List<BodyVoice>? list) || list.Count == 0) {
+            return false;
+        }
+        BodyVoice voice = list.Count == 1 ? list[0] : list[_random.Next(list.Count)];
+        bool played = PlayBodyVoice(voice, restart);
+        if (played && kind == VehicleBodySoundKind.AirBrake) {
+            AirBrakePlayCount++;
+        }
+        return played;
+    }
+
+    private bool PlayBodyVoice(BodyVoice voice, bool restart) {
+        if (voice.Stream == null || voice.Player == null || !GodotObject.IsInstanceValid(voice.Player)) {
+            return false;
+        }
+        bool playing = voice.Player switch {
+            AudioStreamPlayer player => player.Playing,
+            AudioStreamPlayer3D player3D => player3D.Playing,
+            _ => false,
+        };
+        if (playing) {
+            if (!restart) {
+                return false;
+            }
+            StopBodyVoice(voice);
+        }
+        if (!AcquireBodyTicket(voice)) {
+            return false;
+        }
+        float volume = BodyVolumeDb(voice);
+        switch (voice.Player) {
+            case AudioStreamPlayer player:
+                player.VolumeDb = volume;
+                player.Play();
+                return true;
+            case AudioStreamPlayer3D player3D:
+                player3D.VolumeDb = volume;
+                player3D.Play();
+                return true;
+        }
+        return false;
+    }
+
+    private bool AcquireBodyTicket(BodyVoice voice) {
+        if (voice.Ticket.IsValid) {
+            return true;
+        }
+        AudioWorld? world = LiveWorld;
+        if (world == null || !world.IsUsable()) {
+            return false;
+        }
+        voice.Ticket = world.AcquireVoice(this, BodyVoicePriority);
+        if (!voice.Ticket.IsValid) {
+            AddDegradeReasonOnce("body voice denied by global budget");
+        }
+        return voice.Ticket.IsValid;
+    }
+
+    private float BodyVolumeDb(BodyVoice voice) {
+        float master = _profile?.Mix.MasterGainDb ?? 0f;
+        CompiledAudioSample? sample = _profile?.FindSample(voice.Sound.SampleId);
+        float gain = sample?.GainDb ?? 0f;
+        return Math.Clamp(gain + master, -80f, 6f);
+    }
+
+    private void StopBodyVoice(BodyVoice voice) {
+        if (voice.Player != null && GodotObject.IsInstanceValid(voice.Player)) {
+            switch (voice.Player) {
+                case AudioStreamPlayer player when player.Playing:
+                    player.VolumeDb = -80f;
+                    player.Stop();
+                    break;
+                case AudioStreamPlayer3D player3D when player3D.Playing:
+                    player3D.VolumeDb = -80f;
+                    player3D.Stop();
+                    break;
+            }
+        }
+        if (voice.Ticket.IsValid) {
+            LiveWorld?.ReleaseVoice(voice.Ticket);
+            voice.Ticket = default;
+        }
+    }
+
+    private void SetBodyLoop(VehicleBodySoundKind kind, bool wanted, bool allow) {
+        if (!allow || !wanted) {
+            if (_bodyVoices.TryGetValue(kind, out List<BodyVoice>? list)) {
+                foreach (BodyVoice voice in list) {
+                    StopBodyVoice(voice);
+                }
+            }
+            return;
+        }
+        TryPlayBody(kind);
+    }
+
+    private void UpdateBodyState(float dt, bool allow) {
+        if (_crashCooldown > 0f) {
+            _crashCooldown = MathF.Max(0f, _crashCooldown - dt);
+        }
+        if (dt <= 0f) {
+            return;
+        }
+
+        // Reverse and turn-signal loops follow the authoritative vehicle state.
+        SetBodyLoop(VehicleBodySoundKind.Reverse, _frame.Gear < 0, allow);
+        SetBodyLoop(
+            VehicleBodySoundKind.Blinker,
+            _frame.IndicatorLeft || _frame.IndicatorRight || _frame.Hazard,
+            allow);
+
+        // Air-brake release: the original arms a 1 s countdown when the service brake is applied and
+        // plays one random air_brake sample when it expires. Keep that random re-arm, but never arm a
+        // new one while an air-brake sample is still playing: the port's one-shots are 0.6–1.9 s long,
+        // so overlapping repeats would sound like a continuous hiss.
+        float brake = _frame.ServiceBrake01.OrZero;
+        bool braking = brake > 0.1f;
+        bool airBrakePlaying = IsBodySoundPlaying(VehicleBodySoundKind.AirBrake);
+        if (allow && braking && !airBrakePlaying && _airBrakeDelay <= 0f && _random.NextDouble() > 0.8) {
+            _airBrakeDelay = AirBrakeReleaseSeconds;
+        }
+        if (_airBrakeDelay > 0f) {
+            _airBrakeDelay -= dt;
+            if (_airBrakeDelay <= 0f) {
+                TryPlayBody(VehicleBodySoundKind.AirBrake);
+            }
+        }
     }
 
     private AudioStream? ResolveSampleStream(string sampleId, bool? looped, string context) {
@@ -1321,6 +1634,7 @@ public partial class VehicleAudioController : Node3D {
             SetState(PlaybackState.Virtualized, "paused");
             // Short one-shots must not keep playing while the simulation is paused.
             StopDoorPlayback(true);
+            StopBodyPlayback(true);
         } else {
             SetState(PlaybackState.Priming, "unpaused");
         }
@@ -1369,6 +1683,10 @@ public partial class VehicleAudioController : Node3D {
                 break;
             case VehicleAudioEventKind.GearChanged:
                 _gearChangeEvents++;
+                TryPlayBody(VehicleBodySoundKind.ChangeGear);
+                break;
+            case VehicleAudioEventKind.Crash:
+                PlayCrash(item.FloatPayload);
                 break;
             case VehicleAudioEventKind.Discontinuity:
                 _pendingDiscontinuity = true;
@@ -1399,6 +1717,8 @@ public partial class VehicleAudioController : Node3D {
     private void HandleDiscontinuitySideEffects() {
         // Transients must not survive a teleport/respawn: no door ghost, no held horn ghost.
         StopDoorPlayback(true);
+        StopBodyPlayback(true);
+        _engineEnvelopeInitialized = false;
         _hornHeldSeconds = 0f;
         if (!_frame.HornHeld) {
             _hornGain = 0f;
@@ -1482,11 +1802,30 @@ public partial class VehicleAudioController : Node3D {
         float maxGain = 0f;
         float pitch = 1f;
 
+        // The original keeps all four loops running for the whole engine-on period and only writes
+        // their gains; a layer at gain 0 must not be stopped (that would reset its loop phase).
+        EngineOperatingState state = _hasFrame ? _frame.Engine.State : EngineOperatingState.Unknown;
+        bool engineWanted = _layers.Count > 0
+                            && state is EngineOperatingState.Running
+                                or EngineOperatingState.Cranking
+                                or EngineOperatingState.Stopping;
+        bool engineRunning = allow && engineWanted;
+        if (!_engineEnvelopeInitialized) {
+            _engineEnvelope = engineRunning ? 1f : 0f;
+            _engineEnvelopeInitialized = true;
+        }
+        float envelopeStep = dt > 0f ? dt / EngineFadeSeconds : 0f;
+        _engineEnvelope = engineRunning
+            ? MathF.Min(1f, _engineEnvelope + envelopeStep)
+            : MathF.Max(0f, _engineEnvelope - envelopeStep);
+
         for (int i = 0; i < _layers.Count; i++) {
             EngineLayerVoice voice = _layers[i];
             EngineAudioLayerOutput output = _engineModel?.GetLayerOutput(i) ?? default;
             bool available = voice.Available && output.Available;
-            float target = allow && available ? EngineAudioDerivation.Clamp01(output.Gain01) : 0f;
+            float target = allow && available
+                ? EngineAudioDerivation.Clamp01(output.Gain01) * _engineEnvelope
+                : 0f;
             voice.CurrentGain = AudioSmoothing.Toward(voice.CurrentGain, target, dt, fade);
             voice.CurrentPitch = available ? AudioSmoothing.ClampPitch(output.PitchScale) : 1f;
 
@@ -1497,13 +1836,12 @@ public partial class VehicleAudioController : Node3D {
             bool shouldPlay = allow
                               && available
                               && _primaryTicket.IsValid
-                              && voice.CurrentGain > MathF.Max(EngineStopGain, voice.Config.AudibleThreshold * 0.5f);
+                              && (engineRunning || _engineEnvelope > 0.001f);
             if (shouldPlay) {
                 if (!voice.Player.Playing) {
                     voice.Player.Play();
                 }
-            } else if (voice.Player.Playing && voice.CurrentGain <= EngineStopGain) {
-                // Not audible any more: keep sounding while the gain fades, stop below the threshold.
+            } else if (_engineEnvelope <= 0.001f && voice.Player.Playing) {
                 voice.Player.VolumeDb = -80f;
                 voice.Player.Stop();
             }
@@ -1929,7 +2267,12 @@ public partial class VehicleAudioController : Node3D {
         if (!_primaryTicket.IsValid || _state == PlaybackState.Audible) {
             return;
         }
-        if (AnyEngineGainAbove(EngineStopGain)
+        bool engineLive = IsAudible && _hasFrame
+                          && _frame.Engine.State is EngineOperatingState.Running
+                              or EngineOperatingState.Cranking
+                              or EngineOperatingState.Stopping;
+        if (engineLive
+            || AnyEngineGainAbove(EngineStopGain)
             || _generatorVoice is { IsStarted: true }
             || _motorGain > EngineStopGain
             || _motorVoice is { IsStarted: true }) {
@@ -2020,7 +2363,7 @@ public partial class VehicleAudioController : Node3D {
         }
     }
 
-    private void TryPlayDoor(AudioStreamPlayer3D? player, AudioStream? stream, ref AudioVoiceTicket ticket) {
+    private void TryPlayDoor(AudioStreamPlayer? player, AudioStream? stream, ref AudioVoiceTicket ticket) {
         AudioWorld? world = LiveWorld;
         if (player == null || stream == null || world == null || !world.IsUsable()) {
             return;
@@ -2097,6 +2440,28 @@ public partial class VehicleAudioController : Node3D {
         }
     }
 
+    private void StopBodyPlayback(bool releaseVoices) {
+        foreach (BodyVoice voice in _allBodyVoices) {
+            if (voice.Player != null && GodotObject.IsInstanceValid(voice.Player)) {
+                switch (voice.Player) {
+                    case AudioStreamPlayer player when player.Playing:
+                        player.VolumeDb = -80f;
+                        player.Stop();
+                        break;
+                    case AudioStreamPlayer3D player3D when player3D.Playing:
+                        player3D.VolumeDb = -80f;
+                        player3D.Stop();
+                        break;
+                }
+            }
+            if (releaseVoices && voice.Ticket.IsValid) {
+                LiveWorld?.ReleaseVoice(voice.Ticket);
+                voice.Ticket = default;
+            }
+        }
+        _airBrakeDelay = 0f;
+    }
+
     private void StopAllPlayback(bool releaseVoices) {
         if (_engineRoot != null && GodotObject.IsInstanceValid(_engineRoot)) {
             foreach (EngineLayerVoice voice in _layers) {
@@ -2108,6 +2473,7 @@ public partial class VehicleAudioController : Node3D {
         }
         StopHornPlayback(releaseVoices);
         StopDoorPlayback(releaseVoices);
+        StopBodyPlayback(releaseVoices);
         _generatorVoice?.Stop();
         _motorVoice?.Stop();
         _motorGain = 0f;

@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using SimpleJSON;
 
 namespace BusDriver.Core.fs.units {
     /// <summary>
@@ -111,6 +112,12 @@ namespace BusDriver.Core.fs.units {
             CurrentStop = ResolveSound("current_stop", unit);
             Reverse = ResolveSound("reverse", unit);
             Blinker = ResolveSound("blinker", unit);
+
+            AirBrake = ResolveArray<SoundData>("air_brake", unit);
+            CrashMetal = ResolveArray<SoundData>("crash_metal", unit);
+            CrashSoft = ResolveArray<SoundData>("crash_soft", unit);
+            CrashScratch = ResolveArray<SoundData>("crash_scratch", unit);
+            PassengerScream = ResolveArray<SoundData>("passenger_scream", unit);
         }
 
         private SoundEngineData ResolveEngine(string key, Dictionary<string, Unit> unit) =>
@@ -137,6 +144,30 @@ namespace BusDriver.Core.fs.units {
                 return resolved as T;
             }
             return null;
+        }
+
+        /// <summary>
+        /// Resolves an indexed SII array (<c>air_brake[0..]</c>) whose elements are relative unit
+        /// names. Missing/invalid elements are skipped so one broken slot only loses that sound.
+        /// </summary>
+        private T[] ResolveArray<T>(string key, Dictionary<string, Unit> unit) where T : Unit {
+            if (rawData == null || unit == null) {
+                return null;
+            }
+            if (rawData[key] is not JSONArray array || array.Count == 0) {
+                return null;
+            }
+            var resolved = new List<T>(array.Count);
+            foreach (JSONNode node in array) {
+                string name = node?.Value?.Trim().Trim('"');
+                if (string.IsNullOrEmpty(name)) {
+                    continue;
+                }
+                if (unit.TryGetValue(name, out Unit item) && item is T typed) {
+                    resolved.Add(typed);
+                }
+            }
+            return resolved.Count > 0 ? resolved.ToArray() : null;
         }
     }
 }

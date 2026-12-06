@@ -15,6 +15,10 @@ public sealed class CompiledAudioSample {
     /// <summary>规范化后的游戏相对路径（不带前导斜杠），用于 <c>IVirtualFileSystem</c>。</summary>
     public string VfsPath { get; init; } = "";
     public bool Looped { get; init; } = true;
+    /// <summary>
+    /// 原版 <c>sound_data.is_2d</c>：true = 2D 播放（不做距离衰减/定位），false = 3D。
+    /// </summary>
+    public bool Is2D { get; init; }
     public float GainDb { get; init; }
     /// <summary>VFS 中是否存在该素材；缺失时对应声部静音降级，而不是崩溃或整车上静音。</summary>
     public bool Available { get; init; }
@@ -129,10 +133,10 @@ public sealed class CompiledEngineAudioProfile {
     /// <summary>排气制动归一化参考扭矩（N·m）。</summary>
     public float ExhaustBrakeReferenceNm { get; init; } = 420f;
     /// <summary>
-    /// 原版 <c>FUN_005040c0</c>：转速先按线性斜率（rpm/s，升 800 / 降 400）逼近目标，再乘该系数
-    /// （原版 0.63，把物理转速换到 SII 窗口域）。默认 1.0（本移植的 rpm 与窗口同域）。
+    /// 原版转速缩放：平滑后的 rpm 先乘该系数再进入 SII 窗口（原版 0.63）。默认 0.63，
+    /// 使内置配置与按车型 SII 配置使用同一套窗口语义。
     /// </summary>
-    public float RpmScale { get; init; } = 1f;
+    public float RpmScale { get; init; } = 0.63f;
     /// <summary>转速上升斜率（rpm/s）。原版 800。</summary>
     public float RpmSlewUpPerSecond { get; init; } = 800f;
     /// <summary>转速下降斜率（rpm/s）。原版 400。</summary>
@@ -172,6 +176,64 @@ public sealed class CompiledHornAudioProfile {
     public float MaxHoldSeconds { get; init; }
 }
 
+/// <summary>
+/// Legacy vehicle body/event sound slots. The original game keeps one instance per slot in the
+/// per-vehicle <c>sound_group_data</c>; the runtime only starts/stops them, it does not resample
+/// them (except the four engine loops). <see cref="CompiledBodySound.Looped"/> and
+/// <see cref="CompiledBodySound.Is2D"/> come from SII.
+/// </summary>
+public enum VehicleBodySoundKind : byte {
+    AirBrake = 0,
+    ChangeGear,
+    DoorOpen,
+    DoorClose,
+    Horn,
+    Reverse,
+    Blinker,
+    StopRequest,
+    NextStop,
+    CurrentStop,
+    Money,
+    PlusBonus,
+    MinusBonus,
+    PassengerHappy,
+    PassengerUnhappy,
+    PassengerEnter,
+    CrashMetal,
+    CrashSoft,
+    CrashScratch,
+    PassengerScream,
+}
+
+/// <summary>One body/event sound reference (sample plus its SII playback flags).</summary>
+public sealed class CompiledBodySound {
+    public string SampleId { get; init; } = "";
+    public bool Is2D { get; init; }
+    public bool Looped { get; init; }
+}
+
+/// <summary>
+/// The non-engine part of a legacy sound group: air-brake variants, gear-change click, doors,
+/// reverse/blinker loops, stop announcements, score jingles, passenger reactions and crash
+/// variants. Arrays keep the original SII order so random selection matches the group.
+/// </summary>
+public sealed class CompiledBodyAudioProfile {
+    public static readonly CompiledBodyAudioProfile Empty = new();
+
+    public IReadOnlyDictionary<VehicleBodySoundKind, IReadOnlyList<CompiledBodySound>> Sounds { get; init; } =
+        new Dictionary<VehicleBodySoundKind, IReadOnlyList<CompiledBodySound>>();
+
+    public IReadOnlyList<CompiledBodySound> Get(VehicleBodySoundKind kind) =>
+        Sounds.TryGetValue(kind, out IReadOnlyList<CompiledBodySound>? list)
+            ? list
+            : Array.Empty<CompiledBodySound>();
+
+    public CompiledBodySound? First(VehicleBodySoundKind kind) {
+        IReadOnlyList<CompiledBodySound> list = Get(kind);
+        return list.Count > 0 ? list[0] : null;
+    }
+}
+
 public sealed class CompiledMixProfile {
     /// <summary>整车声部总增益（dB）。</summary>
     public float MasterGainDb { get; init; }
@@ -192,6 +254,7 @@ public sealed class CompiledVehicleAudioProfile {
     public CompiledEngineAudioProfile Engine { get; init; } = new();
     public CompiledDoorAudioProfile Door { get; init; } = new();
     public CompiledHornAudioProfile Horn { get; init; } = new();
+    public CompiledBodyAudioProfile Body { get; init; } = CompiledBodyAudioProfile.Empty;
     public CompiledMixProfile Mix { get; init; } = new();
     /// <summary>
     /// 主循环素材全部缺失时是否允许启用通用合成引擎声（明确标 generic）。默认 false：缺素材时
@@ -276,6 +339,7 @@ public static class VehicleAudioProfile {
             Engine = profile.Engine,
             Door = profile.Door,
             Horn = profile.Horn,
+            Body = profile.Body,
             Mix = profile.Mix,
             AllowGenericEngineFallback = profile.AllowGenericEngineFallback,
         };
@@ -306,6 +370,7 @@ public static class VehicleAudioProfile {
                 Id = sample.Id,
                 VfsPath = sample.VfsPath,
                 Looped = sample.Looped,
+                Is2D = sample.Is2D,
                 GainDb = sample.GainDb,
                 Available = exists,
                 MissingReason = exists ? "" : "missing in VFS",
@@ -319,6 +384,7 @@ public static class VehicleAudioProfile {
             Engine = profile.Engine,
             Door = profile.Door,
             Horn = profile.Horn,
+            Body = profile.Body,
             Mix = profile.Mix,
             AllowGenericEngineFallback = profile.AllowGenericEngineFallback,
         };
@@ -335,6 +401,7 @@ public static class VehicleAudioProfile {
                 Id = sample.Id,
                 VfsPath = sample.VfsPath,
                 Looped = sample.Looped,
+                Is2D = sample.Is2D,
                 GainDb = sample.GainDb,
                 Available = exists,
                 MissingReason = exists ? "" : (vfs == null ? "no VFS mounted" : "missing in VFS"),
