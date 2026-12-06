@@ -18,7 +18,8 @@ public readonly struct ConsoleCvarDefinition {
 /// The original 60 static cvars (exe .data objects, 0xD0 bytes each), verified against the user's
 /// config.cfg in docs/debug-console-exe-recon.md §9. 56 are saved to config.cfg; <c>sys_info</c> is
 /// read-only, <c>p_profile_draws</c>/<c>fx_flat_factor</c> are internal, and <c>g_show_mirrors</c> is
-/// session-only (F9 shortcut, never persisted).
+/// session-only (F9 shortcut, never persisted). Two port-only UI cvars are appended
+/// (<c>g_intro</c>, <c>g_loading_press_key</c>) for the SII-driven startup intro and loading screen.
 /// </summary>
 public static class ConsoleCvarDefaults {
     const ConsoleCvarFlags S = ConsoleCvarFlags.Saved;
@@ -50,6 +51,10 @@ public static class ConsoleCvarDefaults {
         new("g_reflection", ConsoleCvarType.Int, "0", S),
         new("g_mph", ConsoleCvarType.Int, "1", S),
         new("g_show_map", ConsoleCvarType.Int, "0", S),
+        // Port-only UI preferences (not part of the original 60): startup intro playback and the
+        // original loading screen's "press any key" wait. Defaults match the source game.
+        new("g_intro", ConsoleCvarType.Int, "1", S),
+        new("g_loading_press_key", ConsoleCvarType.Int, "1", S),
         // Session-only (2026-11-29): F9 is a shortcut, not a persisted preference. Not loaded from
         // or written to config.cfg, so an old F9-written "1" is ignored and the default stays off.
         // An explicit `uset g_show_mirrors 1` still works for the current session only.
@@ -57,6 +62,7 @@ public static class ConsoleCvarDefaults {
         new("g_points", ConsoleCvarType.Float, "0.0", S),
         new("g_flyspeed", ConsoleCvarType.Float, "0.0", S),
         new("g_lang", ConsoleCvarType.String, "en_us", S),
+    new("g_ui_style", ConsoleCvarType.String, "modern", S),
         new("g_colbox", ConsoleCvarType.Int, "0", S),
         new("g_texture_usage_stats", ConsoleCvarType.Int, "0", S),
         new("g_fps", ConsoleCvarType.Int, "0", S),

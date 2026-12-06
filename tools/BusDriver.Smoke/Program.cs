@@ -98,6 +98,10 @@ internal static class Program {
         if (args.Length > 0 && args[0] == "--console-tests") {
             return ConsoleTests.RunStandalone() == 0 ? 0 : 11;
         }
+
+        if (args.Length > 0 && args[0] == "--classic-ui-tests") {
+            return ClassicUiTests.Run() == 0 ? 0 : 12;
+        }
         if (args.Length > 0 && args[0] == "--scs-tests") {
             return HashFsTests.Run() == 0 ? 0 : 13;
         }

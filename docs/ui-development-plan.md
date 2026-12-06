@@ -2,6 +2,7 @@
 
 > 状态：**已实施**（M0–M5 完成，2026-11-11；各阶段实现/验证/偏差见 §5 状态块，测试与验收见 §6）。适用版本：Godot 4.8 beta1 + C#（.NET 10），主工程与 `tools/BusDriver.Smoke` 同一目标框架。
 > 上游结论见首轮评估：原版 UI = **SII 实体树 + 模板/look + PML 标记渲染 + C++ handler** 的小型运行时；**只移植表现数据/资产，不移植运行时**。
+> **2026-12-03 追加**：用户要求提供可切换的"原版经典 UI"。该需求不替换本文的现代 UI，而是新增可选表现后端；解析/渲染方案、冗余判断与拆分建议见 [classic-ui-plan.md](classic-ui-plan.md)（§1.2 的"非目标"在该模式下有范围修订）。
 > 相关文档：[roadmap.md](roadmap.md) Phase 4 §4.1、[parity-checklist.md](parity-checklist.md) M4-10..M4-18、[debug-console.md](debug-console.md)、[vfs.md](vfs.md)、[map-editor-development-plan.md](map-editor-development-plan.md) D9。
 
 ## 1. 目标与非目标
@@ -235,13 +236,17 @@ ui.hud.route,"线路：{0}"
 
 > **状态：2026-11-10 完成（已实现）**。验证：`UiSmokeTest PASS (85 checks)`、`UiMenuPreview PASS (11 checks)`、`UiOptionsPreview PASS (26 checks)`、`AudioBusTest PASS (43 checks)`、`--i18n-tests i18n PASS (169 checks)`、主场景 headless 启动 exit 0（`[L10n] locales=12 en_us_keys=618`）、`VehicleSystemsTest PASS (62 checks)`（R11 车辆音量链回归）、1080p 中英截图目视通过。交付：`default_bus_layout.tres`（`Master`/`Music`/`SFX`）+ `AudioBusService`/`MusicPlayer`，`Vehicles` send→`SFX`、`RestartAudio()`→`ApplyFromCvars()`；`MainMenuScreen`（原版 banner/`frame` DDS + `UiChrome` 皮肤、开始/设置/退出/关于、Credits 浮层、焦点与 ESC）、`IntroScreen`、`OptionsScreen`（Display 草稿+APPLY、Audio 即时、Language 即时、Controls 只读）；`UiScreenRegistry` + `UiRoot` 接线（`main` 为初始屏、`TryInitAudio()` 在 config 加载后应用音量）；`UiRouter` 新增 `ui locale [code]`；项目文案键写 `i18n/_extra/`（60 键，含 zh 修正 `game_name`/`ui_press_f1`/`ui_credits`）。实现偏差：① 按钮为程序化 barrel 皮肤（非原版纹理贴图），`menu_clr` 深棕边框与金边按 `btn.def`/`frm.def` 复刻；② 主菜单「开始」仍只显示 M2 占位状态行；③ Controls 页只读（M3 才可改写）；④ Display 在 headless 下跳过 `DisplayServer` 调用；⑤ 缺失语言（cs/hu/pl/ru 等）回退 `en_us`，M5 补译；⑥ 截图 env 为 `BUSDRIVER_UI_CAPTURE_SCREEN`/`BUSDRIVER_UI_CAPTURE_LOCALE`（仅 capture 模式生效；`BUSDRIVER_UI_CAPTURE_LOCALE` 切换的 `g_lang` 会在退出前恢复，不会写脏 `config.cfg`）。
 
+> **P8 补充（2026-12-06）**：真实主场景现在默认播放原版 `/ui/intro.sii` 数据驱动开场（Rating/Brand 卡 → SCS splash → 标题拼装 → 淡入主菜单，任意键跳过 splash/title 停留、Esc 全程跳过）；现代 `IntroScreen` 保留为路由器里的独立页面/预览。dev 场景与无头默认不播，`BUSDRIVER_UI_INTRO=1` 强制、`g_intro 0` 关闭。开场在 SCS splash 出现时播放 `/sound/music/intro_music.ogg`（Rating/Brand 卡静音，与原版一致），并作为首次启动前端音乐**持续到任务启动**（菜单/任务选择期间不切换）；只有从驾驶返回菜单（重载 `UiRoot.tscn`）才切 `/sound/music/menu_music.ogg`，任务启动时淡出；同进程内开场只播一次（从结算重载 `UiRoot.tscn` 返回菜单不重播）。实现与偏差见 `classic-ui-plan.md` 的 P8。
+
 ### M2 — 任务选择 + Loading（约 2 周）
 
-- `MissionSelectScreen`：绑定 `MissionCatalog.MenuEntries`（`MissionCatalogEntry`：`Tier`/`Rank`/`ShortDesc`/`LongDesc`/`VehicleUnitName`/`Icons`/`MapName`；`IsListedInRouteMenu` 过滤）；列表为分页/滚动（原版 13 槽 3000..3012，但目录 39 条，需分页），卡片皮肤用原版 `busico_*`/`star`/`banner` DDS；描述经 `L10n.ResolveInlineTokens`；选中后进入 Loading 并交给现有 `RouteDriveController`/`RouteDriveTestScene` 的加载链。
+- `MissionSelectScreen`：绑定 `MissionCatalog.MenuEntries`（`MissionCatalogEntry`：`Tier`/`Rank`/`ShortDesc`/`LongDesc`/`VehicleUnitName`/`Icons`/`MapName`；所有有效线路都列出，`Icons` 为空时只不画图标）；列表为分页/滚动（原版 13 槽 3000..3012，但目录 39 条，需分页），卡片皮肤用原版 `busico_*`/`star`/`banner` DDS；描述经 `L10n.ResolveInlineTokens`；选中后进入 Loading 并交给现有 `RouteDriveController`/`RouteDriveTestScene` 的加载链。
 - `LoadingScreen`：绑定区块流加载状态（出生区块就绪后才生成车辆，遵守流加载相机先就位的既有约束；`WorldChunkManager` 现有 `chunks=loaded/total` 计数可作进度），原版 `loading.sii` 6 实体的信息结构（进度/提示文案），至少支持「加载中/完成/失败」三态。
 - 对应 parity：M4-11、M4-12。
 
 > **状态：2026-11-10 完成（已实现）**。验证：`UiSmokeTest PASS (97 checks)`（新增：`mission_select` 注册/挂载/分页/首卡焦点/首个 supported 路线、`MissionChosen`→`MissionLaunchFlow`→`MissionLaunchService` 请求链、`LoadingOverlay` 可见、hub `Stage.Route`）、`UiMissionSelectPreview PASS (41 checks)`、`UiLoadingPreview PASS (52 checks)`、`BUSDRIVER_ROUTE_SELFTEST=1` → `RouteDriveTest PASS`（含 launch 链路与能量/存档自检）、`--i18n-tests i18n PASS (169 checks)`（errors=0、warnings=1112 为预期缺译回退）、`dotnet build` 0 errors、1080p 中文截图目视通过（`recon/ui-notes/out/m2-mission-select-zh-1920x1080.png` 290382 B `0905ec99…8212195`；loading 三态 `m2-loading-{chunks,ready,failed}-zh-1920x1080.png`）。交付：`MissionSelectScreen`（`MissionCatalog.MenuEntries`、12 卡/页 4×3 分页、`Tier`/`Rank`/时限/车辆/地图/图标、`ui_mission_unsupported` 置灰、`MissionChosen`、locale 刷新）；`LoadingView`/`LoadingOverlay`（CanvasLayer 挂 `SceneTree.Root` 跨场景，三态 + 失败重试）/`LoadingScreen`；`MissionLaunchService` + `RouteDriveTestScene` 进度上报（Route 0.15 → Map 0.30 → Chunks → Vehicle 0.80 → Settling 0.92 → Ready；超时/无地面走 `Fail`）；`LoadingProgressHub`（单调进度、`Stage`、详情、失败）；`MissionLaunchFlow`（重试→回主菜单、防重入）；`MainMenuScreen.StartMissionSelect()` 接 `ui mission_select`；`UiScreenRegistry` 注册 `mission_select`/`loading`；i18n 项目键 81（M2 +21；`ui_loading` 复用 base）。实现偏差：① 分页 12 卡/页（原版 13 槽，目录 39 条 → 4 页）；② 原版 `material/ui/mission/<id>.mat`（256×256）实为透明叠加图标层（回收/星标，非线路照片），不当作缩略图；卡片改为文字 + 信息 + 右上 `entry.Icons` 图标条，缺失图标 VFS 预检后只记录一次并跳过；③ 换线自检沿用既有「目标≠起始」保护，`BUSDRIVER_ROUTE_SELFTEST_SWITCH=schoolbus2` 需从非默认任务起步；④ 失败态保留最后进度值便于排查；⑤ `LoadingOverlay` 用局部主题，不进 `UiThemeFactory`；⑥ 卡片金色焦点框为刻意替代深棕 `menu_clr`（棕底不可见），沿用 M1 皮肤。
+
+> **P8 补充（2026-12-06）**：任务加载默认由原版 `/ui/loading.sii` 数据驱动的 `ClassicLoadingSequenceView` 接管（0.7 s 双向滑入、随机 `splash/01..04` 与 `@@ui_hint0..15@@`、1 Hz `@@ui_press_any_key@@`、0.7 s 滑出）；`LoadingView`/失败重试仍保留为失败态与现代回退（`BUSDRIVER_LOADING_CLASSIC=0` 可强制现代）。`UiLoadingPreview` 仍针对现代视图（52 checks），原版视图由新增 `ClassicSequenceTest`（68 checks）覆盖。任务启动时淡出前端音乐；从驾驶返回菜单（结算/暂停重载 `UiRoot`）才播放 `/sound/music/menu_music.ogg`，失败重试回菜单沿用菜单 cue。
 
 ### M3 — 游戏内 HUD + 暂停 + UiMap（约 2–2.5 周）
 

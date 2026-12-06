@@ -1,6 +1,7 @@
 using System;
 using System.Threading.Tasks;
 using BusDriver.Game;
+using BusDriver.UI.Classic;
 using Godot;
 
 namespace BusDriver.UI.Loading;
@@ -37,12 +38,32 @@ public partial class LoadingOverlay : CanvasLayer {
 
     Control? _root;
     LoadingView? _view;
+    ClassicLoadingSequenceView? _classic;
+    bool _classicActive;
     bool _subscribed;
     bool _localeListenerAdded;
     int _hideGeneration;
 
     /// <summary>Child view (null until <c>_Ready</c> built it).</summary>
     public LoadingView? View => _view;
+
+    /// <summary>
+    /// The original <c>/ui/loading.sii</c> sequence used for the mission transition (null when the
+    /// data is unavailable). It renders the random splash + hint, the 0.7 s slide-in/out and the
+    /// blinking "press any key" prompt exactly like the source game.
+    /// </summary>
+    public ClassicLoadingSequenceView? ClassicView => _classic;
+
+    /// <summary>True while the original sequence (not the modern loading view) is on screen.</summary>
+    public bool IsClassicActive => _classicActive && _classic != null;
+
+    /// <summary>
+    /// Test/capture seam: <c>true</c> forces the original <c>/ui/loading.sii</c> sequence,
+    /// <c>false</c> forces the modern <see cref="LoadingView"/>, <c>null</c> (default) picks the
+    /// original when the shipped data is available. The dev preview uses this to keep testing the
+    /// modern view; <c>ClassicSequenceTest</c> covers the original one.
+    /// </summary>
+    public static bool? ClassicModeOverride { get; set; }
 
     /// <summary>True while the overlay is on screen (the root control is visible).</summary>
     public bool IsOverlayVisible => _root?.Visible == true;
@@ -157,6 +178,17 @@ public partial class LoadingOverlay : CanvasLayer {
         _view = new LoadingView(_metrics, UiRoot.Instance?.Textures, withBackdrop: true);
         _view.RetryRequested += OnRetryPressed;
         _root.AddChild(_view);
+
+        // The original loading window sits above the modern fallback (which is only used when the
+        // shipped data is missing, or for the failure/retry block). Its canvas is the original
+        // 1024×768 UI space and it consumes input only while "press any key" is up.
+        _classic = ClassicLoadingSequenceView.TryCreate();
+        if (_classic != null) {
+            _classic.Visible = false;
+            _classic.Dismissed += OnClassicDismissed;
+            _root.AddChild(_classic);
+            _classic.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
+        }
     }
 
     // ---------------------------------------------------------------- show / hide
@@ -166,10 +198,32 @@ public partial class LoadingOverlay : CanvasLayer {
         _hideGeneration++;
         LoadingProgressHub.Reset();
         Subscribe();
-        if (_view != null) {
-            _view.Reset();
-            _view.Apply(LoadingProgressHub.CurrentStage, LoadingProgressHub.Progress, LoadingProgressHub.Detail);
+
+        _classicActive = _classic != null &&
+                         (ClassicModeOverride ??
+                          System.Environment.GetEnvironmentVariable("BUSDRIVER_LOADING_CLASSIC") != "0");
+        if (_classicActive && _classic != null) {
+            _view?.Reset();
+            if (_view != null) {
+                _view.Visible = false;
+            }
+
+            _classic.AutoDismissSeconds = AutoDismiss ? 0.9f : 0f;
+            _classic.Begin();
+            _classic.Visible = true;
+        } else {
+            if (_classic != null) {
+                _classic.Visible = false;
+            }
+
+            if (_view != null) {
+                _view.Visible = true;
+                _view.Reset();
+                _view.Apply(LoadingProgressHub.CurrentStage, LoadingProgressHub.Progress,
+                    LoadingProgressHub.Detail);
+            }
         }
+
         if (_root != null) {
             _root.Visible = true;
         }
@@ -178,10 +232,24 @@ public partial class LoadingOverlay : CanvasLayer {
     void HideInternal() {
         _hideGeneration++;
         Unsubscribe();
+        _classicActive = false;
+        if (_classic != null) {
+            _classic.Visible = false;
+        }
+
         if (_root != null) {
             _root.Visible = false;
         }
     }
+
+    /// <summary>
+    /// The original mode-1 loading screen waits for a key after the world is ready; headless
+    /// self-tests and explicit overrides dismiss it automatically instead.
+    /// </summary>
+    static bool AutoDismiss =>
+        DisplayServer.GetName().Equals("headless", StringComparison.OrdinalIgnoreCase) ||
+        System.Environment.GetEnvironmentVariable("BUSDRIVER_LOADING_AUTO") == "1" ||
+        !UiSettings.GetBool("g_loading_press_key", true);
 
     void Subscribe() {
         if (_subscribed) {
@@ -206,7 +274,7 @@ public partial class LoadingOverlay : CanvasLayer {
     // ---------------------------------------------------------------- hub events
 
     void OnProgressChanged(LoadingProgressHub.Stage stage, float progress) {
-        if (!IsOverlayVisible) {
+        if (!IsOverlayVisible || _classicActive) {
             return;
         }
         _view?.Apply(stage, progress, LoadingProgressHub.Detail);
@@ -216,18 +284,45 @@ public partial class LoadingOverlay : CanvasLayer {
         if (!IsOverlayVisible) {
             return;
         }
+
+        if (_classicActive && _classic != null) {
+            // Original behaviour: the "Loading…" label changes to the blinking "press any key"
+            // prompt; the slide-out (0.7 s) starts on the key press (or on the auto-dismiss timer).
+            _classic.SetReady();
+            return;
+        }
+
         _view?.SetReady();
         _ = HideAfterDelayAsync();
     }
 
     void OnFailed(string message) {
         _hideGeneration++;
+        if (_classicActive && _classic != null) {
+            _classic.Visible = true;
+            _classic.SetFailed(message);
+            if (_root != null) {
+                _root.Visible = true;
+            }
+
+            return;
+        }
+
         if (_view != null) {
             _view.SetFailed(message);
         }
         if (_root != null) {
             _root.Visible = true;
         }
+    }
+
+    void OnClassicDismissed() {
+        if (!_classicActive) {
+            return;
+        }
+
+        _classicActive = false;
+        HideInternal();
     }
 
     void OnRetryPressed() {

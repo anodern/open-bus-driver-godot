@@ -48,6 +48,11 @@ public partial class LoadingPreviewScene : Control {
         SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
         MouseFilter = MouseFilterEnum.Ignore;
 
+        // This preview/self-test asserts the modern LoadingView internals (progress labels, retry,
+        // delayed hide). The original /ui/loading.sii sequence has its own deterministic test
+        // (ClassicSequenceTest); force the modern overlay so the existing checks stay meaningful.
+        LoadingOverlay.ClassicModeOverride = false;
+
         _selftestRunning = System.Environment.GetEnvironmentVariable(EnvSelftest) == "1";
         _capturePath = Trimmed(EnvCapture);
         _captureLocale = Trimmed(EnvCaptureLocale);
@@ -225,6 +230,11 @@ public partial class LoadingPreviewScene : Control {
         }
         overlay?.View?.RefreshLocale();
         GD.Print($"[ui-loading-preview] presenting stage={_stage} locale={UiL10n.Locale}");
+    }
+
+    /// <inheritdoc />
+    public override void _ExitTree() {
+        LoadingOverlay.ClassicModeOverride = null;
     }
 
     /// <inheritdoc />

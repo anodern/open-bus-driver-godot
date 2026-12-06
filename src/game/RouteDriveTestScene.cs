@@ -12,9 +12,12 @@ using BusDriver.Core.Game;
 using BusDriver.Core.traffic.graph;
 using BusDriver.Core.traffic.simulation;
 using BusDriver.Core.Terminal;
+using BusDriver.Core.Ui.Classic;
 using BusDriver.Core.Vehicle.Powertrain;
 using BusDriver.Traffic;
 using BusDriver.Traffic.Dev.Map;
+using BusDriver.UI;
+using BusDriver.UI.Classic;
 using BusDriver.UI.Map;
 using BusDriver.UI.Vehicle;
 using BusDriver.UI.Pause;
@@ -146,9 +149,13 @@ public partial class RouteDriveTestScene : Node3D, IVehicleConsoleHost, IWorldCo
 
     /// <summary>M3/M4 HUD (thin <see cref="RouteHud"/> wrapper around <c>GameHudView</c>).</summary>
     RouteHud? _routeHud;
+    ClassicHudOverlay? _classicHud;
 
     /// <summary>M4 result overlay host (lives under <c>SceneTree.Root</c>, survives scene swaps).</summary>
     ResultOverlay? _resultOverlay;
+
+    /// <summary>Classic result page (ghud.sii MissionEnd) used when <c>g_ui_style=classic</c>.</summary>
+    ClassicResultOverlay? _classicResultOverlay;
 
     /// <summary>True once the finished mission was handed to <see cref="_resultOverlay"/>.</summary>
     bool _resultOverlayShown;
@@ -209,6 +216,7 @@ public partial class RouteDriveTestScene : Node3D, IVehicleConsoleHost, IWorldCo
         // result or high-score panels: the M4 overlays live under SceneTree.Root and survive scene swaps.
         ResultOverlay.Hide();
         HighScoreOverlay.Hide();
+        ClassicResultOverlay.Hide();
 
         _route = RouteAssembler.LoadRoute(ResolveMissionId());
         // Dev aid: swap the driven bus without changing the mission (screenshot/vehicle triage).
@@ -366,6 +374,18 @@ public partial class RouteDriveTestScene : Node3D, IVehicleConsoleHost, IWorldCo
         hud.SetRoadMap(roads);
         _routeHud = hud;
 
+        if (UiStyle.IsClassic && GamePaths.Vfs.Exists(ClassicUiScreens.GameHud)) {
+            // The modern HUD stays the snapshot producer; the classic layer renders the original
+            // ghud.sii against that snapshot and the modern layer is hidden.
+            hud.Visible = false;
+            _classicHud = new ClassicHudOverlay {
+                Name = "ClassicHudOverlay",
+                Source = hud,
+            };
+            AddChild(_classicHud);
+            GD.Print("[classic-ui] RouteDrive HUD switched to the classic backend");
+        }
+
         // M3 UI: the route-map overlay reads the same controller (g_show_map / M toggle it) and the
         // pause overlay installs the Esc handler once per gameplay scene (docs/ui-development-plan.md §5 M3).
         var mapOverlay = new RouteMapOverlay { Name = "RouteMapOverlay" };
@@ -380,9 +400,13 @@ public partial class RouteDriveTestScene : Node3D, IVehicleConsoleHost, IWorldCo
 
         // M4: the result overlay owns the mission-finish screen (MISSION FINISHED / score / rank /
         // name input) and the high-score board opens from it; the HUD stops drawing its own copy.
-        _resultOverlay = ResultOverlay.Ensure();
-        if (_resultOverlay != null) {
-            _resultOverlay.HighScoresRequested += OnResultHighScoresRequested;
+        // In classic mode the original ghud.sii MissionEnd panel (right-hand result page with the
+        // six-row high-score table) replaces the modern dialog and is created lazily on finish.
+        if (!UiStyle.IsClassic) {
+            _resultOverlay = ResultOverlay.Ensure();
+            if (_resultOverlay != null) {
+                _resultOverlay.HighScoresRequested += OnResultHighScoresRequested;
+            }
         }
 
         string? debugDock = System.Environment.GetEnvironmentVariable("BUSDRIVER_ROUTE_DEBUG_DOCK");
@@ -1020,6 +1044,26 @@ public partial class RouteDriveTestScene : Node3D, IVehicleConsoleHost, IWorldCo
             return;
         }
 
+        _resultOverlayShown = true;
+        if (_routeHud != null && GodotObject.IsInstanceValid(_routeHud)) {
+            _routeHud.SuppressFinishPanel = true;
+        }
+
+        if (UiStyle.IsClassic) {
+            ClassicResultOverlay? classic = _classicResultOverlay;
+            if (classic == null || !GodotObject.IsInstanceValid(classic)) {
+                classic = ClassicResultOverlay.Ensure();
+                if (classic == null) {
+                    return;
+                }
+                _classicResultOverlay = classic;
+            }
+
+            classic.ShowFor(_controller);
+            GD.Print("[classic-ui] RouteDrive result switched to the classic MissionEnd page");
+            return;
+        }
+
         ResultOverlay? overlay = _resultOverlay;
         if (overlay == null || !GodotObject.IsInstanceValid(overlay)) {
             overlay = ResultOverlay.Ensure();
@@ -1030,10 +1074,6 @@ public partial class RouteDriveTestScene : Node3D, IVehicleConsoleHost, IWorldCo
             overlay.HighScoresRequested += OnResultHighScoresRequested;
         }
 
-        _resultOverlayShown = true;
-        if (_routeHud != null && GodotObject.IsInstanceValid(_routeHud)) {
-            _routeHud.SuppressFinishPanel = true;
-        }
         overlay.ShowFor(_controller);
     }
 
@@ -1904,21 +1944,39 @@ public partial class RouteDriveTestScene : Node3D, IVehicleConsoleHost, IWorldCo
             failures++;
         }
 
-        ResultView? view = _resultOverlay?.View;
-        if (view == null) {
-            GD.PushError("RouteDriveTest self-test score display: result overlay view missing");
-            failures++;
-        } else {
-            if (view.FinalScore != expected) {
-                GD.PushError($"RouteDriveTest self-test score display: result view FinalScore=" +
-                             $"{view.FinalScore} != {expected}");
+        string resultText = string.Empty;
+        if (UiStyle.IsClassic) {
+            ClassicResultView? classic = _classicResultOverlay?.View;
+            if (classic == null) {
+                GD.PushError("RouteDriveTest self-test score display: classic result view missing");
                 failures++;
+            } else {
+                string total = classic.TextFor(ClassicResultView.TotalId) ?? string.Empty;
+                resultText = total;
+                if (total != expected.ToString(CultureInfo.InvariantCulture)) {
+                    GD.PushError($"RouteDriveTest self-test score display: classic result total='{total}' " +
+                                 $"!= {expected}");
+                    failures++;
+                }
             }
-            string expectedDigits = expected.ToString(CultureInfo.InvariantCulture);
-            if (!view.ScoreText.Contains(expectedDigits, StringComparison.Ordinal)) {
-                GD.PushError($"RouteDriveTest self-test score display: result ScoreText='{view.ScoreText}' " +
-                             $"does not contain {expectedDigits}");
+        } else {
+            ResultView? view = _resultOverlay?.View;
+            if (view == null) {
+                GD.PushError("RouteDriveTest self-test score display: result overlay view missing");
                 failures++;
+            } else {
+                resultText = view.ScoreText;
+                if (view.FinalScore != expected) {
+                    GD.PushError($"RouteDriveTest self-test score display: result view FinalScore=" +
+                                 $"{view.FinalScore} != {expected}");
+                    failures++;
+                }
+                string expectedDigits = expected.ToString(CultureInfo.InvariantCulture);
+                if (!view.ScoreText.Contains(expectedDigits, StringComparison.Ordinal)) {
+                    GD.PushError($"RouteDriveTest self-test score display: result ScoreText='{view.ScoreText}' " +
+                                 $"does not contain {expectedDigits}");
+                    failures++;
+                }
             }
         }
 
@@ -1933,7 +1991,7 @@ public partial class RouteDriveTestScene : Node3D, IVehicleConsoleHost, IWorldCo
             GD.Print($"RouteDriveTest self-test score display: final score {expected} " +
                      $"(passengers {debriefing.PassengersPoints} + punctuality " +
                      $"{debriefing.PunctualityPoints} + driving {debriefing.FinalScore}; " +
-                     $"result='{view?.ScoreText}', hud={hudSnapshot.FinalScore})");
+                     $"result='{resultText}', hud={hudSnapshot.FinalScore})");
         }
         return failures;
     }

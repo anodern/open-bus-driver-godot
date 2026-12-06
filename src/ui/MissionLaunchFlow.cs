@@ -38,6 +38,7 @@ public static class MissionLaunchFlow {
         _launching = false;
         LoadingOverlay.HideOverlay();
         LoadingProgressHub.Reset();
+        UiMusic.PlayMenu();
 
         UiRoot? root = UiRoot.Instance;
         if (root != null && GodotObject.IsInstanceValid(root)) {
@@ -61,6 +62,8 @@ public static class MissionLaunchFlow {
 
         _launching = true;
         try {
+            // The menu cue belongs to the front end; the loading screen/route replace it.
+            UiMusic.Stop();
             LoadingOverlay.ShowOverlay();
 
             if (!MissionLaunchService.RequestLaunch(entry.MissionId)) {

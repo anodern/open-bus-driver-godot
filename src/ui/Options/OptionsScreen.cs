@@ -45,6 +45,7 @@ public partial class OptionsScreen : UiScreen {
 
     static readonly string[] DisplayCvars = {
         CvarGamma, CvarMsaa, CvarFullscreen, CvarMode, CvarVsync, CvarAnisotropy, CvarTextureDetail,
+        UiStyle.Cvar,
     };
 
     static readonly string[] AudioCvars = {
@@ -444,6 +445,11 @@ public partial class OptionsScreen : UiScreen {
     void BuildDisplayTab(Container parent) {
         parent.AddChild(OptionsRow.Hint(Metrics, "ui.settings.display_hint",
             "Display mode changes are applied immediately. Quality options take effect after a restart."));
+
+        parent.AddChild(OptionsRow.Choice(Metrics, "ui_interface_style", "INTERFACE STYLE",
+            new[] { "Modern", "Classic" }, UiStyle.Requested == UiStyle.Classic ? 1 : 0, index => {
+                UiStyle.Set(index == 1 ? UiStyle.Classic : UiStyle.Modern);
+            }, "ui_restart_required", "Requires a scene restart"));
 
         parent.AddChild(OptionsRow.Dropdown(Metrics, "ui_resolution", "RESOLUTION",
             ResolutionLabels(), _resolutionIndex, index => {
