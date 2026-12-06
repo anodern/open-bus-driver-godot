@@ -25,6 +25,7 @@ internal static class VfsMountTests {
         ExplicitBaseDirectoryOverride();
         ExplicitArchiveOverride();
         ArchiveOnlyInstall();
+        PlatformBaseSearchRoot();
         UnreadableArchiveIsReported();
 
         Console.WriteLine($"VfsMountTests: {_checks} checks, {_failures} failed");
@@ -124,6 +125,41 @@ internal static class VfsMountTests {
             GamePaths.MountGameData(root);
             Check(ReadText("def/world/prefab.def") == "from-zip", "archive-only install mounts and reads");
         } finally {
+            DeleteDirectory(root);
+        }
+    }
+
+    static void PlatformBaseSearchRoot() {
+        string root = NewTempDirectory();
+        string? previousRoot = GamePaths.DefaultBaseSearchRoot;
+        string? previousBase = Environment.GetEnvironmentVariable("BUS_DRIVER_BASE");
+        try {
+            Environment.SetEnvironmentVariable("BUS_DRIVER_BASE", null);
+            var locations = GameDataMount.EnumerateBaseLocations().ToArray();
+            string files = Path.Combine(root, "files");
+            Directory.CreateDirectory(files);
+            GamePaths.DefaultBaseSearchRoot = files;
+            Check(GameDataMount.EnumerateBaseLocations().SequenceEqual(locations),
+                "empty platform files directory leaves regular discovery available");
+
+            string archive = Path.Combine(files, "base.scs");
+            WriteZip(archive, new Dictionary<string, string> {
+                ["def/world/prefab.def"] = "from-platform-archive",
+            });
+            GamePaths.MountGameData();
+            Check(GamePaths.BasePath == archive, "platform files directory takes priority in automatic discovery");
+            Check(ReadText("def/world/prefab.def") == "from-platform-archive", "platform archive serves game data through the VFS");
+
+            string overrideArchive = Path.Combine(root, "override.scs");
+            WriteZip(overrideArchive, new Dictionary<string, string> {
+                ["def/world/prefab.def"] = "from-override",
+            });
+            Environment.SetEnvironmentVariable("BUS_DRIVER_BASE", overrideArchive);
+            GamePaths.MountGameData();
+            Check(GamePaths.BasePath == overrideArchive, "BUS_DRIVER_BASE takes priority over platform discovery");
+        } finally {
+            GamePaths.DefaultBaseSearchRoot = previousRoot;
+            Environment.SetEnvironmentVariable("BUS_DRIVER_BASE", previousBase);
             DeleteDirectory(root);
         }
     }

@@ -754,6 +754,9 @@ public static class GameDataMount {
     }
 
     static IEnumerable<string> DiscoveryRoots() {
+        if (GamePaths.DefaultBaseSearchRoot is { } root) {
+            yield return root;
+        }
         yield return AppContext.BaseDirectory;
         yield return Path.Combine(AppContext.BaseDirectory, "..");
         yield return Path.Combine(AppContext.BaseDirectory, "..", "..");

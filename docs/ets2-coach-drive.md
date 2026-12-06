@@ -279,6 +279,43 @@ $env:BUS_DRIVER_ETS2_DLC   = 'bus'
 驾驶：`W`/`S`/`A`/`D`，按住 `Shift` = 油门全行程（键盘默认只给部分行程），`Space` = 驻车制动。
 `Esc`/控制台等沿用项目全局自动加载。
 
+### 方式 C：导出后的 exe
+
+导出包不会把 `ets2.local.cfg` 打进 PCK（它是本机路径配置，且被 gitignore），把同一份文件放到
+`Bus Driver.exe` 旁边即可：
+
+```ini
+# <导出目录>\ets2.local.cfg
+extra = D:\Users\SteamLibrary\steamapps\common\Euro Truck Simulator 2
+dlc   = bus
+# 可选：Bus Driver 数据不在 {exe}\base 或 {exe}\base.scs 时再加一行
+# base = D:\path\to\BusDriver\base
+```
+
+启动后 stdout/日志里应出现：
+
+```text
+[bootstrap] ETS2 mount from D:\...\Bus Driver.exe 所在目录\ets2.local.cfg: install=- extra=... mode=extra dlc=bus
+OK: ... -> ets2 (additive): dlc_bus.scs (hashfs2, priority 107): ...\dlc_bus.scs -> ...
+```
+
+`GameBootstrap` 查找 `ets2.local.cfg` 的顺序是：`res://`（编辑器项目根）→ **exe 目录** →
+当前工作目录 → Godot 用户数据目录；进程环境变量仍然优先于文件。`dlc_bus.scs` 等 DLC 留在 ETS2
+安装目录，不要拷进 `mods/`。
+
+进入游戏后按反引号打开控制台：
+
+- `vehicle`：打开车辆选择窗口，来源筛选里会出现 ETS2 条目；
+- `vehicle ets2:man_lions_24`：直接换成 MAN Lion's Coach；
+- `ets2:scania_touring_23`、`ets2:volvo_9700_23` 同理。
+
+导出包（`OS.HasFeature("template")`）默认把 `g_console` 置 1 并预创建控制台窗口，但窗口保持隐藏；直接按
+反引号即可打开/关闭，不需要启动脚本。`BUSDRIVER_CONSOLE=0` 可整体关闭；`BUSDRIVER_CONSOLE_OPEN=1` 才会
+在启动后自动打开。
+
+目前只有 Coaches DLC 的 `def/vehicle/bus_desktop/*` 客车可驾驶；欧卡卡车（`def/vehicle/truck/*`）
+不在支持范围内。
+
 ### 无头自检
 
 ```powershell

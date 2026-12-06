@@ -126,27 +126,34 @@ public static class UiThemeFactory {
 
     static Font? LoadFontAsset(string resPath, string role, out bool loaded) {
         loaded = false;
-        if (!Godot.FileAccess.FileExists(resPath)) {
+        // In an exported build, imported assets keep only their imported form: the raw .ttf/.otf is
+        // not packed, so FileAccess.FileExists() is false while ResourceLoader.Exists() is true (the
+        // import remap still resolves the path). Check both before giving up.
+        bool rawExists = Godot.FileAccess.FileExists(resPath);
+        bool importedExists = ResourceLoader.Exists(resPath);
+        if (!rawExists && !importedExists) {
             GD.PushWarning($"[ui] Font asset '{resPath}' ({role}) not found; the UI will use a system " +
                            "font fallback for that role.");
             return null;
         }
 
-        try {
-            byte[]? bytes = Godot.FileAccess.GetFileAsBytes(resPath);
-            if (bytes is { Length: > 0 }) {
-                var font = new FontFile {
-                    Data = bytes,
-                    AllowSystemFallback = true,
-                };
-                loaded = true;
-                return font;
+        if (rawExists) {
+            try {
+                byte[]? bytes = Godot.FileAccess.GetFileAsBytes(resPath);
+                if (bytes is { Length: > 0 }) {
+                    var font = new FontFile {
+                        Data = bytes,
+                        AllowSystemFallback = true,
+                    };
+                    loaded = true;
+                    return font;
+                }
+            } catch (Exception e) {
+                GD.PushWarning($"[ui] Font '{resPath}' raw-byte load failed ({e.Message}); trying GD.Load.");
             }
-        } catch (Exception e) {
-            GD.PushWarning($"[ui] Font '{resPath}' raw-byte load failed ({e.Message}); trying GD.Load.");
         }
 
-        if (ResourceLoader.Exists(resPath)) {
+        if (importedExists) {
             try {
                 FontFile? imported = ResourceLoader.Load<FontFile>(resPath);
                 if (imported != null) {

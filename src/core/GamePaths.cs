@@ -27,6 +27,9 @@ public static class GamePaths {
     static string? _basePath;
     static string? _dataPath;
 
+    /// <summary>Platform-provided install root searched before the executable and working directories.</summary>
+    internal static string? DefaultBaseSearchRoot { get; set; }
+
     /// <summary>
     /// Optional project/tool configuration directory mounted read-only into the VFS as the
     /// **lowest-priority** layer (game data and mods always win). It carries additive data such as

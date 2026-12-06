@@ -68,14 +68,15 @@
 - `g_console` 改动在运行时生效：`uset g_console 1` 后下一次 `Toggle()` 即可打开（自动加载层监听 cvar `Changed` 并登记窗口）；运行中把 `g_console` 改回 `0` 会关闭已打开的控制台（移植便利行为）。
 - `g_minicon=1` 只在 `g_console=1` 有窗口的前提下显示顶部日志小条；`g_console=0` 时 `g_minicon` 无效（与原版一致）。
 - **开发场景默认开启**：`res://scenes/dev/**` 场景启动时自动加载层会在内存中把 `g_console` 置 `1`（延迟到主场景就绪后执行，便于调试）；`BUSDRIVER_CONSOLE=0` 关闭该行为，`BUSDRIVER_CONSOLE=1` 强制开启；真实场景保持原版默认 `0` 或 `config.cfg` 值。自检场景在自身 `_Ready` 运行，早于该延迟逻辑，因此仍能看到默认 `0` 与门控失败文案。
+- **导出包默认开启（窗口隐藏）**：`OS.HasFeature("template")` 为真的导出构建会在启动后把 `g_console` 置 `1`（不写 `config.cfg`）并预创建控制台窗口，但**不自动打开**；按反引号即可显示，方便直接 `vehicle` / `route`。`BUSDRIVER_CONSOLE=0` 可整体关闭；`BUSDRIVER_CONSOLE_OPEN=1` 才在启动后自动打开。编辑器内运行保持上一条的开发场景/真实场景规则。
 
 ### 3.2 环境变量
 
 | 变量 | 默认 | 说明 |
 |------|------|------|
-| `BUSDRIVER_CONSOLE` | 空 | 覆盖 `g_console` 的启动门控：`1/true/yes/on` 强制开启，`0/false/no/off` 强制关闭**并禁用开发场景的默认开启**。用于无编辑器/开发启动（等价原版 `-env g_console=1`） |
+| `BUSDRIVER_CONSOLE` | 空 | 覆盖 `g_console` 的启动门控：`1/true/yes/on` 强制开启，`0/false/no/off` 强制关闭**并禁用开发场景/导出包的默认开启**。用于无编辑器/开发启动（等价原版 `-env g_console=1`） |
 | `BUSDRIVER_CONSOLE_HOME` | `%USERPROFILE%\Documents\Bus Driver`（Godot 用户目录） | `config.cfg`、`.history.sii`、`autoexec.cfg`、`controls.def` 的用户数据目录（原版 `/home`）。**测试务必指向临时目录**，避免写用户文档目录 |
-| `BUSDRIVER_CONSOLE_OPEN` | 空 | `1` = 启动后自动打开控制台（配合截图/调试） |
+| `BUSDRIVER_CONSOLE_OPEN` | 空 | `1` = 启动后自动打开控制台（配合截图/调试）；`0` 或留空 = 只预创建、保持隐藏，反引号手动开 |
 | `BUSDRIVER_CONSOLE_SELFTEST` | 空 | `1` = 无头自检，输出 `DebugConsoleTest PASS/FAIL` 并以 0/1 退出 |
 | `BUSDRIVER_CONSOLE_CAPTURE` | 空 | PNG 输出路径；启动后（可配合 `BUSDRIVER_CONSOLE_OPEN=1`）等待若干帧截图并退出 |
 | `BUSDRIVER_CONSOLE_CAPTURE_FRAMES` | `30` | 截图前等待帧数 |
@@ -83,7 +84,7 @@
 | `BUSDRIVER_CONSOLE_FONT_PROBE` | 空 | `1` = 打印位图字体/`FontFile` 加载诊断 |
 | `BUSDRIVER_CONSOLE_SMOKE` | 空 | `1` = 启动后打印一组控制台状态诊断（门控/开窗/输入锁/minibar/字体） |
 
-启动顺序（`DebugConsole._Ready`）：解析 `BUSDRIVER_CONSOLE_HOME` → 读取 `config.cfg` / `.history.sii` / `controls.def` → 应用 `BUSDRIVER_CONSOLE` → 执行 `autoexec.cfg`（用户目录优先，其次游戏根）→ 构建面板/MiniBar 节点 → 若 `g_console != 0` 登记 `console:system_02`/`minicon:system_03` 窗口（保持隐藏）→ 延迟到主场景就绪后应用开发场景默认开启与 `BUSDRIVER_CONSOLE_OPEN`。**场景 `_Ready` 在延迟阶段之前运行**，因此需要隔离数据目录时必须由外部调用方设置 `BUSDRIVER_CONSOLE_HOME`。
+启动顺序（`DebugConsole._Ready`）：解析 `BUSDRIVER_CONSOLE_HOME` → 读取 `config.cfg` / `.history.sii` / `controls.def` → 应用 `BUSDRIVER_CONSOLE` → 执行 `autoexec.cfg`（用户目录优先，其次游戏根）→ 构建面板/MiniBar 节点 → 若 `g_console != 0` 登记 `console:system_02`/`minicon:system_03` 窗口（保持隐藏）→ 延迟到主场景就绪后应用开发场景/导出包默认开启（仅门控，不开窗）与 `BUSDRIVER_CONSOLE_OPEN`。**场景 `_Ready` 在延迟阶段之前运行**，因此需要隔离数据目录时必须由外部调用方设置 `BUSDRIVER_CONSOLE_HOME`。
 
 ---
 
@@ -182,7 +183,7 @@
 - **cvar 直接输入**：`name` 打印 `"name" is:"value"`；`name value` 赋值（只取第 2 个 token，多余忽略）。`uset` 额外可新建变量。`$name`/`${name}` 仅在派发器（非 cvar 回退路径）展开。
 - **未知命令**：`[cmd] '<name>' - unknown command`。
 - **privileged**：绑定触发（`ConsoleSource.Binding`）默认非特权；`bind_cmd ... 1` 或控制台直接输入为特权。特权命令被非特权来源调用时打印 `[cmd] '<name>' - privileged command`。
-- **60 个静态 cvar**：默认值与 flags 完全按原版 `.data` 表（`g_console`/`g_minicon` 默认 `0`、57 个写入 `config.cfg`、`sys_info` 只读、`p_profile_draws`/`fx_flat_factor` 内部）。`config.cfg` 中的未知变量加载为动态 cvar 并在下次保存时保留（兼容新旧版本配置）。
+- **60 个静态 cvar**：默认值与 flags 完全按原版 `.data` 表（`g_console`/`g_minicon` 默认 `0`；`g_console` 的导出包默认在 Godot 层启动时改置 `1` 并自动打开，不改 core 默认。57 个写入 `config.cfg`、`sys_info` 只读、`p_profile_draws`/`fx_flat_factor` 内部）。`config.cfg` 中的未知变量加载为动态 cvar 并在下次保存时保留（兼容新旧版本配置）。
 
 ---
 

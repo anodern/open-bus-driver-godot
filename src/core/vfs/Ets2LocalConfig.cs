@@ -5,13 +5,18 @@ using System.IO;
 namespace BusDriver.Core.Vfs;
 
 /// <summary>
-/// Machine-local ETS2 mount settings read from <c>ets2.local.cfg</c> in the project root (git-ignored).
+/// Machine-local ETS2 mount settings read from <c>ets2.local.cfg</c> (git-ignored).
 /// <para>
 /// The Godot editor is usually started from the desktop or the project manager, so the shell
 /// environment variables (<c>BUS_DRIVER_ETS2</c>, <c>BUS_DRIVER_ETS2_EXTRA</c>, …) that normally select
 /// an ETS2 install are <b>not</b> inherited by the editor process. Pressing <c>F6</c> on a scene then
 /// mounts Bus Driver data only and every ETS2 scene skips itself. This file lets a developer pin the
 /// install once so editor runs behave like the shell-driven runs, without touching the repository.
+/// </para>
+/// <para>
+/// <see cref="GameBootstrap"/> also reads the file from the executable directory, the current working
+/// directory and the Godot user-data directory, so an exported build can be configured by dropping
+/// <c>ets2.local.cfg</c> next to <c>Bus Driver.exe</c>.
 /// </para>
 /// <para>
 /// Accepted keys (case-insensitive, <c>#</c>/<c>;</c> start a comment, quotes are stripped):
@@ -52,9 +57,9 @@ public sealed class Ets2LocalConfig {
 
     /// <summary>
     /// Reads and validates <paramref name="path"/>. Returns null when the file does not exist (the
-    /// normal case for a fresh clone and for exported builds). Problems are reported through
-    /// <paramref name="warnings"/> rather than exceptions: a stale path still yields a config so the
-    /// mount layer can produce its own diagnostics.
+    /// normal case for a fresh clone). Problems are reported through <paramref name="warnings"/>
+    /// rather than exceptions: a stale path still yields a config so the mount layer can produce its
+    /// own diagnostics.
     /// </summary>
     public static Ets2LocalConfig? Load(string path, List<string> warnings) {
         ArgumentNullException.ThrowIfNull(path);

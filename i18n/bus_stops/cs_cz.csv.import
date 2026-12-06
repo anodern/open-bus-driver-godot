@@ -1,0 +1,10 @@
+[remap]
+
+importer="keep"
+
+[deps]
+
+files=[]
+source_file="res://i18n/bus_stops/cs_cz.csv"
+dest_files=[]
+

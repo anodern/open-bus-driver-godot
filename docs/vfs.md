@@ -55,14 +55,16 @@
    warning explains how to switch (`BUS_DRIVER_ETS2_MODE=extra`). `MountResult.Ets2Additive` /
    `MountResult.Ets2InstallRoot` report the resulting mode.
 
-   **Running a scene from the editor (F6).** The Godot editor process does not inherit the shell
-   environment, so the variables above never reach an F6 run and every ETS2 scene would skip itself.
-   `GameBootstrap` therefore falls back to `ets2.local.cfg` in the project root (git-ignored,
+   **Running a scene from the editor (F6) or an exported build.** The Godot editor process does not
+   inherit the shell environment, so the variables above never reach an F6 run and every ETS2 scene
+   would skip itself. `GameBootstrap` therefore falls back to `ets2.local.cfg` (git-ignored,
    machine-specific): `extra = <install>` (additive, implies `mode=extra`), `install = <install>`,
-   `mode = replace|extra`, `dlc = all|none|bus,...`, `base = <path>`. Precedence is process
-   environment variable &gt; `GameBootstrap` inspector export &gt; `ets2.local.cfg`, so the file can
-   never override an explicit run. A successful read logs
-   `[bootstrap] ETS2 mount from ets2.local.cfg: install=- extra=… mode=extra dlc=bus`.
+   `mode = replace|extra`, `dlc = all|none|bus,...`, `base = <path>`. The file is looked up in the
+   project root (`res://`), the executable directory, the current working directory, and the Godot
+   user-data directory — so an exported build is configured by dropping it next to `Bus Driver.exe`.
+   Precedence is process environment variable &gt; `GameBootstrap` inspector export &gt;
+   `ets2.local.cfg`, so the file can never override an explicit run. A successful read logs
+   `[bootstrap] ETS2 mount from <path>: install=- extra=… mode=extra dlc=bus`.
    The DLC archives stay in the ETS2 installation — nothing needs to be copied into `mods/`.
 
 If nothing is found, a fallback empty `DirectoryFs` under `{executable}/base` is used and `ValidateBase()` fails with a clear message.

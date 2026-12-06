@@ -79,11 +79,21 @@ public partial class GameBootstrap : Node {
         // applied only where the environment variable is still unset (env > inspector > file).
         string? localBase = ApplyLocalEts2Config(baseOverride);
 
+        if (OS.HasFeature("android")) {
+            // On Android this maps to Context.getExternalFilesDir(null).
+            string externalFilesDir = OS.GetSystemDir(OS.SystemDir.Desktop, sharedStorage: false);
+            if (System.IO.Path.IsPathFullyQualified(externalFilesDir)) {
+                GamePaths.DefaultBaseSearchRoot = externalFilesDir;
+            }
+        }
+
         GamePaths.MountGameData(baseOverride ?? localBase);
 
         if (!GamePaths.ValidateBase(out var message)) {
             GD.PushError(message);
-            GD.PushWarning("Place a base/ folder next to the executable, set BUS_DRIVER_BASE, or BasePathOverride on GameBootstrap.");
+            GD.PushWarning(GamePaths.DefaultBaseSearchRoot is { } root
+                ? $"Place base.scs in {root}."
+                : "Place a base/ folder next to the executable, set BUS_DRIVER_BASE, or BasePathOverride on GameBootstrap.");
         } else {
             GD.Print(message);
         }
@@ -98,17 +108,17 @@ public partial class GameBootstrap : Node {
     }
 
     /// <summary>
-    /// Reads <c>ets2.local.cfg</c> from the project root and fills the ETS2 mount environment variables
-    /// that are still unset, so a scene can be run straight from the editor with F6. Returns the Bus
-    /// Driver base override declared in the file (or null).
+    /// Reads <c>ets2.local.cfg</c> and fills the ETS2 mount environment variables that are still unset.
+    /// Lookup order: project root (editor/F6), executable directory (exported build), current working
+    /// directory, then the Godot user-data directory. Returns the Bus Driver base override declared in
+    /// the file (or null).
     /// </summary>
     string? ApplyLocalEts2Config(string? baseOverride) {
-        string projectRoot = ProjectSettings.GlobalizePath("res://");
-        if (string.IsNullOrWhiteSpace(projectRoot)) {
+        string? configPath = FindLocalConfigPath();
+        if (configPath == null) {
             return null;
         }
 
-        string configPath = System.IO.Path.Combine(projectRoot, Ets2LocalConfig.FileName);
         var warnings = new List<string>();
         Ets2LocalConfig? config = Ets2LocalConfig.Load(configPath, warnings);
         foreach (string warning in warnings) {
@@ -125,7 +135,7 @@ public partial class GameBootstrap : Node {
         ApplyIfEmpty("BUS_DRIVER_BASE", config.Base);
 
         GD.Print(
-            $"[bootstrap] ETS2 mount from {Ets2LocalConfig.FileName}: " +
+            $"[bootstrap] ETS2 mount from {configPath}: " +
             $"install={Show(System.Environment.GetEnvironmentVariable(GameDataMount.Ets2InstallVariable))} " +
             $"extra={Show(System.Environment.GetEnvironmentVariable(GameDataMount.Ets2ExtraVariable))} " +
             $"mode={Show(System.Environment.GetEnvironmentVariable(GameDataMount.Ets2ModeVariable))} " +
@@ -137,6 +147,49 @@ public partial class GameBootstrap : Node {
             return null;
         }
         return config.Base;
+    }
+
+    /// <summary>
+    /// Locates <c>ets2.local.cfg</c>. In the editor <c>res://</c> is the project root; in an exported
+    /// build it resolves into the PCK/exe path, so the executable directory is checked explicitly.
+    /// </summary>
+    static string? FindLocalConfigPath() {
+        var candidates = new List<string>();
+        AddCandidate(ProjectSettings.GlobalizePath("res://"));
+        AddCandidate(System.AppContext.BaseDirectory);
+        AddCandidate(System.Environment.CurrentDirectory);
+        try {
+            AddCandidate(OS.GetUserDataDir());
+        } catch (Exception) {
+            // User-data path unavailable: the other candidates still work.
+        }
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string candidate in candidates) {
+            if (!seen.Add(candidate)) {
+                continue;
+            }
+            try {
+                if (System.IO.File.Exists(candidate)) {
+                    return candidate;
+                }
+            } catch (Exception) {
+                // Invalid path (bad characters, too long): try the next candidate.
+            }
+        }
+        return null;
+
+        void AddCandidate(string? directory) {
+            if (string.IsNullOrWhiteSpace(directory)) {
+                return;
+            }
+            try {
+                string path = System.IO.Path.Combine(directory, Ets2LocalConfig.FileName);
+                candidates.Add(System.IO.Path.GetFullPath(path));
+            } catch (Exception) {
+                // Ignore malformed directory values.
+            }
+        }
     }
 
     static void ApplyIfEmpty(string variable, string? value) {

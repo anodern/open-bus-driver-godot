@@ -9,8 +9,11 @@ mono_crash.*.json
 
 # 本地化（由导入器生成）
 *.translation
-# i18n CSV 以 FileAccess 读取，不需要 Godot 导入元数据（打开编辑器会重生成）
-i18n/**/*.csv.import
+# i18n CSV 以 FileAccess 读取；导出时 Godot 只会打包导入产物，因此 ui/ 与 bus_stops/ 的
+# .import 必须提交并保持 importer="keep"（Keep File (exported as is)），否则导出的 exe
+# 里没有原始 CSV，L10n 会报 "no localization data"。
+i18n/_raw/**/*.csv.import
+i18n/_extra/**/*.csv.import
 
 # 导出配置（常含本机路径；凭据见 export_credentials.cfg）
 export_presets.cfg

@@ -29,10 +29,12 @@ namespace BusDriver;
 /// and bindings and release the lock.</para>
 ///
 /// <para><b>Environment.</b> <c>BUSDRIVER_CONSOLE=1/0</c> forces the startup gate, <c>=0</c> also
-/// disables the dev-scene auto-enable; <c>BUSDRIVER_CONSOLE_OPEN=1</c> opens after startup;
-/// <c>BUSDRIVER_CONSOLE_HOME</c> overrides the user data directory (original <c>/home</c>).
-/// Dev scenes (<c>res://scenes/dev/…</c>) enable <c>g_console</c> in memory by default, real scenes
-/// keep the original <c>g_console=0</c> default / <c>config.cfg</c> value.</para>
+/// disables the dev-scene / exported-build auto-enable; <c>BUSDRIVER_CONSOLE_OPEN=1</c> opens after
+/// startup; <c>BUSDRIVER_CONSOLE_HOME</c> overrides the user data directory (original <c>/home</c>).
+/// Dev scenes (<c>res://scenes/dev/…</c>) and exported builds (<c>OS.HasFeature("template")</c>)
+/// enable <c>g_console</c> in memory by default, but the panel starts hidden — the grave key opens it.
+/// A real scene launched from the editor keeps the original <c>g_console=0</c> default /
+/// <c>config.cfg</c> value.</para>
 /// </summary>
 public partial class DebugConsole : CanvasLayer {
     public const int PanelLayer = 100;
@@ -149,19 +151,25 @@ public partial class DebugConsole : CanvasLayer {
             return;
         }
 
-        // Dev scenes default to g_console=1 (user decision): they are meant for debugging. A real
-        // scene keeps the original default 0 / config.cfg value. BUSDRIVER_CONSOLE=0 disables this
-        // and BUSDRIVER_CONSOLE=1 already forced the value during Initialize().
-        if (_envConsole != false && Session.Cvars.GetInt("g_console") == 0 && IsDevScene()) {
+        bool exportedBuild = OS.HasFeature("template");
+
+        // Dev scenes default to g_console=1 (user decision): they are meant for debugging. Exported
+        // builds also default to 1 so the grave key can open the panel, but the window stays hidden
+        // until the player asks for it. A real scene launched from the editor keeps the original
+        // g_console=0 default. BUSDRIVER_CONSOLE=0 disables all of this.
+        if (_envConsole != false && Session.Cvars.GetInt("g_console") == 0 && (IsDevScene() || exportedBuild)) {
             Session.Cvars.SetString("g_console", "1", out string error);
             if (string.IsNullOrEmpty(error)) {
-                string line = "[console] g_console=1 (dev scene)";
+                string line = exportedBuild
+                    ? "[console] g_console=1 (exported build)"
+                    : "[console] g_console=1 (dev scene)";
                 Session.Log.Add(line);
                 GD.Print(line);
             }
         }
 
-        if (ParseToggle(System.Environment.GetEnvironmentVariable("BUSDRIVER_CONSOLE_OPEN")) == true) {
+        bool? openOverride = ParseToggle(System.Environment.GetEnvironmentVariable("BUSDRIVER_CONSOLE_OPEN"));
+        if (openOverride == true) {
             Open();
         }
         UpdateMiniBarVisibility();
