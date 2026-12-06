@@ -397,7 +397,7 @@ dotnet run --project tools/BusDriver.Smoke -- --mission-tests
 - 真实数据装配：`airport1` 的 5 站顺序、`StopId`/`StopNum`/MBD 节点索引、位置/朝向、时刻表累计、乘客数组、车辆与 sun/sky 资源全部断言。
 - 资源校验：地图、时刻表、车辆 SII、车辆 model/collision、sun/sky 索引缺失或非法时必须报错。
 - 合成与负例：`InMemoryVfs` 构造完整最小路线验证正例；12 类负例（data_table 计数、指针未解析、缺 `node_index`、stopID 不存在、节点越界、`driving_times` 长度、prison 控制器、缺 timetable、缺 vehicle、缺 model、坏 camera placement、非法 `sun_idx`）必须抛 `MissionDataException` 且含任务/字段/原因。
-- 兼容规则（2026-10-21 新增）：`MissionDataTests` 断言 `airport1` 等 41 条路线进入菜单、缺 `icons` 的 `city3r` 不进 `MissionCatalog.MenuEntries`；缺 `driving_times/bus_stop_times` 的合成路线 `TimetableAvailable=false`、计划时间为 `-1`、不产生倒计时，`city3r` 装配成功；只缺一个时间数组或声明计数/条目数不一致仍抛错。
+- 兼容规则（2026-12-02 修正）：`MissionCatalog.MenuEntries` 列出**全部**有效路线（42 条），缺少 `icons` 的 `city3r` 也进入菜单、只是不绘制图标（原版行为）；缺 `driving_times/bus_stop_times` 的合成路线 `TimetableAvailable=false`、计划时间为 `-1`、不产生倒计时，`city3r` 装配成功；只缺一个时间数组或声明计数/条目数不一致仍抛错。
 - 运行时核心（`RouteSessionTests`，89 项 PASS）：`RouteSession` 分段倒计时、晚点只记一次、到站先下后上/容量截断、错误站拒绝不推进、完成结算；`ScoreLedger` 事件分值、质量分、准点分公式（含 275 s→65、300 s→35 曲线点）、里程一次性 `+170`；`airport1` 全程期望 4 次到站、4 段晚点、27 人、奖励 570、罚分 320。
 - 首次无头场景验收：`RouteDriveTest.tscn` 自检 `RouteDriveTest PASS`（exit 0），见 §11.2。
 - 任务结果持久化（`SaveDataTests`，82 项 PASS）：原版六槽 `high_score_data_table` 样本结构解析（`player_name`/`time`/`score`）；插入规则（降序、同分在前、满 6 行丢最后、非正分与低于全部不插入）；`ToSiiText` 往返；临时目录写入/重读与原子替换；文件缺失=空表，损坏/缺表/指针未解析抛 `SaveDataException`，非法任务 ID 拒绝；玩家名 trim 与空值回退 `NoName`（`RecordScore` 内部规范化）；已保存任务列表（忽略 `.tmp`/外来文件）、榜单摘要（最佳分/玩家/有效行数）、行格式与 `>` 高亮；`airport1` 仅到站奖励的会话 `FinalScore=400` 且在临时存档中可读。

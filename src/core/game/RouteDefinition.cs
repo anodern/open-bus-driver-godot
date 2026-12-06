@@ -52,12 +52,6 @@ public sealed class RouteDefinition {
     public string TimetableUnavailableReason = "";
     /// <summary>Number of ordered stops derived from bus_line_data_table.data_table (never hard-coded).</summary>
     public int StopCount => Stops.Length;
-    /// <summary>
-    /// Original bus-lane routes carry four mission-level icons (min_05/w_clear/e_airport/t_lane) that
-    /// the route list page draws. The original client omits routes without icons from that list;
-    /// city3r is the only shipped bus-lane route with <c>icons: 0</c>.
-    /// </summary>
-    public bool ListedInRouteMenu => Icons.Length > 0;
 
     // Environment (route SII gives indices; resolved against sun_data.def / sky_data.def).
     public int[] SunIndices = [];

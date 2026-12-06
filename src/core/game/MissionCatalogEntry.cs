@@ -32,12 +32,11 @@ public sealed class MissionCatalogEntry {
 
     /// <summary>Mission-level icon slots (normally 4: min_05/w_clear/e_airport/t_lane).</summary>
     public string[] Icons = [];
-    public bool HasIcons => Icons.Length > 0;
     /// <summary>
-    /// The original route list page only lists routes that carry their icon set; a route without
-    /// icons (shipped data: city3r) stays in the catalog but is omitted from the menu listing.
+    /// Whether the route declares any icon slots. This only controls whether the route-list card
+    /// draws icon artwork: the original client still lists routes with no icons (shipped city3r).
     /// </summary>
-    public bool IsListedInRouteMenu => HasIcons;
+    public bool HasIcons => Icons.Length > 0;
 
     /// <summary>
     /// Both controllers have an assembly pipeline (S4): bus-lane routes were already supported, and the

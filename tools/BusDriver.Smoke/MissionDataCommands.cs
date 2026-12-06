@@ -37,20 +37,18 @@ internal static class MissionDataCommands {
         int prison = catalog.Entries.Count(e => e.ControllerKind == MissionControllerKind.Prison);
         int unknown = catalog.Entries.Count(e => e.ControllerKind == MissionControllerKind.Unknown);
         int listed = catalog.MenuEntries.Count;
-        int hidden = catalog.Entries.Count - listed;
-
         Console.WriteLine();
-        Console.WriteLine($"{"ID",-22} {"CONTROLLER",-24} {"KIND",-10} {"MAP",-8} {"ICONS",-6} {"MENU",-5} {"TIMETABLE",-32} ROUTE");
+        Console.WriteLine($"{"ID",-22} {"CONTROLLER",-24} {"KIND",-10} {"MAP",-8} {"ICONS",-6} {"TIMETABLE",-32} ROUTE");
         foreach (MissionCatalogEntry entry in catalog.Entries) {
             Console.WriteLine(
                 $"{entry.MissionId,-22} {entry.ControllerType,-24} {KindText(entry.ControllerKind),-10} " +
-                $"{entry.MapName,-8} {entry.Icons.Length,-6} {Bool(entry.IsListedInRouteMenu),-5} " +
+                $"{entry.MapName,-8} {entry.Icons.Length,-6} " +
                 $"{entry.TimeTablePath,-32} {entry.RoutePath}");
         }
 
         Console.WriteLine();
         Console.WriteLine($"MISSION TYPES: bus_lane={busLane}, prison={prison}, unknown={unknown}, total={catalog.Entries.Count}");
-        Console.WriteLine($"ROUTE MENU:    listed={listed}, hidden_missing_icons={hidden} (原版线路列表页不显示缺少 icons 的线路)");
+        Console.WriteLine($"ROUTE MENU:    listed={listed} (所有有效线路都显示；icons: 0 的线路只是不绘制图标)");
 
         if (catalog.Errors.Count > 0) {
             Console.WriteLine();
@@ -147,9 +145,8 @@ internal static class MissionDataCommands {
                 $"  sky[{i}] idx={sky.Index} name={sky.Name} side={sky.SideTexture ?? ""} top={sky.TopTexture ?? ""} " +
                 $"fog={Ints(sky.FogColor)} density={F(sky.FogDensity)} rain={Bool(sky.Rain)} snow={Bool(sky.Snow)}");
         }
-        Console.WriteLine($"icons:        [{string.Join(", ", route.Icons)}]");
-        Console.WriteLine($"route menu:   listed={Bool(route.ListedInRouteMenu)}" +
-            (route.ListedInRouteMenu ? "" : " (缺少 icons，原版线路列表页不显示该线路)"));
+        Console.WriteLine($"icons:        [{string.Join(", ", route.Icons)}]" +
+            (route.Icons.Length == 0 ? " (no icon artwork; route is still listed)" : ""));
 
         Console.WriteLine();
         Console.WriteLine($"--- stops ({route.Stops.Length}, from bus_line_data_table.data_table) ---");

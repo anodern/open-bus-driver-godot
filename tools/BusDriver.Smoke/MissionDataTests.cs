@@ -37,7 +37,7 @@ internal static class MissionDataTests {
         _failures = 0;
         Console.WriteLine("=== MissionDataTests ===");
         Checked("catalog (real data)", RealCatalog);
-        Checked("route menu filtering (real data)", MenuFiltering);
+        Checked("route menu inclusion (real data)", MenuInclusion);
         Checked("airport1 assembly (real data)", RealAirport1);
         Checked("prison routes assembly (real data)", RealPrisonRoutes);
         Checked("bus stop plate variants (real data)", RealBusStopPlates);
@@ -98,22 +98,24 @@ internal static class MissionDataTests {
             () => MissionCatalogLoader.LoadEntry("no-such-mission"));
     }
 
-    static void MenuFiltering() {
-        // Original route list page: a route without its icons (shipped data: city3r) is not listed.
+    static void MenuInclusion() {
+        // Original route list page: every valid route is listed. A route without icon slots
+        // (shipped data: city3r) is shown with no icon artwork, not hidden.
         MissionCatalog catalog = MissionCatalogLoader.LoadCatalog();
-        Check("menu listed=41", catalog.MenuEntries.Count == 41, $"actual {catalog.MenuEntries.Count}");
-        Check("menu hidden=1", catalog.Entries.Count - catalog.MenuEntries.Count == 1,
-            $"actual {catalog.Entries.Count - catalog.MenuEntries.Count}");
-        Check("menu entries all have icons", catalog.MenuEntries.All(e => e.HasIcons));
+        Check("menu lists every route", catalog.MenuEntries.Count == catalog.Entries.Count,
+            $"menu {catalog.MenuEntries.Count} of {catalog.Entries.Count}");
+        Check("menu listed=42", catalog.MenuEntries.Count == 42, $"actual {catalog.MenuEntries.Count}");
 
-        MissionCatalogEntry airport1 = MissionCatalogLoader.LoadEntry("airport1");
-        Check("airport1 listed in menu", airport1.IsListedInRouteMenu);
+        MissionCatalogEntry airport1 = catalog.Entries.First(e =>
+            e.MissionId.Equals("airport1", StringComparison.OrdinalIgnoreCase));
+        Check("airport1 present in menu",
+            catalog.MenuEntries.Contains(airport1));
         Check("airport1 icons=4", airport1.Icons.Length == 4, $"actual {airport1.Icons.Length}");
 
         MissionCatalogEntry city3 = catalog.Entries.First(e =>
             e.RoutePath.EndsWith("city3r.sii", StringComparison.OrdinalIgnoreCase));
         Check("city3 icons=0", city3.Icons.Length == 0, $"actual {city3.Icons.Length}");
-        Check("city3 not listed in menu", !city3.IsListedInRouteMenu);
+        Check("city3 present in menu", catalog.MenuEntries.Contains(city3));
         Check("city3 kept in catalog", catalog.Entries.Count(e => e.MissionId == city3.MissionId) == 1);
     }
 
@@ -400,7 +402,6 @@ internal static class MissionDataTests {
         Check("no-countdown totals=-1",
             route.TotalPlannedSeconds == -1 && route.TotalDrivingSeconds == -1 && route.TotalDwellSeconds == -1);
         Check("no-countdown spawn still resolved", route.Spawn.MbdNodeIndex == 1, $"{route.Spawn.MbdNodeIndex}");
-        Check("no-countdown still listed in menu", route.ListedInRouteMenu);
         Check("no-countdown icons", route.Icons.Length == 4, $"{route.Icons.Length}");
     }
 

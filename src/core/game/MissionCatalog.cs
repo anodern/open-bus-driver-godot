@@ -20,8 +20,12 @@ public sealed class MissionCatalog {
     public IReadOnlyList<MissionCatalogEntry> Entries => _entries;
     public IReadOnlyList<MissionCatalogError> Errors => _errors;
 
-    /// <summary>Entries the original route list page would list (routes without icons are omitted).</summary>
-    public IReadOnlyList<MissionCatalogEntry> MenuEntries => _entries.FindAll(e => e.IsListedInRouteMenu);
+    /// <summary>
+    /// Entries the original route list page lists. Every parsed route is listed; a route without
+    /// icon slots (shipped data: city3r, or custom routes without <c>icons[]</c>) simply draws no
+    /// icon artwork on its card.
+    /// </summary>
+    public IReadOnlyList<MissionCatalogEntry> MenuEntries => _entries;
 
     internal void AddEntry(MissionCatalogEntry entry) => _entries.Add(entry);
     internal void AddError(string routePath, string message) => _errors.Add(new MissionCatalogError {
