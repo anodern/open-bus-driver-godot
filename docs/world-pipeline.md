@@ -17,8 +17,11 @@ Handlers live in `src/world/handlers/`. Registration is in `OriginHandlerRegistr
 
 `RoadOriginHandler` delegates to `RoadMeshGenerator`:
 
-- Bezier strips for pavement, center divider, sidewalks, terrain shoulders, railings
+- Bezier strips for pavement, center divider, sidewalks, terrain shoulders; railings are template pieces placed by column interpolation (see Road Railings below)
 - Longitudinal segment count `N = ceil(tangent / step)` (15 m, 5 m with `HalfRoadStep`; terrain-only roads use 4/12/16 m Quad size); columns `0..N`
+- The road surface is always **two half-width strips** (left/right of the centre line, four vertices per cross-section), with or without a raised median; each half maps U from `textureLeft` to `textureRight`
+- Road texture V is per column: `i × 3` for a 15 m column and `i × 1` for a `HalfRoadStep` 5 m column (0.2 periods/m); sidewalk V stays on its own `length × 0.25` approximation
+- Appearance transition: when the backward road has a different `matNum`, the first column is replaced by an 8-vertex/12-index patch drawn with `pbr_weight2` (`base` = previous asphalt, `over` = current asphalt, `mask` = `/material/road/trans0..2.tobj`); numeric material parameters are averaged. `BUSDRIVER_ROAD_TRANSITION=0` restores the hard cut, `BUSDRIVER_ROAD_TRANSITION_FLIP=1` swaps base/over, `BUSDRIVER_ROAD_TRANSITION_MASK=0|1|2` overrides the mask
 - Cross-segment road width smoothing (original `desc+0x32/0x33`): when the adjacent segment has a different `roadNum` and both `roadOffset`s are positive, the first/last `transitionWidth` columns blend `roadOffset` from/to the neighbor value; the same per-column offset drives pavement, median, line decals, kerbs/sidewalks, terrain bases and railings
 - Prefab terrain records are indexed by the **Node # slot** `s = (nodeIndex + k) mod nodeCount` (terrain block, PDD edge points and noise side all use `s`), while row directions use `indexs[k] / indexs[k−1]`; indexing terrain by the loop counter k shifts quad/coef/type to the wrong edge for prefabs with `nodeIndex != 0`
 - Terrain row direction follows the original fanning rule: `dir = normalize_xz(far(f) − base(f))`, where the far reference curve is the centerline Bezier with all four control points shifted sideways by the endpoint normals × `(roadSize + 201)` (terrain-only: 201); local perpendiculars are wrong on curves
@@ -47,6 +50,38 @@ Do not scan all road origins by endpoint position to infer railing chains. At
 intersections or overlapping endpoints that can choose the wrong branch and make
 an internal segment receive `start`/`end` geometry, which appears as a broken
 wall/railing.
+
+**Piece placement (verified 2026-11-30, R8_1–R8_4, max 0.12 mm).** One template
+piece covers one road segment. Within a piece the original does **not** evaluate
+the Bezier curve per vertex; it linearly blends the segment's two road columns
+(the same `t = i / N` columns used by the pavement strip):
+
+```
+progress = (templateZ - minZ) / lengthZ
+pos      = lerp(colStartPos, colEndPos, progress)
+fwd      = lerp(colStartDir, colEndDir, progress)     // NOT normalized
+right    = (-fwd.z, 0, fwd.x)                         // length = |fwd| < 1 on bends
+up       = normalize(fwd.normalized() × right.normalized())
+world    = pos + axisX * localX + up * localY + sideSign * railOffset * right
+```
+
+Two consequences matter:
+
+- on a bend the cross-section shrinks by `|lerp(tangent)|` (≈0.6% at 30° of turn),
+  and the `railOffset` translation shrinks by the same factor; using a normalized
+  right vector over-shoots by up to 12 cm at 10 m offset — the old per-vertex
+  Bezier evaluation was worse (up to 42 cm),
+- `up` stays unit length (world Y is not scaled), which is why the vertical
+  vertices match exactly even where the lateral ones were previously off.
+
+Pieces therefore attach exactly at the segment columns, and consecutive pieces
+share those columns with the pavement/kerb/sidewalk strips. Straight roads are
+unaffected (all variants coincide). `BUSDRIVER_RAIL_DEBUG=1` logs each piece
+(role, scale, template length, column position, offset); `ParityCaseScene` with
+`BUSDRIVER_PARITY_RAIL_TEMPLATES=<path>` dumps every railing template's local mesh
+for offline fitting. Not yet covered by a capture: 5 m pieces (`segmentLength <=
+7.5`), sloped roads, and terrain-only roads' right railing (R8 cases are all
+`CityRoad`/normal roads, i.e. `mirrorTemplateX = true`).
 
 ### Road signs
 
@@ -241,10 +276,11 @@ now a separate workstream, documented in
    are reproducible).
 2. Capture original reference views: editor top camera and Run Map start
    perspective, plus optional Ninja Ripper OBJ for vertex-level checks.
-3. Load the same map in Godot (`ParityCaseTest.tscn` — **not built yet**, Phase 1.5 item 1.5.3; the repo
-   currently has no parity scene, manifest loader, geometry dump or comparator), with the case directory
-   mounted as a highest-priority read-only VFS overlay and full-map (non-streamed)
-   load; capture the same views and dump geometry metrics as JSON.
+3. Load the same map in Godot (`ParityCaseTest.tscn`, built 2026-11-29: physical `.mbd` via
+   `BUSDRIVER_PARITY_MAP`, per-origin handler spawn without chunk streaming, world-space per-mesh
+   vertex dump via `BUSDRIVER_PARITY_DUMP`), and compare it with an original d3d9 capture using the
+   local comparator (`recon/parity/compare_capture.py`); the noise table can be pinned with
+   `BUSDRIVER_TERRAIN_NOISE_TABLE`.
 4. Classify differences (topology/count → position/shape → orientation/selection
    → presentation), recover the original rule with REA/data A/B when a case
    fails, then rerun the case and add a synthetic regression test.

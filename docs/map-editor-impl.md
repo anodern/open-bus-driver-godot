@@ -130,7 +130,7 @@
 - 类型单选：Road=清 `0x90000`、City road=`0x080000`、Terrain=`0x010000`。
 - 全局复选（`AddCheckGrid` 顺序↔flag 位）：Half road step `0x01000000`（原版另有 item+0x3B bit0 双存储，repo 只写 flag）、No speed signs `0x04000000`、Show in ui map `0x02000000`（**反相：勾选=清位**）、No Traffic `0x00400000`、No Boundary `0x08000000`、No random sign `0x00002000`、Cracks `0x00004000`。
 - Left/Right 左右分栏（`dataLeft`/`dataRight`，同名 12 行）：Road height offset（u32；recon：原版以米输入 ×100 存厘米）、Shift models（左 `0x200000`/右 `0x100000`）、Model dist（u16，内部 0.01 m）、Model offset（i16，0.01 m）、Model（model.def 下拉，modelNum）、Invert railing（左 `0x040000`/右 `0x020000`）、Railing offset（i16，0.01 m）、Railing（railing.def）、Terrain shader（terrain.def material，terrMatNum）、Quad Count（u16；**右列 >64 钳 64**）、Profile coef（f32）、Terrain profile（terrain.def profile_name，terrType）、Vegetation（vegetation scheme，tree）、Sidewalk（road.def sidewalk 材质，0xFFFF 置灰）、Noise power 0/50/100%、Transition 4/8/16、Sidewalk size 0/2/8/12 m（双位编码按 recon 消费端语义；未编辑的数值行用 `PreserveFloat/PreserveUInt` 原值回写避免文本精度截断）。
-- 行为：`OK` → `TryBuildEdit` → `ApplyRoadEdit`（失败保留窗口 + 状态原因），成功关闭；`Use as defaults` → `SessionDefault`（不写文档）；`Reset Stamps` → 未实现（`Road.brushs` 布局未取证，返回 false + 提示，不改文档）；`Edit Signs` → `SignPropertyEditor.OpenForSelection`；`Cancel` 不改。
+- 行为：`OK` → `TryBuildEdit` → `ApplyRoadEdit`（失败保留窗口 + 状态原因），成功关闭；`Use as defaults` → `SessionDefault`（不写文档）；`Reset Stamps` → 未实现（brush 记录布局已取证为 material/stamp/t/n，`Road.BrushData` 可读写，但缺批量清除/写回 API，返回 false + 提示，不改文档）；`Edit Signs` → `SignPropertyEditor.OpenForSelection`；`Cancel` 不改。
 
 **Prefab Edge Properties**（`PrefabPropertyEditor`；core `TryReadPrefab/ApplyPrefabEdit`）
 
@@ -301,12 +301,12 @@ $env:BUSDRIVER_EDITOR_OPEN_PROPERTIES='1'
 9. Undo 通过重新解析快照恢复；大图（bus1）Undo 延迟未实测（≤300 ms 目标未验证）。
 10. `dataHead` 包围盒未重算（E4b 后续），adapter 用锚点偏移兼容选择框/拾取中心。
 11. V7 下限 0 为项目假设；pin 缩放只在 V7/高度变化时重建（窗口 resize 后需一次缩放变化才更新）；`edit <newmap>` 在旧图异步加载中重载可能产生错误日志；selftest 只覆盖加载完成后的重载路径。
-12. **E6 取证后的已知偏差/TODO**（recon `property-dialogs-2026-11-04.md`）：`Reset Stamps` 未实现（`Road.brushs` 布局未取证，返回 false+提示）；Prefab `Navigation` 未找到持久化写回路径（禁用）；`HalfRoadStep` 原版双存储（flag bit24 + item+0x3B bit0），repo 只写 flag；Road height 原版以米输入 ×100 存厘米、rail/model offset 与 model dist 内部 0.01 m，当前 UI 显示原始整数值未做单位换算（显示格式未取证）；Center shader 原版受 road look `+0x10 f32≠0` 门控，暂未禁用；Signs 原版对话框 apply 为空实现（Close 不提交），移植版 Close 即 Apply 属有意偏差）；Sign 换 Model 时原版 flag 重置公式仍为 UNKNOWN。
+12. **E6 取证后的已知偏差/TODO**（recon `property-dialogs-2026-11-04.md`）：`Reset Stamps` 未实现（brush 记录布局已取证，缺批量清除/写回 API，返回 false+提示）；Prefab `Navigation` 未找到持久化写回路径（禁用）；`HalfRoadStep` 原版双存储（flag bit24 + item+0x3B bit0），repo 只写 flag；Road height 原版以米输入 ×100 存厘米、rail/model offset 与 model dist 内部 0.01 m，当前 UI 显示原始整数值未做单位换算（显示格式未取证）；Center shader 原版受 road look `+0x10 f32≠0` 门控，暂未禁用；Signs 原版对话框 apply 为空实现（Close 不提交），移植版 Close 即 Apply 属有意偏差）；Sign 换 Model 时原版 flag 重置公式仍为 UNKNOWN。
 13. **E7 取证后的已知偏差/TODO**（recon `property-dialogs-extra-2026-11-04.md`，UNKNOWN U1–U13）：Mover `Append node` 保持禁用（E2-lite 无建节点 API；原版 find-or-create 新节点、位置=最后节点+(10,0,0)、push tangent 10.0f）；MissionModel 的 missions link array 移植版**写回**（原版 apply 不写，属有意偏差），且 Position 修改产生 `MoveNode` + 属性记录**两条 Undo**；Building `Edge index` 只读值暂用 `buildingNum`（原版 getter UNKNOWN），scheme 下拉只写 `BuildingNum` u32、不改 `models/adds/index0..3/length`；BusStop Name 本地化依赖 `local_bus_stop.def`（缺失 Noname）、`Used in` 扫描全部 `/def/mission/*.sii` 且未排序、apply 只写 `stopNum`；City 下拉按 `city_data` token 匹配（原版为 city 表 owner_ptr）；Mover 无 `Use as defaults`（原版也无）；跨类型 `Distance type` 统一写 `Origin.distance` byte；Mover flag 未知高位 Warn 并保留；Building `Look` 在 Generic/(no model) 时禁用，`Generic` 哨兵 `0xFFFFFFFF`。
 
 ## 7. 下一步（与方案批次对应）
 
-- **E6 后续**：`Reset Stamps`（需 `Road.brushs` 布局取证）、Prefab `Navigation` 持久化、Road 数值单位换算（height 米↔厘米、offset/dist 0.01 m）、Center shader 门控、Sign 换 Model 的 flag 重置公式；Road/Prefab Apply 后的链式热重建。
+- **E6 后续**：`Reset Stamps`（brush 记录布局已取证；需 core 批量清除/写回 API）、Prefab `Navigation` 持久化、Road 数值单位换算（height 米↔厘米、offset/dist 0.01 m）、Center shader 门控、Sign 换 Model 的 flag 重置公式；Road/Prefab Apply 后的链式热重建。
 - **E7 后续**：Mover `Append node`/节点删除的 core 建节点 API；MissionModel missions link array 是否按文档语义写回（当前有意偏差）；Building `Edge index` 原版 getter；BusStop `Used in` 排序与本地化缺口；五类 Apply 后的运行时热重建；Item 类型属性页。
 - **E4b 后续**：`WorldChunkIndex.Rebuild`、`RespawnOrigin(s)`、脏邻域、`dataHead` 重算、新建/删除 origin、Gizmo/框选；补 item 层 `ico_node_item`/`ico_height_sel`/`startpos`/BusStop-only pin。
 - **E6 保存/导入**：Import 语义、Prefab 兼容交互（原版节点数+位置距离检查）、G-C 原版手工打开门禁（`bus1` + `test-default`）、性能与内存预算实测、M6 逐项验收证据。

@@ -79,7 +79,7 @@
 | 任务目录与线路数据装配 | `src/core/game/` | 完整（2026-11-29 复跑）：`MissionCatalogLoader` / `RouteAssembler` / `RouteDefinition`；42 条路线目录 0 错误、`airport1` 5 站装配与 `MissionDataTests` 232 项 PASS；运行时首版已实现（`RouteSession` + `src/game/`，见 `vehicle-route-driving-design.md`） |
 | MBD 二进制解析 | `src/core/fs/MbdFile.cs` | 完整 |
 | 分块流式加载 + Origin Handler（原版共 13 种类型） | `src/world/WorldChunkManager.cs` | 可用（13 个 Handler，含 `0x05 mission_point`；`MapDriveTest` 默认按范围流式加载 512/768 m，全图模式 `BUSDRIVER_MAP_LOAD_ALL=1`；退出资源释放待查，见 §2.5） |
-| 道路/路肩/人行道/护栏贝塞尔网格 | `src/roads/RoadMeshGenerator.cs` | 完整 |
+| 道路/路肩/人行道贝塞尔网格 + 护栏件列插值 | `src/roads/RoadMeshGenerator.cs` | 完整（护栏放置已用 R8 原版捕获证实，0.0000 m） |
 | 道路/路口植被（`vegetation.def` scheme + 25×25 模板 + billboard） | `VegetationDefLoader`、`VegetationPlanner`、`VegetationRenderer` | 可用（545 生成侧 ≈14.6k 实例；假阴影 overlay；见 `vegetation-generation.md`） |
 | 道路标线（`road.def` + atlas UV） | `RoadDefLoader`、`RoadLineUvMapper` | 完整 |
 | 道路物理碰撞 | `RoadCollisionBuilder` | 完整（road / terrain 层） |
@@ -480,11 +480,11 @@ public interface IVehicleInputSource {
 | # | 任务 | 状态 / 交付物 |
 |---|------|---------------|
 | 1.5.1 | 用例 manifest 与目录约定 | ⏳ `docs/parity-cases/*.json` + `recon/parity/` 本地资产布局；原版 `.mbd`/截图/OBJ 不入库 |
-| 1.5.2 | 原版用例导出与基准采集 | ⏳ 原版编辑器最小图（俯视/透视截图；必要时 MBD 单字段 A/B 补丁并原版重开验证）；首批 R1/R8/T2/B3 |
-| 1.5.3 | Godot 对照场景与指标 dump | ⏳ `ParityCaseTest.tscn`：VFS 叠加用例目录、全图加载、确定性机位/光照、截图 + 几何 JSON（道路/terrain/railing/building） |
-| 1.5.4 | 对照器与合成回归 | ⏳ manifest expected vs Godot metrics 的 PASS/FAIL/UNKNOWN；合成 fixture 图进默认 smoke（不依赖原版资产） |
-| 1.5.5 | 主体用例矩阵 | ⏳ R2–R7/R9、T1/T3–T5、Building B1/B2/B4/B6/B7；逐差异 REA 反汇编/数据反证后修实现 |
-| 1.5.6 | 门禁与证据回写 | ⏳ G1–G6；parity-checklist M1-10/11/13/20/21/30 与附录 D 填用例 ID/日期/结论；生成文档更新“已证实/仍未知” |
+| 1.5.2 | 原版用例导出与基准采集 | ◐ R8（护栏）、T2（噪声）、B3（legacy 复合楼，含 `B3_noacc`/`B3_flagonly` 字节补丁 A/B）、R5（道路过渡）已导出并捕获且对拍通过；其余用例待导出 |
+| 1.5.3 | Godot 对照场景与指标 dump | ◐ `ParityCaseTest.tscn`（`BUSDRIVER_PARITY_MAP`/`_DUMP`，逐 origin 世界坐标顶点 JSON）已可用；VFS 叠加与固定机位截图仍未接 |
+| 1.5.4 | 对照器与合成回归 | ◐ `recon/parity/compare_capture.py`（AABB 过滤、双向最近点、逐 mesh、额外 draw 诊断）+ 索引对齐/逐件拟合脚本；未接 manifest 判定与 smoke |
+| 1.5.5 | 主体用例矩阵 | ◐ R8 全中（护栏 0.0000 m）、B3 legacy 复合楼 3 变体全中（3805/3805 与 3964/3966 均为 0.0000）、R5 道路/地形/路缘/人行道/中央带 0.0000 m、T2 噪声 168/168；R2–R7/R9、T1/T3–T5、B1/B2/B4/B6/B7 未做 |
+| 1.5.6 | 门禁与证据回写 | ◐ M1-10（道路过渡）、M1-13（护栏）、M1-30（Building + `No Acc`）已回写证据与残余；G1–G6 判定流程未落地 |
 
 **排期**：P0 工装 + 4 个冒烟用例 3–5 天 → P1 主体矩阵 1.5–2 周 → P2 收口 3–5 天，合计约 **2–3 个专注周**。前置：用户可用原版编辑器；不阻塞 M3 线路玩法，但阻塞 M1 原版对等勾选。
 

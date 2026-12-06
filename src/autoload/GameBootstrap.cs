@@ -91,6 +91,10 @@ public partial class GameBootstrap : Node {
         // Optional positional-parity calibration: install the exact vegetation pattern table from a
         // local text file (BUSDRIVER_VEG_PATTERN_FILE). No-op by default (recreated pattern is kept).
         VegetationPatternCalibration.EnsureConfigured();
+
+        // Same idea for the 256x256 terrain noise table dumped from the original at runtime
+        // (BUSDRIVER_TERRAIN_NOISE_TABLE). No-op by default (recreated table is kept).
+        TerrainNoiseCalibration.EnsureConfigured();
     }
 
     /// <summary>

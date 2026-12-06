@@ -15,11 +15,16 @@ public enum TerrainNoiseLevel {
 }
 
 /// <summary>
-/// 原版地形噪声采样：启动时生成 256×256 float 表（原版两张 0x40000 字节表），
-/// 建地形条带时按顶点**世界坐标取整查表**、乘该侧倍率、加到顶点 Y 上。
-/// 原版 3 八度 value noise 的确切频率/权重常量未解出，表值域也未确认，
-/// 故表由离线 3 八度 value noise 生成、值域取 [-1,1)；但「取整查表、每 256 单位平铺、不插值、
-/// 乘 1.5/0.85/0」四条照抄。
+/// 原版地形噪声采样：256×256 float 表，建地形条带时按顶点**世界坐标取整查表**、乘该侧倍率、加到顶点 Y 上。
+/// <para>
+/// 2026-11-29 用原版内存 dump + T2 用例逐顶点验证：<c>ΔY = tableA[round(X)&amp;0xFF, round(Z)&amp;0xFF] × 1.5/0.85</c>
+/// 对 168/168 个受噪声顶点**精确命中**（残差 0，float32）；前两行（row 0/1）不施加；表值域 ≈ [-0.713, 0.756]，
+/// 均值≈0、std≈0.209（signed）。原版生成器的八度频率/权重也已解出：1/2/4 与 1/0.25/0.0625。
+/// </para>
+/// <para>
+/// 默认表仍是同分布重建（原版基础噪声场的插值核尚未逐指令复原），所以**位置级对拍**要用
+/// <see cref="TrySetTableA"/> 装载本地 dump 的原版表（同 vegetation pattern 的本地校准约定，不入库）。
+/// </para>
 /// </summary>
 public static class TerrainNoiseSampler {
     /// <summary>表边长（原版 256×256 float = 0x40000 字节）。</summary>
@@ -43,8 +48,19 @@ public static class TerrainNoiseSampler {
     static readonly float[] OctaveFrequencies = [0.125f, 0.25f, 0.5f];
     static readonly float[] OctaveWeights = [1f, 0.5f, 0.25f];
 
-    /// <summary>表 A（X 主序）。确定性生成，不依赖 _rand / MT19937（§5.3 的确定性证据）。</summary>
-    static readonly float[] NoiseTableA = BuildTable();
+    /// <summary>
+    /// 原版 3 八度 value noise 的**频率/权重**已确认（2026-11-29）：
+    /// pow(2,0..2) = 1/2/4，权重 pow(0.25,0..2) = 1/0.25/0.0625（不归一化）。
+    /// 剩下的只差基础噪声场的插值核（3×3 邻域哈希 + 二次插值），尚未逐指令复原；
+    /// 因此默认表仍是同分布重建，**精确对拍请用校准文件**（见 <see cref="TrySetTableA"/>）。
+    /// </summary>
+    static float[] TableA = BuildTable();
+
+    /// <summary>当前是否使用外部校准表（原版 dump）。</summary>
+    public static bool IsCalibrated { get; private set; }
+
+    /// <summary>表的 float 项数（256×256）。</summary>
+    public const int TableEntryCount = TableSize * TableSize;
 
     /// <summary>flag 低 2 位 → 该侧噪声档位（MbdFile.Road.Flag.LeftNoise50/00、RightNoise50/00）。</summary>
     public static TerrainNoiseLevel Resolve(uint roadFlag, bool isLeft) {
@@ -83,7 +99,35 @@ public static class TerrainNoiseSampler {
     public static float SampleTable(float worldX, float worldZ) {
         int x = ToCellIndex(worldX);
         int z = ToCellIndex(worldZ);
-        return NoiseTableA[x * TableRowStride + z];
+        return TableA[x * TableRowStride + z];
+    }
+
+    /// <summary>
+    /// 装载原版噪声表（256×256 个 little-endian float32，即 `noise_table_a.bin` 的原始字节）。
+    /// 用于原版对拍；表由本地 dump 提供，不进仓库（同 vegetation pattern 的约定）。
+    /// </summary>
+    public static bool TrySetTableA(ReadOnlySpan<byte> bytes) {
+        if (bytes.Length != TableEntryCount * sizeof(float)) {
+            return false;
+        }
+
+        var table = new float[TableEntryCount];
+        for (int i = 0; i < table.Length; i++) {
+            table[i] = BitConverter.ToSingle(bytes.Slice(i * sizeof(float), sizeof(float)));
+            if (!float.IsFinite(table[i])) {
+                return false;
+            }
+        }
+
+        TableA = table;
+        IsCalibrated = true;
+        return true;
+    }
+
+    /// <summary>恢复默认的重建表（测试用）。</summary>
+    public static void ResetCalibration() {
+        TableA = BuildTable();
+        IsCalibrated = false;
     }
 
     /// <summary>顶点位移 = 查表值 × 该侧倍率（00% 档恒为 0）。</summary>

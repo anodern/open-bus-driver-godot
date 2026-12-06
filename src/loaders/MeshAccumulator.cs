@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using Godot;
 
@@ -29,7 +30,26 @@ public sealed class MeshAccumulator {
 
     public Vector3 GetVertex(int index) => _vertices[index];
 
+    public Vector2 GetUv(int index) => index >= 0 && index < _uvs.Count ? _uvs[index] : Vector2.Zero;
 
+    public Color GetColor(int index) => index >= 0 && index < _colors.Count ? _colors[index] : Colors.White;
+
+    public Vector3 GetNormal(int index) {
+        if (_normals == null) {
+            EnsureNormals();
+        }
+
+        return _normals != null && index >= 0 && index < _normals.Length ? _normals[index] : Vector3.Up;
+    }
+
+    /// <summary>Removes the first <paramref name="count"/> indices (road transition column replacement).</summary>
+    public void TrimFirstIndices(int count) {
+        if (count <= 0) {
+            return;
+        }
+
+        _indices.RemoveRange(0, Math.Min(count, _indices.Count));
+    }
 
     /// <summary>Computes the default per-vertex normals and stores them for later overrides.</summary>
     public void EnsureNormals() {

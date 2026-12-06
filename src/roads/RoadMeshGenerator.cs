@@ -10,7 +10,38 @@ using Godot;
 namespace BusDriver;
 
 public static class RoadMeshGenerator {
+    /// <summary>Diagnostic switch: log every railing piece's role, template and placement parameters.</summary>
+    static bool RailDebug =>
+        OS.GetEnvironment("BUSDRIVER_RAIL_DEBUG").Trim() is "1" or "yes" or "true";
+
+    static uint _debugOriginIndex;
+    static Vector3 _debugStartPos;
+
+    /// <summary>Set <c>BUSDRIVER_ROAD_TRANSITION=0</c> to fall back to the hard material cut.</summary>
+    static bool RoadTransitionEnabled {
+        get {
+            string value = OS.GetEnvironment("BUSDRIVER_ROAD_TRANSITION").Trim().ToLowerInvariant();
+            return value is not ("0" or "false" or "off" or "no");
+        }
+    }
+
+    static bool RoadTransitionFlip =>
+        OS.GetEnvironment("BUSDRIVER_ROAD_TRANSITION_FLIP").Trim() is "1" or "true" or "yes";
+
+    static int RoadTransitionMaskOverride {
+        get {
+            string value = OS.GetEnvironment("BUSDRIVER_ROAD_TRANSITION_MASK").Trim();
+            return int.TryParse(value, out int mask) && mask is >= 0 and < RoadTransitionMasks.Count
+                ? mask
+                : -1;
+        }
+    }
+
     public static Node3D? BuildRoadSegment(MbdFile mbd, MbdFile.Road originRoad, uint originIndex) {
+        if (RailDebug) {
+            _debugOriginIndex = originIndex;
+        }
+
         var nodeStart = mbd.GetNode(originRoad.startIndex);
         var nodeEnd = mbd.GetNode(originRoad.endIndex);
 
@@ -70,6 +101,8 @@ public static class RoadMeshGenerator {
 
         float tangentLen = road.tangent / 3f;
         float segmentLength = road.tangent / segmentNum;
+        bool halfRoadStep = GameFlags.GetFlag(road.flag, (uint)MbdFile.Road.Flag.HalfRoadStep);
+        float roadTextureVStep = RoadMaterialTransition.ResolveTextureVStep(halfRoadStep);
 
         RoadRailingSpan railSpanL = default;
         RoadRailingSpan railSpanR = default;
@@ -81,6 +114,9 @@ public static class RoadMeshGenerator {
         }
 
         var startPos = FsVec.ToGodot(nodeStart.position);
+        if (RailDebug) {
+            _debugStartPos = startPos;
+        }
         var endPos = FsVec.ToGodot(nodeEnd.position);
         var startDir = FsVec.ToGodot(nodeStart.direction);
         var endDir = FsVec.ToGodot(nodeEnd.direction);
@@ -118,6 +154,15 @@ public static class RoadMeshGenerator {
 
         var prevAdjacentRoad = ResolveAdjacentRoad(mbd, road, atStart: true);
         bool hasPrevAdjacent = prevAdjacentRoad != null && !terrainOnly;
+
+        // Appearance transition: only the backward neighbour matters and only the asphalt material
+        // number is compared (the original does not require the same road spec here).
+        Material? transitionMaterial = null;
+        if (hasRoad && hasPrevAdjacent && RoadMaterialTransition.ShouldBuild(road, prevAdjacentRoad)) {
+            transitionMaterial = TryCreateRoadTransitionMaterial(prevAdjacentRoad!, road);
+        }
+
+        bool hasTransition = transitionMaterial != null;
 
         var nextAdjacentRoad = ResolveAdjacentRoad(mbd, road, atStart: false);
         bool hasNextAdjacent = nextAdjacentRoad != null && !terrainOnly;
@@ -172,43 +217,38 @@ public static class RoadMeshGenerator {
                 i, (int)segmentNum, roadOffset, prevRoadOffset, hasPrevOffset);
 
             if (hasRoad) {
-                float vCoord = i * segmentLength * 0.25f;
                 float lineDistance = i * segmentLength;
                 float lineOffsetDelta = roadOffsetCol - roadOffset;
+                // Original road V is per-column: 3 texture periods for a 15 m column and 1 for a
+                // 5 m half-step column (0.2 periods per metre), independent of the curve length.
+                float roadV = i * roadTextureVStep;
+                float sidewalkV = i * segmentLength * 0.25f;
 
                 if (hasCenter) {
-                    float outerLane = roadOffsetCol + roadSize + pavementExtra;
-                    var leftV = thisPos - roadOffsetCol * right;
-                    var rightV = thisPos + roadOffsetCol * right;
-                    meshCenter!.Add(leftV);
-                    meshCenter.Add(rightV);
-                    meshCenter.AddUv(new Vector2(leftV.X * 0.25f, leftV.Z * 0.25f));
-                    meshCenter.AddUv(new Vector2(rightV.X * 0.25f, rightV.Z * 0.25f));
+                    var centerLeftV = thisPos - roadOffsetCol * right;
+                    var centerRightV = thisPos + roadOffsetCol * right;
+                    meshCenter!.Add(centerLeftV);
+                    meshCenter.Add(centerRightV);
+                    meshCenter.AddUv(new Vector2(centerLeftV.X * 0.25f, centerLeftV.Z * 0.25f));
+                    meshCenter.AddUv(new Vector2(centerRightV.X * 0.25f, centerRightV.Z * 0.25f));
+                }
 
-                    meshRoad!.Add(thisPos - roadOffsetCol * right);
-                    meshRoad.Add(thisPos - outerLane * right);
-                    meshRoad.Add(thisPos + roadOffsetCol * right);
-                    meshRoad.Add(thisPos + outerLane * right);
-                    // 与 Unity 一致：每侧车道 inner→textureLeft, outer→textureRight
-                    meshRoad.AddUv(new Vector2(look.textureLeft, vCoord));
-                    meshRoad.AddUv(new Vector2(look.textureRight, vCoord));
-                    meshRoad.AddUv(new Vector2(look.textureLeft, vCoord));
-                    meshRoad.AddUv(new Vector2(look.textureRight, vCoord));
+                // The road surface is always two half-width strips (left/right of the centre
+                // line), matching the original layout even when there is no raised median.
+                float innerOffset = hasCenter ? roadOffsetCol : 0f;
+                float outerLane = innerOffset + roadSize + pavementExtra;
+                meshRoad!.Add(thisPos - innerOffset * right);
+                meshRoad.Add(thisPos - outerLane * right);
+                meshRoad.Add(thisPos + innerOffset * right);
+                meshRoad.Add(thisPos + outerLane * right);
+                // 与 Unity 一致：每侧车道 inner→textureLeft, outer→textureRight
+                meshRoad.AddUv(new Vector2(look.textureLeft, roadV));
+                meshRoad.AddUv(new Vector2(look.textureRight, roadV));
+                meshRoad.AddUv(new Vector2(look.textureLeft, roadV));
+                meshRoad.AddUv(new Vector2(look.textureRight, roadV));
 
-                    if (hasLines && lineStripCount > 0) {
-                        AppendLineSlice(meshLines!, thisPos, right, lineDistance, lineOffsetDelta, lineStrips!);
-                    }
-                } else {
-                    // 半宽 = roadSize + roadOffset（再叠加路缘水平量），不要乘 0.5。
-                    float outerHalfCol = roadSize + roadOffsetCol + pavementExtra;
-                    meshRoad!.Add(thisPos - outerHalfCol * right);
-                    meshRoad.Add(thisPos + outerHalfCol * right);
-                    meshRoad.AddUv(new Vector2(look.textureLeft, vCoord));
-                    meshRoad.AddUv(new Vector2(look.textureRight, vCoord));
-
-                    if (hasLines && lineStripCount > 0) {
-                        AppendLineSlice(meshLines!, thisPos, right, lineDistance, lineOffsetDelta, lineStrips!);
-                    }
+                if (hasLines && lineStripCount > 0) {
+                    AppendLineSlice(meshLines!, thisPos, right, lineDistance, lineOffsetDelta, lineStrips!);
                 }
 
                 float roadEdgeHalfCol = roadSize + roadOffsetCol;
@@ -227,18 +267,18 @@ public static class RoadMeshGenerator {
 
                     if (hasSideL) {
                         meshSideL!.Add(thisPos + offsetL);
-                        meshSideL.AddUv(new Vector2(0f, vCoord));
+                        meshSideL.AddUv(new Vector2(0f, sidewalkV));
                         offsetL -= widthL * right;
                         meshSideL.Add(thisPos + offsetL);
-                        meshSideL.AddUv(new Vector2(3f, vCoord));
+                        meshSideL.AddUv(new Vector2(3f, sidewalkV));
                     }
 
                     if (hasSideR) {
                         meshSideR!.Add(thisPos + offsetR);
-                        meshSideR.AddUv(new Vector2(3f, vCoord));
+                        meshSideR.AddUv(new Vector2(3f, sidewalkV));
                         offsetR += widthR * right;
                         meshSideR.Add(thisPos + offsetR);
-                        meshSideR.AddUv(new Vector2(0f, vCoord));
+                        meshSideR.AddUv(new Vector2(0f, sidewalkV));
                     }
                 }
             }
@@ -324,11 +364,10 @@ public static class RoadMeshGenerator {
             if (hasRoad) {
                 if (hasCenter) {
                     ConnectCenterStrip(meshCenter!, index);
-                    ConnectLeftLane(meshRoad!, index);
-                    ConnectRightLane(meshRoad!, index);
-                } else {
-                    ConnectRoadStrip(meshRoad!, index);
                 }
+
+                ConnectLeftLane(meshRoad!, index);
+                ConnectRightLane(meshRoad!, index);
 
                 if (hasLines && lineStripCount > 0) {
                     for (int s = 0; s < lineStripCount; s++) {
@@ -358,6 +397,34 @@ public static class RoadMeshGenerator {
             }
         }
 
+        // Appearance transition: snapshot the first two cross-sections, then hand the first column
+        // over to a separately-drawn patched mesh. Everything else (kerb, sidewalk, lines, terrain)
+        // stays untouched.
+        ArrayMesh? transitionMesh = null;
+        if (hasTransition && meshRoad != null && meshRoad.VertexCount >= RoadTransitionPatchBuilder.VertexCount) {
+            meshRoad.EnsureNormals();
+            try {
+                var patch = RoadTransitionPatchBuilder.Build(meshRoad);
+                if (patch != null
+                    && patch.VertexCount >= RoadTransitionPatchBuilder.VertexCount
+                    && patch.IndexCount >= RoadTransitionPatchBuilder.IndexCount) {
+                    transitionMesh = patch.BuildArrayMesh();
+                }
+            } catch (Exception e) {
+                CoreLog.Warn($"road {nodeStart.thisOrigin}: transition patch build failed: {e.Message}");
+            }
+
+            if (transitionMesh != null) {
+                meshRoad.TrimFirstIndices(RoadTransitionPatchBuilder.IndexCount);
+            } else {
+                hasTransition = false;
+                transitionMaterial = null;
+            }
+        } else if (hasTransition) {
+            hasTransition = false;
+            transitionMaterial = null;
+        }
+
         // 两段道路地形在共享节点处是两套独立网格；把边界列的法线改成按节点切向/该列横向差分的
         // 统一法线，使两侧使用相同法线，反光/高光跨接缝连续。
         StitchTerrainNormals(meshTerL, quadL, segmentNum, startDir, endDir, hasPrevAdjacent, hasNextAdjacent);
@@ -371,6 +438,10 @@ public static class RoadMeshGenerator {
         if (hasRoad && meshRoad is { VertexCount: >= 4, IndexCount: >= 6 }) {
             TryAddSurfaceWithCollision(root,
                 "road_mesh", meshRoad, RoadDefLoader.GetRoadMaterialPath(road.matNum), WorldPhysicsLayers.Road);
+        }
+
+        if (hasTransition && transitionMesh != null && transitionMaterial != null) {
+            TryAddTransitionSurface(root, "road_transition", transitionMesh, transitionMaterial);
         }
 
         if (hasLines && meshLines is { VertexCount: >= 4, IndexCount: >= 6 }) {
@@ -430,6 +501,40 @@ public static class RoadMeshGenerator {
         AttachVegetation(root, startPos, road, quadR, vegColsR, quadL, vegColsL);
 
         return root.GetChildCount() > 0 ? root : null;
+    }
+
+    /// <summary>
+    /// Builds the two-texture road transition material for a backward material change.
+    /// Returns null when the feature is disabled or either material/mask is unavailable.
+    /// </summary>
+    static Material? TryCreateRoadTransitionMaterial(MbdFile.Road previous, MbdFile.Road current) {
+        if (!RoadTransitionEnabled) {
+            return null;
+        }
+
+        string? previousPath = RoadDefLoader.GetRoadMaterialPath(previous.matNum);
+        string? currentPath = RoadDefLoader.GetRoadMaterialPath(current.matNum);
+        if (string.IsNullOrEmpty(previousPath) || string.IsNullOrEmpty(currentPath)) {
+            CoreLog.Warn(
+                $"road transition skipped: missing material path (prev mat {previous.matNum} -> {previousPath ?? "<null>"}, " +
+                $"curr mat {current.matNum} -> {currentPath ?? "<null>"})");
+            return null;
+        }
+
+        try {
+            MatFile previousMaterial = Cache.LoadMat(previousPath);
+            MatFile currentMaterial = Cache.LoadMat(currentPath);
+            int maskIndex = RoadMaterialTransition.ResolveMaskIndex(previous.matNum, current.matNum);
+            int maskOverride = RoadTransitionMaskOverride;
+            if (maskOverride >= 0) {
+                maskIndex = maskOverride;
+            }
+
+            return RoadTransitionMaterialFactory.TryCreate(previousMaterial, currentMaterial, maskIndex, RoadTransitionFlip);
+        } catch (Exception e) {
+            CoreLog.Warn($"road transition material failed ({previousPath} -> {currentPath}): {e.Message}");
+            return null;
+        }
     }
 
     /// <summary>Band 生成用的单列顶点：索引 0 = 地形内缘锚点，索引 r+1 = 第 r 行地形顶点（root 局部空间）。</summary>
@@ -652,6 +757,21 @@ public static class RoadMeshGenerator {
         }
     }
 
+    static void TryAddTransitionSurface(Node3D root, string name, ArrayMesh mesh, Material material) {
+        try {
+            var meshInstance = new MeshInstance3D {
+                Name = name,
+                Mesh = mesh,
+                GIMode = GeometryInstance3D.GIModeEnum.Static,
+                MaterialOverride = material,
+            };
+            root.AddChild(meshInstance);
+            root.AddChild(RoadCollisionBuilder.CreateStaticBody(mesh, WorldPhysicsLayers.Road, name + "_col"));
+        } catch (Exception e) {
+            CoreLog.Warn($"road transition surface {name} failed: {e.Message}");
+        }
+    }
+
     /// <summary>CityRoad 路牙在路面外侧水平延伸量（AppendKerbSlice 两段各 0.5m）。</summary>
     const float KerbHorizontalReach = 1.0f;
 
@@ -841,38 +961,70 @@ public static class RoadMeshGenerator {
         float templateLength = meshTemplate.LengthZ;
         int vertBase = acc.VertexCount;
 
+        float segmentStartT = segmentIndex / (float)segmentNum;
+        float segmentEndT = Math.Clamp((segmentIndex + 1) / (float)segmentNum, 0f, 1f);
+        Vector3 columnStartPos = CurvePoint(p0, p1, c1, c2, startDir, endDir, segmentStartT);
+        Vector3 columnEndPos = CurvePoint(p0, p1, c1, c2, startDir, endDir, segmentEndT);
+        Vector3 columnStartDir = CurveForward(p0, p1, c1, c2, startDir, endDir, segmentStartT);
+        Vector3 columnEndDir = CurveForward(p0, p1, c1, c2, startDir, endDir, segmentEndT);
+
+        if (RailDebug) {
+            CoreLog.Info($"[rail] o={_debugOriginIndex} seg={segmentIndex}/{segmentNum} role={role} " +
+                         $"rail={railNum} scale={(use5mScale ? 5 : 15)} flipX={flipX} " +
+                         $"verts={meshTemplate.Vertices.Length} len={templateLength:F4} minz={meshTemplate.MinZ:F4} " +
+                         $"seglen={segmentLength:F4} t0={segmentStartT:F6} t1={segmentEndT:F6} " +
+                         $"so=({_debugStartPos.X:F4},{_debugStartPos.Y:F4},{_debugStartPos.Z:F4}) " +
+                         $"off={railOffset:F3} center={(useCenterOffset ? centerOffset : 0f):F3} " +
+                         $"p0=({p0.X:F4},{p0.Y:F4},{p0.Z:F4}) p1=({p1.X:F4},{p1.Y:F4},{p1.Z:F4}) " +
+                         $"c1=({c1.X:F4},{c1.Y:F4},{c1.Z:F4}) c2=({c2.X:F4},{c2.Y:F4},{c2.Z:F4}) " +
+                         $"sd=({startDir.X:F5},{startDir.Y:F5},{startDir.Z:F5}) ed=({endDir.X:F5},{endDir.Y:F5},{endDir.Z:F5}) " +
+                         $"csp=({columnStartPos.X:F4},{columnStartPos.Y:F4},{columnStartPos.Z:F4}) " +
+                         $"cep=({columnEndPos.X:F4},{columnEndPos.Y:F4},{columnEndPos.Z:F4})");
+        }
+
+        // 原版护栏件放置（R8_1..R8_4 顶点级验证，最大偏差 0.12 mm）：每件覆盖一段道路，件内顶点不是沿
+        // 贝塞尔曲线逐点求值，而是在**该段两端道路列之间线性插值**：
+        //   位置 pos = lerp(colStartPos, colEndPos, progress)
+        //   方向 fwd = lerp(colStartDir, colEndDir, progress)（**不归一化**，长度 < 1，弯道处横断面按该
+        //   长度收缩；10 m railOffset 也沿这条未归一的 right 施加，否则弯道外侧会差到 12 cm）
+        //   up 取归一化后的竖直正交基（直线段为 (0,-1,0)，与模板 +Y 镜像配合后世界 Y 不缩放）
+        // 直线段两者重合，所以旧实现只在弯道上有偏差。
+        Vector3 lastRight = ComputeRight(columnStartDir);
+        float sideSign = flipX ? 1f : -1f;
+        float lateralOffset = useCenterOffset ? centerOffset + railOffset : railOffset;
+
         for (int j = 0; j < meshTemplate.Vertices.Length; j++) {
             var templateVert = meshTemplate.Vertices[j];
             float vertexProgress = (templateVert.z - meshTemplate.MinZ) / templateLength;
 
-            float segmentStartT = segmentIndex / (float)segmentNum;
-            float segmentEndT = Math.Clamp((segmentIndex + 1) / (float)segmentNum, 0f, 1f);
-            float curveT = Mathf.Lerp(segmentStartT, segmentEndT, vertexProgress);
-
-            Vector3 curvePos;
-            Vector3 curveFwd;
-            if (curveT <= 0f) {
-                curvePos = p0;
-                curveFwd = startDir;
-            } else if (curveT >= 1f) {
-                curvePos = p1;
-                curveFwd = endDir;
+            var curvePos = columnStartPos + (columnEndPos - columnStartPos) * vertexProgress;
+            var dirLerp = columnStartDir + (columnEndDir - columnStartDir) * vertexProgress;
+            var flatDir = new Vector3(dirLerp.X, 0f, dirLerp.Z);
+            Vector3 curveRight;
+            if (flatDir.LengthSquared() < 1e-8f) {
+                curveRight = lastRight;
             } else {
-                curvePos = CubicBezier(p0, p1, c1, c2, curveT);
-                curveFwd = CubicBezierTangent(p0, p1, c1, c2, curveT);
+                // 未归一化：长度 = |flatDir|，与道路列方向的线性插值一致
+                curveRight = new Vector3(-flatDir.Z, 0f, flatDir.X);
+                lastRight = curveRight;
             }
 
-            var curveRight = ComputeRight(curveFwd);
-            var curveUp = curveFwd.Cross(curveRight);
+            var rightUnit = curveRight.LengthSquared() > 1e-8f ? curveRight.Normalized() : Vector3.Right;
+            var fwdUnit = dirLerp.LengthSquared() > 1e-8f ? dirLerp.Normalized() : rightUnit.Cross(Vector3.Up);
+            var curveUp = fwdUnit.Cross(rightUnit);
+            if (curveUp.LengthSquared() < 1e-12f) {
+                curveUp = Vector3.Up;
+            } else {
+                curveUp = curveUp.Normalized();
+            }
+
             var axisX = flipX ? -curveRight : curveRight;
 
             // 有路面与仅地形使用的模板朝向不同：有路面需 X 镜像，仅地形保持原始 X
             float templateX = mirrorTemplateX ? -templateVert.x : templateVert.x;
             var localVert = new Vector3(templateX, -templateVert.y, 0f);
-            var worldVert = axisX * localVert.X + curveUp * localVert.Y + curveFwd * localVert.Z;
+            var worldVert = axisX * localVert.X + curveUp * localVert.Y;
             // Godot ComputeRight 与 Unity curveRight 反向：左侧用负偏移，右侧用正偏移
-            float sideSign = flipX ? 1f : -1f;
-            float lateralOffset = useCenterOffset ? centerOffset + railOffset : railOffset;
             worldVert += curvePos + sideSign * lateralOffset * curveRight;
 
             acc.Add(worldVert);
@@ -1009,6 +1161,35 @@ public static class RoadMeshGenerator {
     static Vector3 CubicBezier(Vector3 p0, Vector3 p1, Vector3 c1, Vector3 c2, float t) {
         float u = 1f - t;
         return u * u * u * p0 + 3f * t * u * u * c1 + 3f * t * t * u * c2 + t * t * t * p1;
+    }
+
+    /// <summary>
+    /// 道路列位置（列号 i → t = i / segmentNum）。端点列直接取 MBD 节点位置，与道路/人行道网格
+    /// 的列取值完全一致，护栏件因此和路缘、路面对齐。
+    /// </summary>
+    static Vector3 CurvePoint(Vector3 p0, Vector3 p1, Vector3 c1, Vector3 c2, Vector3 startDir, Vector3 endDir, float t) {
+        if (t <= 0f) {
+            return p0;
+        }
+
+        if (t >= 1f) {
+            return p1;
+        }
+
+        return CubicBezier(p0, p1, c1, c2, t);
+    }
+
+    /// <summary>道路列方向（端点列用 MBD 节点方向，与道路网格列一致）。</summary>
+    static Vector3 CurveForward(Vector3 p0, Vector3 p1, Vector3 c1, Vector3 c2, Vector3 startDir, Vector3 endDir, float t) {
+        if (t <= 0f) {
+            return startDir;
+        }
+
+        if (t >= 1f) {
+            return endDir;
+        }
+
+        return CubicBezierTangent(p0, p1, c1, c2, t);
     }
 
     static Vector3 CubicBezierTangent(Vector3 p0, Vector3 p1, Vector3 c1, Vector3 c2, float t) {

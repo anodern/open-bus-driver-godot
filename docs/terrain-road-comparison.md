@@ -91,12 +91,14 @@ dotnet run --project tools/BusDriver.Smoke
 
 ## 仍需后续确认
 
-- 噪声表值域/形状：当前我方表为无缝平铺的 `[-1,1)` 三 octave；原版表的八度常量与值域未完全坐实，可能为单向抬升。
+- **噪声（2026-11-29 已用 T2 用例证实）**：`ΔY = tableA[round(X)&0xFF, round(Z)&0xFF] × 1.5/0.85`，逐顶点 (168/168) 精确命中、残差 0；前两行（row 0/1）不施加；路面/人行道不受影响；噪声双向（有正有负）。原版表 A 实测值域 ≈ `[-0.713, 0.756]`、均值≈0、std≈0.209；我方默认重建表值域仍为 `[-0.999, 0.976]`（偏强）。原版生成器 `0x51fc00` 的八度频率/权重已解出（`1/2/4`、`1/0.25/0.0625`），基础噪声场的 3×3 插值核尚未逐指令复原；**位置级对拍用 `BUSDRIVER_TERRAIN_NOISE_TABLE=<noise_table_a.bin>` 装载本地 dump 的原版表**（`recon/noisedump/` 生成，不入库）。
 - Prefab 自身地形条带的噪声已按原版接入：行方向 = 两端节点方向 slerp；噪声倍率取该 PDD 边两端节点相邻道路对应侧的 flags（首行用 node[indexs[k]]，其余用 node[indexs[k−1]]），按顶点世界坐标查表。
+- **护栏放置（2026-11-30 已用 R8 用例证实）**：护栏每件覆盖一段道路，件内顶点不沿贝塞尔曲线逐点求值，而是**在该段两端道路列之间线性插值**：位置 `lerp(colStart, colEnd, progress)`，方向 `lerp(dirStart, dirEnd, progress)` **不归一化**（弯道处横断面与 `railOffset` 一起按 `|lerp|` 收缩），`up` 归一化，`railOffset` 沿未归一化的 right 施加。逐顶点对拍 R8_1–R8_4 全部 0.0000 m（此前弯道护栏最大偏 42.2 cm）。直线段与逐点贝塞尔等价，所以旧实现只在弯道上有差。详见 [world-pipeline.md](world-pipeline.md) §Road Railings。
 - 跨段 `roadOffset` 插值已按原版实现（desc+0x38/0x3c/0x48，标志 desc+0x32）：仅**后向邻段**；当前段 roadOffset>0、邻段 roadNum 不同且邻段 roadOffset>0 时，列 0 取邻段值、末列回到本段值、中间线性。没有前向插值，也不插值 roadSize/人行道宽。同一 per-column offset 同步作用于路面、中央带、标线、路缘/人行道、地形基点与护栏。
+- **道路过渡（2026-12-01 已用 R5 用例证实）**：`roadOffset` 从 0（look0，`4.5/0`，无中央带）切到 2.25（look2，`9.0/2.25`，有中央带）时，原版在 x=0 让两段各用自己的剖面**直接相接**，没有额外过渡列，也不做 0↔positive 的 `roadOffset` 插值；`road_mesh`/`side`/`sidewalkL/R`/`center`/`terrainL/R` 与捕获逐顶点 0.0000 m。剩余差异只是拓扑/UV 分裂顶点：非中央带道路的路面条带在 z=0 多一个中点、中央带在 ±(roadOffset−1.0)=±1.25 多一圈内边（形状不变）；`road_lines` 仍是我们的 +2 cm 抬升。
 - 官方对 CityRoad 宽人行道→普通路的接缝**不做特殊处理**（无端面 cap、无人行道收窄、无宽度插值），靠两段地形条带重叠覆盖；人行道板 0.2 m 高竖直端面原版也不封。
 - 原版地形基点 = 半宽 + `roadOffset` + `1`（非 CityRoad）/ `1 + W`（CityRoad），CityRoad 额外 `y+0.2`；左右两侧都含 `+1`。
-- 路面纹理 v 坐标：原版使用节点纹理偏移逐段累加，我方仍为段长 × 0.25 的近似。
+- 路面纹理 v 坐标：原版按列号步进（普通 15 m 列 +3、`HalfRoadStep` 5 m 列 +1，0.2/m），已对齐；人行道 V 仍是段长 × 0.25 的独立近似，标线/路缘各自使用自己的 V。
 - 水体材质（`bus.water.fx`）仍未按原版 effect 还原：当前 water 程序化材质偏暗且 `procedural/water_noise.tobj` 缺失，湖面在对比图中会表现为暗色/露出水下地形。
 - CityRoad 路缘截面已按原版改为「平 0.5 m → 竖直抬高 0.2 m → 平 0.5 m」的直角路缘（每侧 4 顶点），不再用单段斜面；地形基点的横向 +1.0 m / 竖向 +0.2 m 不变。
 - 标线按原版规则生成：位置是硬编码车道索引（`4.5/9/13.5 m`）+ 逐段 `roadOffset`，不使用 `laneCountLeft/Right`；`centerLine==1` 为 20 cm 黄色中央带，`whiteStyle==1` 白实边线、其余白长虚，第 8 字段 `useWhiteHalf` 追加白色车道虚线；侧线 V=0.1/m（5 m 画/5 m 空）、中央 V=0.2/m。仍需更多路口画面对照。

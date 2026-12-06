@@ -16,8 +16,8 @@
 
 - 地形噪声表：倍率 1.5/0.85/0 已实现，但表的**八度常量、值域、是否单向抬升**未坐实；噪声“行/列条件”是靠反汇编推断的。
 - 道路接缝：道路—道路只靠“列 0 = 后向邻段剖面”，道路—Prefab 靠前向过渡；跨段 `roadOffset` 只做后向插值；急弯中心线采样未核对。
-- 护栏：`RoadRailingChain` 的 start/center/end 角色分配规则来自生成结果推断，M1-13 证据为空。
-- Building：`adds[]`、`seed`、`float1`、`distance`、`building.def` 的 width/depth 未消费；链合并规则（相邻/非相邻 + `distance`）是从数据反推的；三种生成模式（连续 start/center/end、center-only、legacy base/top/acc 刚体块）和 `No Acc` 语义仍需原版 A/B。
+- 护栏：`RoadRailingChain` 的 start/center/end 角色分配规则来自生成结果推断，M1-13 证据为空。**2026-11-30 已收敛**：R8_1–R8_4 原版捕获逐顶点比对，护栏全部 0.0000 m；件内放置规则（按段两端道路列线性插值）已复原并实现，见 [world-pipeline.md](world-pipeline.md) §Road Railings 与 [parity-cases/README.md](parity-cases/README.md)。
+- Building：`adds[]`、`seed`、`float1`、`distance`、`building.def` 的 width/depth 未消费；链合并规则（相邻/非相邻 + `distance`）是从数据反推的；三种生成模式（连续 start/center/end、center-only、legacy base/top/acc 刚体块）和 `No Acc` 语义仍需原版 A/B。**2026-11-30 部分收敛**：B3 证明 `adds[i]` 是每件的 `base/top/acc` 选择（acc 1-based、0=无），legacy 复合楼按 `models[]` 槽位切等长件、每件整体拉伸一次；B3 捕获 4855/4879 顶点 ≤1 cm，详见 [building-generation.md](building-generation.md)。`adds=0` 回退、`seed`/`float1`、B1/B2 连续楼仍待用例。
 - PDD 程序化路面仍是默认关闭的 7 m 调试条带，真正的路口路面来自 Prefab PMD；这不是本方案的生成对照对象，但对照时要区分。
 
 用户要求（2026-11-11）：**通过原版导出含有特定验证元素的地图用例，在 Godot 中加载生成后做对照，复原原版生成逻辑，并写进项目规划。** 本方案就是这条工作流。
@@ -268,3 +268,6 @@ recon/parity/
 | 日期 | 变更 |
 |------|------|
 | 2026-11-11 | 初版：用户指出道路（含 railing/terrain）与 Building 生成仍与原版有差异，要求用原版导出测试地图 → Godot 加载对照 → 复原生成逻辑并写入规划。建立四步闭环、R1–R9/T1–T5/B1–B7/C1 用例矩阵、目录/manifest 约定、工具改动点、容差与 G1–G6 门禁、2–3 周排期。 |
+| 2026-11-30 | **R8 护栏链对照收敛**：D3D9 捕获与我们的几何 dump 做逐顶点索引对齐（护栏顶点顺序与原版一致），再用逐件刚体拟合 + 列插值模型反推，得到原版护栏放置规则（件内位置/方向在两列间线性插值、方向不归一化、`up` 归一化、`railOffset` 沿未归一化 right）。实现后 R8_1–R8_4 护栏全部 0.0000 m（此前最大 42.2 cm）。规则写入 [world-pipeline.md](world-pipeline.md)，状态写回 M1-13；证据与残余项见 [parity-cases/README.md](parity-cases/README.md)。未覆盖 5 m 件与坡道。 |
+| 2026-11-30 | **B3 legacy 复合楼对照收敛**：用 `pmd:`/`pmdjson:` 导出 `newyork2.pmd` 各组顶点，按候选组逐件打分反推原版选择，证明 `adds[i]` 是每件的 `base/top/acc` 选择（base/top 0-based、acc 1-based、0=无），且每栋按 `models[]` 槽位切等长件、每件整体拉伸一次（深度/高度 1:1、各组共用 Z 框）；旧的 18 m 平铺 + `models[i].look` 选择已替换。B3 捕获 4855/4879 顶点 ≤1 cm。同一轮修复 D3D9 代理的缺 VB 问题（Reset 不再清表、指针复用覆盖、miss 时直接 Lock 流内 VB、`.dbg` footer 写 `missdraws=`）。 |
+| 2026-12-01 | **R5 道路过渡 + B3 三变体对照收敛**：R5 重抓（新代理 `.dbg` `missdraws=0`）后，look0（4.5/offset 0/无中央带）→ look2（9.0/2.25/有中央带）两段 CityRoad 的 `road_mesh`/`side`/`sidewalkL/R`/`center`/`terrainL/R` 逐顶点 **0.0000 m**；原版在 `roadOffset` 0↔2.25 之间不做插值、无额外过渡列，与实现一致。B3 补抓 `B3_noacc` 与字节补丁图 `B3_flagonly`（B3 只置 4 个 flag 字节）：`B3_flagonly` 3805/3805 双向 **0.0000 m**、`B3_noacc` 3964/3966 全部 0.0000，证明 **`flag bit0` 本身在运行时隐藏附件**（5211→3805），而编辑器勾 No Acc 还会改写 `models/adds`（用户确认）；`B3` 带附件版仅剩 24 个 `acc1` 接缝顶点 ≤5.5 cm。剩余：拓扑/UV 分裂顶点（R5）、`road_lines` +2 cm、附件接缝。状态写回 M1-10/M1-30，遗留项见 [parity-cases/README.md](parity-cases/README.md) L2–L10。 |

@@ -906,9 +906,10 @@ public sealed class RoadPropertyEditor : IOriginPropertyPage {
 
     /// <summary>Resets the road brush/stamp data (original "Reset Stamps").</summary>
     public bool ResetStamps(out string message) {
-        // TODO(recon): MBD Road.brushs 的字段布局尚未取证，core 也没有 brush 写入 API；
-        // 先保持文档不变，只给出状态提示（不静默吞掉点击）。
-        message = "road: Reset Stamps is not implemented yet (Road.brushs layout unknown)";
+        // Brush records are {material, stamp template, t column, signed n row}; the document model
+        // already round-trips them, but there is no bulk clear/write API for the brush list yet.
+        // Keep the document unchanged and surface the reason instead of swallowing the click.
+        message = "road: Reset Stamps is not implemented yet (Road.brushs clear/write API missing)";
         SetStatus(message);
         _controller.SetStatus(message, false);
         return false;

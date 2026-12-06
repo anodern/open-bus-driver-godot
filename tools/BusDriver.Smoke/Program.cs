@@ -40,6 +40,10 @@ internal static class Program {
             return SignTests.Run() == 0 ? 0 : 5;
         }
 
+        if (args.Length > 0 && args[0] == "--road-transition-tests") {
+            return RoadTransitionTests.Run();
+        }
+
         if (args.Length > 0 && args[0] == "--traffic-sim-tests") {
             return TrafficSimulationCommands.RunTrafficSimTests() == 0 ? 0 : 6;
         }

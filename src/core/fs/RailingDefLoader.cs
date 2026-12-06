@@ -68,6 +68,14 @@ public static class RailingDefLoader {
         }
     }
 
+    /// <summary>Number of railing model slots in <c>def/world/railing.def</c> (diagnostic use).</summary>
+    public static int TemplateCount {
+        get {
+            EnsureLoaded();
+            return _modelPaths.Length;
+        }
+    }
+
     public static RailingTemplate? GetTemplate(ushort railNum) {
         EnsureLoaded();
         if (railNum == 0xFFFF || railNum >= _modelPaths.Length) {

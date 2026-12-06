@@ -56,10 +56,10 @@
 
 | # | 检查项 | 状态 | 证据 | 备注 |
 |---|--------|------|------|------|
-| M1-10 | 道路条带网格无大面积裂缝 | ☐ | 无头检查 856 组相邻（含 Prefab 邻居）共有剖面行连续；保留有意的基点及行数覆盖关系。**原版对等待 Phase 1.5（R/T 用例）** | 见 docs/terrain-parity-validation.md；原版用例见 [original-map-parity-plan.md](original-map-parity-plan.md) |
+| M1-10 | 道路条带网格无大面积裂缝 | ◐ | 无头检查 856 组相邻（含 Prefab 邻居）共有剖面行连续；保留有意的基点及行数覆盖关系。**R5 原版捕获（2026-12-01）**：1 车道 look0 → 4 车道带中央带 look2 的两段 CityRoad 在 x=0 直接相接，`road_mesh`/`side`/`sidewalkL/R`/`center`/`terrainL/R` 逐顶点 **0.0000 m**，`roadOffset` 0↔2.25 之间原版**没有**额外过渡列（与我们一致）；仅剩路面 z=0 中点、中央带 ±1.25 内边等拓扑/UV 分裂顶点 | 见 docs/terrain-parity-validation.md；原版用例见 [original-map-parity-plan.md](original-map-parity-plan.md)、[parity-cases/README.md](parity-cases/README.md) |
 | M1-11 | 路肩/人行道剖面正确 | ☐ | 行数=terrQuad；后向过渡 16/8/4 列（高度 smoothstep、横向线性）；噪声 1.5/0.85/0 且从第 2 条显式行起。**原版对等待 Phase 1.5（T1/T2/T3）** | 仍需原版画面对照；噪声表八度/值域未坐实 |
 | M1-12 | 中央隔离带正确显示 | ☐ | | |
-| M1-13 | 护栏沿曲线变形正确（5m/15m 段） | ☐ | **原版对等待 Phase 1.5（R8）**：链沿 MBD 拓扑、start/center/end 角色、实例间距 | 当前只有链生成实现，无原版基准 |
+| M1-13 | 护栏沿曲线变形正确（5m/15m 段） | ◐ | **R8 原版捕获已对上（2026-11-30）**：`start/center/end` 跨段分配 + 件内"按段两端道路列线性插值"（位置 lerp、方向 lerp 不归一化、railOffset 沿未归一化 right、up 归一化），R8_1–R8_4 全部护栏顶点 0.0000 m。未覆盖：5 m 件与坡道路段（无捕获） | 证据 = `recon/parity/cases/R8/`（本地） |
 | M1-14 | 道路具备物理碰撞体 | ☐ | | |
 | M1-15 | 车辆可在路面上行驶不穿透 | ☐ | | |
 | M1-16 | 道路/路口植被（模型/密度/雪区/假阴影） | ☑ | 规范：[vegetation-generation.md](vegetation-generation.md)；实现自检 `VegetationAudit` PASS（14,575 实例 / 2,166 组 / 8,478 阴影带）；校准开关 `BUSDRIVER_VEG_PATTERN_FILE`（原版 625 点表 14,496 vs 重建 14,575，差 0.5%） | 抽测：城市花园 / hw 乡道 / 东侧雪区；**与原版逐点对照仍未做**（勾选基于实现自检） |
@@ -76,7 +76,7 @@
 
 | # | 检查项 | 状态 | 证据 | 备注 |
 |---|--------|------|------|------|
-| M1-30 | Building 实例化 | ☐ | | 原版对等待 Phase 1.5（B1–B7）：分段连续/center-only/legacy base-top-acc、链合并边界、`seed`/`float1`/`adds[]` |
+| M1-30 | Building 实例化 | ◐ | **B3（legacy 复合楼）三种变体已对上（2026-12-01）**：`adds[i]` 是每件的 `base/top/acc` 选择（acc 1-based/0=无），每栋按 `models[]` 槽位切等长件、整体拉伸（深/高 1:1、共用 Z 框）；`B3_flagonly`（只置 `flag bit0`）3805/3805 与 `B3_noacc` 的 3964 顶点全部 0.0000 m，`B3` 带附件版仅 24 个 `acc1` 接缝顶点 ≤5.5 cm；**`flag bit0` 本身隐藏附件**已证（5211→3805） | 证据 = `recon/parity/cases/B3/`（本地）；规则见 `docs/building-generation.md`。未覆盖：分段/center-only 连续楼（B1/B2）、`adds=0` 回退、`seed`/`float1` |
 | M1-31 | BusStop 标记生成 | ☐ | | |
 | M1-32 | Mover 运动物体 | ☐ | | |
 | M1-33 | AnimatedModel 播放 | ☐ | | |
