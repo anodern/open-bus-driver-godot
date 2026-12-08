@@ -179,6 +179,10 @@ internal static class Program {
             return MoverDefProbe.Run();
         }
 
+        if (args.Length > 0 && args[0] == "--brush-tests") {
+            return BrushTests.Run(args.Length > 1 ? args[1] : null) == 0 ? 0 : 26;
+        }
+
         if (args.Length > 0 && args[0] == "--terrain-tests") {
             int code = TerrainRowLayoutTests.Run();
             code |= TerrainTransitionTests.Run();

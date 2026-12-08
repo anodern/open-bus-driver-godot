@@ -68,7 +68,7 @@
    - `m == 15`：材质 = `matNum`，过渡 = 无；
    - `1..14`：材质 = `matNum`，过渡 = 掩码。
 5. **后处理的 brush 覆盖先处理的**（数组顺序即绘制顺序）。
-6. 超出网格的部分静默裁剪；完全落在网格外的记录不产生任何效果（`bus1` 有 103 条这种陈旧数据）。
+6. 超出网格的部分静默裁剪；完全落在网格外的记录不产生任何效果（`bus1` 有 91 条这种陈旧数据）。
 
 ### 2.4 渲染
 
@@ -95,6 +95,12 @@ M0 用二选一实现并做 A/B：
 | B. alpha 过渡 | 过渡角点 alpha=0，材质开透明/alpha-to-coverage，并在下方保留基础地形 surface | 边界出现材质融合 = 原版观感 |
 
 **默认走 A**（与已知的灰度打包值最一致）；若 A 出现明显暗缝而原版没有，切 B。开关 `BUSDRIVER_TERRAIN_BRUSH_BLEND=color|alpha` 保留到验收后。
+
+> **M0 结论（2026-12-08，已完成）**：36 字节顶点的写入点可确定布局为
+> `位置(0..11) / 法线(12..23) / 颜色(24..27) / UV(28..35)`；`+24` 是 `0x4FD070`
+> 采样地形变化纹理 × 噪声后得到的灰度 diffuse（A=0xFF），羽化掩码把对应角点写成 0。
+> 地形材质不透明，alpha 不参与混合，因此**确定为 A（顶点色乘算 / 边界变暗）**；
+> `alpha` 仅保留为诊断开关，M3 用原版截图做一次观感复核。
 
 ---
 
@@ -223,8 +229,19 @@ P1（绘制，可选）：
 | M1.1 | `StampDefLoader` + `StampTemplate` | `src/core/fs/` | 13 条全解析，`3x3` 的 9 格值正确 |
 | M1.2 | `.btf` 尺寸/长度校验与降级 | 同上 | 损坏文件只告警、不崩溃 |
 | M1.3 | `TerrainBrushRasterizer` | `src/core/terrain/` | 覆盖右/左、裁剪、0/15、后写覆盖、terrain-only |
-| M1.4 | `--brush-tests`（≥ 40 checks） | `tools/BusDriver.Smoke/` | PASS，bus1 计数与探针一致（1242/103） |
-| M1.5 | 编辑器校验：stamp/mat/t/n 范围告警 | `MbdValidation.cs` | 越界只报告，不阻断加载 |
+| M1.4 | `--brush-tests`（≥ 40 checks） | `tools/BusDriver.Smoke/` | PASS，bus1 计数与探针一致（1242 条 / 91 条忽略） |
+| M1.5 | 编辑器校验：stamp/mat 范围告警；t/n 由栅格化统计 | `MbdValidation.cs` | 越界只报告，不阻断加载；91 条陈旧记录不算错误 |
+
+> **M1 完成（2026-12-08）**：
+> - 新增 `StampDefLoader` / `StampTemplate`、`TerrainBrushRasterizer` / `BrushCell` / `BrushRasterStats`；
+>   `TerrainDefLoader` 补 `MaterialCount` 与无 VFS 守卫；`MbdValidation` 增加
+>   `origin.brush-stamp-out-of-range` / `origin.brush-material-out-of-range` 告警。
+> - `dotnet run --project tools/BusDriver.Smoke -- --brush-tests`：带 base **89 checks PASS**，
+>   无 base 时 57 checks + `SKIP`（合成用例仍全跑）。
+> - `bus1`：applied **537** / clipped **614** / ignored **91**，stamped cells **14153**，
+>   invalidStamp 0 / invalidMaterial 0。
+> - **列数修正**：cell 列数 = `ComputeSegmentCount`（N），不是 N+1；早期探针按 N+1 得到的
+>   571/568/103 已作废并按 N 修正。
 
 ### M2 多 surface 网格（3 天）
 
@@ -288,7 +305,7 @@ dotnet run --project tools/BusDriver.Smoke -- --vfs-mount-tests
    - 后写覆盖先写；
    - terrain-only 只右；
    - 材质/模板越界回退。
-4. `bus1` 金标：`roadsWithBrush=221`、`brushes=1242`、`ignored=103`、
+4. `bus1` 金标：`roadsWithBrush=221`、`brushes=1242`、`ignored=91`、
    stamp 直方图与 mat 直方图（可选，防止数据漂移）。
 
 ### 6.2 全图审计
@@ -332,7 +349,7 @@ dotnet run --project tools/BusDriver.Smoke -- --terrain-audit
 | 多 surface 导致 draw call 暴涨 | 帧时间回退 | 按材质合并；每侧上限告警；全图基准门禁 |
 | 共享顶点的过渡色污染相邻格 | 过渡溢出 | 复刻原版写入顺序；必要时按 cell 拆顶点（仅过渡组） |
 | 材质索引 +1/0-based 混淆 | 材质错位 | 用 `terrain.def` 0-based；越界回退 + 日志；M1 用 bus1 全量验证 |
-| 陈旧/越界 brush | 崩溃或异常图形 | 严格裁剪；`--brush-audit` 金标 103 条忽略 |
+| 陈旧/越界 brush | 崩溃或异常图形 | 严格裁剪；`--brush-audit` 金标 91 条忽略 |
 | 碰撞与渲染分家 | 物理回退 | 碰撞用独立全量网格；对比三角形数/包围盒 |
 | 编辑器节点不重建 | Reset 后画面不变 | 显式重建该 origin；否则提示 `R` 且写测试 |
 | 旧路径回归 | 无 brush 地图变化 | `brushCount==0` 快速路径 + 网格哈希对比 |
@@ -360,3 +377,4 @@ dotnet run --project tools/BusDriver.Smoke -- --terrain-audit
 | W4 | M5（可选）+ M6 | 全量回归、文档、默认开启 |
 
 **门禁顺序：M1 测试绿 → M2 零回归 → M3 视觉/性能 → M4 编辑器 → 默认开启。**
+

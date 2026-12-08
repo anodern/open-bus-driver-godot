@@ -143,7 +143,7 @@ M6-10…M6-16 的勾选只认上述门禁产生的证据（见 §11.3 映射表�
 | B6 | `Build Map`/`Run Map` 行为、相机模式切换细节、Grid 吸附的真实作用、`edit.ini` 格式、`>/map/%s/%u.sbd` 文件 | 交互与设置 | HUD 文案/控件 id 已由非汉化 `mod/editorhud.sii` + `.esc` 解决；其余按语义合理实现并标注偏差；`edit.ini` 不做原样兼容 |
 | B7 | 原版属性对话框模板（`game.dll` 不在本安装目录） | 属性面板布局/文案 | 按已取证的 `flag` 位语义自行设计 UI，标注为偏差 |
 
-取证方法按 `docs/recon-workflow.md`：只用 REA CLI（`rea xrefs/decompile`，批量脚本后台跑）与本地线性反汇编；数据侧实验（复制 base 到临时目录做 A/B）不碰原件。2026-10-29 已收到用户提供的**原版 A/B 三样本**（尾块起点/相机分组已 observed）与**非汉化 `mod/editorhud.sii`**；B1 剩余 V7 语义与读侧校验，B6 剩余 Build/Run/Settings/相机切换/Grid 吸附/`edit.ini`。
+取证方法按 `docs/recon-workflow.md`：优先 `recon/ida-pseudo` 全量导出；缺函数或需要 xref/CFG 时再用 REA CLI（`rea xrefs/decompile`，批量脚本后台跑）与本地线性反汇编；数据侧实验（复制 base 到临时目录做 A/B）不碰原件。2026-10-29 已收到用户提供的**原版 A/B 三样本**（尾块起点/相机分组已 observed）与**非汉化 `mod/editorhud.sii`**；B1 剩余 V7 语义与读侧校验，B6 剩余 Build/Run/Settings/相机切换/Grid 吸附/`edit.ini`。
 
 ### 2.5 需同步修正的既有表述
 

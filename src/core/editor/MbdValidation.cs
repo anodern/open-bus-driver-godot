@@ -254,6 +254,29 @@ public static class MbdValidation {
         }
     }
 
+    static void ValidateRoadBrushes(MbdFile.Road road, MbdValidationReport report, uint originIndex) {
+        if (road.brushs == null || road.brushs.Length == 0) {
+            return;
+        }
+
+        int stampCount = StampDefLoader.Count;
+        int materialCount = TerrainDefLoader.MaterialCount;
+        for (int i = 0; i < road.brushs.Length; i++) {
+            MbdFile.BrushData brush = road.brushs[i];
+            if (stampCount > 0 && !StampDefLoader.TryGet((int)brush.stampNum, out _)) {
+                report.Warning("origin.brush-stamp-out-of-range",
+                    $"brush[{i}].stampNum={brush.stampNum} 超出 stamp.def 条目数 {stampCount}",
+                    originIndex: originIndex);
+            }
+
+            if (materialCount > 0 && (long)brush.matNum >= materialCount) {
+                report.Warning("origin.brush-material-out-of-range",
+                    $"brush[{i}].matNum={brush.matNum} 超出 terrain.def 材质数 {materialCount}",
+                    originIndex: originIndex);
+            }
+        }
+    }
+
     static void ValidateVariableArrays(MbdFile mbd, MbdValidationReport report) {
         if (mbd.origins == null) {
             return;
@@ -268,6 +291,7 @@ public static class MbdValidation {
                 case MbdFile.Road road:
                     CheckCount(road.signCount, road.signs?.Length ?? 0, "signCount", report, originIndex);
                     CheckCount(road.brushCount, road.brushs?.Length ?? 0, "brushCount", report, originIndex);
+                    ValidateRoadBrushes(road, report, originIndex);
                     break;
                 case MbdFile.Prefab prefab:
                     CheckCount((uint)(prefab.indexs?.Length ?? 0), prefab.terrain?.Length ?? 0,

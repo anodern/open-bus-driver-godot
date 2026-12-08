@@ -19,6 +19,10 @@ public static class TerrainDefLoader {
         }
         _loaded = true;
 
+        if (!GamePaths.Vfs.Exists("def/world/terrain.def")) {
+            return;
+        }
+
         var def = new DefReader("/def/world/terrain.def");
         if (!def.keys.TryGetValue("material_count", out var temp)) {
             return;
@@ -58,6 +62,21 @@ public static class TerrainDefLoader {
             }
             _profiles[i] = profile;
         }
+    }
+
+    /// <summary><c>terrain.def</c> 的 <c>material_count</c>（未加载时为 0）。</summary>
+    public static int MaterialCount {
+        get {
+            EnsureLoaded();
+            return _materialPaths.Length;
+        }
+    }
+
+    /// <summary>测试用：允许在重新挂载 VFS 后重新解析。</summary>
+    public static void ResetForTests() {
+        _loaded = false;
+        _profiles = [];
+        _materialPaths = [];
     }
 
     public static TerrainProfile GetProfile(ushort terrType) {
