@@ -50,11 +50,49 @@ public partial class RouteAdvisorView : Control {
     StyleBoxFlat _panelStyle = null!;
     GameHudSnapshot _snapshot;
     RouteDriveController? _controller;
+    bool _mobileCompact;
+    float _mobileTopInset;
 
     public RouteAdvisorView(UiMetrics metrics) {
         _metrics = metrics;
-        MouseFilter = MouseFilterEnum.Ignore;
+        // Pass lets camera drags start over the panel; only the compact minimap tap is consumed.
+        MouseFilter = MouseFilterEnum.Pass;
     }
+
+    /// <summary>Raised when the compact minimap is tapped (the overlay opens the full route map).</summary>
+    public event Action? MapRequested;
+
+    /// <summary>
+    /// Mobile layout: shrink the panel and pin it to the top-right below the touch toolbar so the
+    /// bottom-right throttle/brake zone stays clear (docs/mobile-input-design.md §7).
+    /// </summary>
+    public bool MobileCompact {
+        get => _mobileCompact;
+        set {
+            if (_mobileCompact == value) {
+                return;
+            }
+            _mobileCompact = value;
+            Layout(_metrics.ViewportSize);
+        }
+    }
+
+    /// <summary>Top inset (real pixels) reserved by the touch toolbar in mobile compact mode.</summary>
+    public float MobileTopInset {
+        get => _mobileTopInset;
+        set {
+            if (Mathf.Abs(_mobileTopInset - value) < 0.5f) {
+                return;
+            }
+            _mobileTopInset = value;
+            if (_mobileCompact) {
+                Layout(_metrics.ViewportSize);
+            }
+        }
+    }
+
+    /// <summary>Scale applied to the card in the mobile compact layout.</summary>
+    public const float MobileCompactScale = 0.62f;
 
     public HudMiniMap MiniMap => _map;
 
@@ -89,14 +127,51 @@ public partial class RouteAdvisorView : Control {
 
     public void Layout(Vector2 viewport) {
         float s = _metrics.Scale;
-        Size = new Vector2(DesignWidth * s, DesignHeight * s);
-        Position = new Vector2(viewport.X - _metrics.Px(24) - Size.X, viewport.Y - _metrics.Px(24) - Size.Y);
+        if (_mobileCompact) {
+            s *= MobileCompactScale;
+            Size = new Vector2(DesignWidth * s, DesignHeight * s);
+            Position = new Vector2(
+                viewport.X - _metrics.SafeMarginRight - _metrics.Px(12f) - Size.X,
+                _mobileTopInset);
+        } else {
+            Size = new Vector2(DesignWidth * s, DesignHeight * s);
+            Position = new Vector2(viewport.X - _metrics.Px(24) - Size.X, viewport.Y - _metrics.Px(24) - Size.Y);
+        }
         if (_map != null) {
             _map.Position = new Vector2(12 * s, 148 * s);
             _map.Size = new Vector2(276 * s, 140 * s);
             _map.QueueRedraw();
         }
         QueueRedraw();
+    }
+
+    public override void _GuiInput(InputEvent @event) {
+        if (!_mobileCompact) {
+            return;
+        }
+        bool pressed = @event switch {
+            InputEventScreenTouch touch => touch.Pressed,
+            InputEventMouseButton { ButtonIndex: MouseButton.Left } button => button.Pressed,
+            _ => false,
+        };
+        if (!pressed) {
+            return;
+        }
+        Vector2 position = @event switch {
+            InputEventScreenTouch touch => touch.Position,
+            InputEventMouseButton button => button.Position,
+            _ => Vector2.Zero,
+        };
+        Vector2 local = position;
+        var mapRect = new Rect2(_map.Position, _map.Size);
+        if (!mapRect.HasPoint(local)) {
+            // Some Godot paths deliver viewport-space coordinates; accept both.
+            local = position - GlobalPosition;
+        }
+        if (mapRect.HasPoint(local)) {
+            AcceptEvent();
+            MapRequested?.Invoke();
+        }
     }
 
     public override void _Draw() {

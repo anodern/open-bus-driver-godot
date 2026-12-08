@@ -1,4 +1,6 @@
+using System.Collections.Generic;
 using BusDriver.Core.fs;
+using BusDriver.UI.Touch;
 using Godot;
 
 namespace BusDriver.Vehicle;
@@ -65,6 +67,16 @@ public partial class VehicleMultiViewCamera : Camera3D {
     float _siiViewBlend;
     float _siiViewBlendTarget;
     bool _orbitRotating;
+
+    // Touch look/pinch state (fingers that no touch widget claimed).
+    readonly Dictionary<int, Vector2> _lookTouches = new();
+    float _lastPinchDistance;
+    long _lastTapMs;
+    Vector2 _lastTapPosition;
+    int _pendingSingleTap = -1;
+
+    /// <summary>Touch look drag / pinch sensitivity multiplier (g_touch_sensitivity).</summary>
+    public float TouchSensitivity { get; set; } = 1f;
 
     bool _freeRotating;
     bool _freePanning;
@@ -137,6 +149,17 @@ public partial class VehicleMultiViewCamera : Camera3D {
     }
 
     public override void _UnhandledInput(InputEvent @event) {
+        if (@event is InputEventScreenTouch touch) {
+            HandleScreenTouch(touch);
+            GetViewport().SetInputAsHandled();
+            return;
+        }
+        if (@event is InputEventScreenDrag drag) {
+            HandleScreenDrag(drag);
+            GetViewport().SetInputAsHandled();
+            return;
+        }
+
         if (@event.IsActionPressed("camera_first")) {
             SetMode(VehicleCameraMode.Cockpit);
         } else if (@event.IsActionPressed("camera_orbit")) {
@@ -186,6 +209,8 @@ public partial class VehicleMultiViewCamera : Camera3D {
         }
 
         Mode = mode;
+        _lookTouches.Clear();
+        _lastPinchDistance = 0f;
         if (mode == VehicleCameraMode.Free) {
             _freeViewDistance = 10f;
             _freeHasOrbitPivot = false;
@@ -208,6 +233,27 @@ public partial class VehicleMultiViewCamera : Camera3D {
         VehicleCameraMode.Free => "Free",
         _ => Mode.ToString(),
     };
+
+    /// <summary>Short label of the current mode for the touch toolbar.</summary>
+    public string ModeLabelText => GetModeLabel();
+
+    /// <summary>
+    /// Cycles the driving views used by the touch toolbar: RearFollow → Cockpit → Orbit → Bumper →
+    /// Door. The WASD-only <see cref="VehicleCameraMode.Free"/> debug view is skipped, and a mode
+    /// outside the cycle restarts at RearFollow.
+    /// </summary>
+    public VehicleCameraMode CycleDrivingMode() {
+        VehicleCameraMode[] cycle = {
+            VehicleCameraMode.RearFollow,
+            VehicleCameraMode.Cockpit,
+            VehicleCameraMode.Orbit,
+            VehicleCameraMode.Bumper,
+            VehicleCameraMode.Door,
+        };
+        int index = System.Array.IndexOf(cycle, Mode);
+        SetMode(cycle[(index + 1) % cycle.Length]);
+        return Mode;
+    }
 
     public string GetProfileStatusLine() {
         Profile ??= Target?.CameraProfile;
@@ -591,6 +637,13 @@ public partial class VehicleMultiViewCamera : Camera3D {
     }
 
     void UpdateMouseMode() {
+        // Mobile: there is no pointer to capture, and capturing would swallow the system back
+        // gesture / break desktop touch emulation. Touch look uses screen events directly.
+        if (TouchControlsState.Active) {
+            Input.MouseMode = Input.MouseModeEnum.Visible;
+            return;
+        }
+
         bool capture = Mode switch {
             VehicleCameraMode.Cockpit => true,
             VehicleCameraMode.Bumper => true,
@@ -600,6 +653,137 @@ public partial class VehicleMultiViewCamera : Camera3D {
         };
 
         Input.MouseMode = capture ? Input.MouseModeEnum.Captured : Input.MouseModeEnum.Visible;
+    }
+
+    // ---------------------------------------------------------------- touch look / pinch
+
+    void HandleScreenTouch(InputEventScreenTouch touch) {
+        if (touch.Pressed) {
+            long now = (long)Time.GetTicksMsec();
+            bool doubleTap = _pendingSingleTap == touch.Index &&
+                             now - _lastTapMs < 320 &&
+                             touch.Position.DistanceTo(_lastTapPosition) < 48f;
+            if (_lookTouches.Count == 0) {
+                _pendingSingleTap = touch.Index;
+                _lastTapMs = now;
+                _lastTapPosition = touch.Position;
+            }
+            _lookTouches[touch.Index] = touch.Position;
+            if (_lookTouches.Count == 2) {
+                _lastPinchDistance = CurrentPinchDistance();
+            }
+            if (doubleTap) {
+                ResetTouchLook();
+                _lastTapMs = 0;
+            }
+        } else {
+            _lookTouches.Remove(touch.Index);
+            if (_lookTouches.Count < 2) {
+                _lastPinchDistance = 0f;
+            }
+        }
+    }
+
+    void HandleScreenDrag(InputEventScreenDrag drag) {
+        if (!_lookTouches.ContainsKey(drag.Index)) {
+            return;
+        }
+        _lookTouches[drag.Index] = drag.Position;
+        float sensitivity = Mathf.Clamp(TouchSensitivity, 0.25f, 3f);
+
+        if (_lookTouches.Count == 1) {
+            float scale = OrbitMouseSensitivity * sensitivity;
+            switch (Mode) {
+                case VehicleCameraMode.Orbit:
+                    float yawSign = InvertOrbitHorizontal ? -1f : 1f;
+                    float pitchSign = InvertOrbitVertical ? -1f : 1f;
+                    _orbitYaw += drag.Relative.X * scale * yawSign;
+                    _orbitPitch = Mathf.Clamp(_orbitPitch + drag.Relative.Y * scale * pitchSign,
+                        OrbitPitchMin, OrbitPitchMax);
+                    break;
+                case VehicleCameraMode.Cockpit:
+                    _cockpitYaw -= drag.Relative.X * MouseSensitivity * sensitivity;
+                    _cockpitPitch = Mathf.Clamp(
+                        _cockpitPitch - drag.Relative.Y * MouseSensitivity * sensitivity,
+                        FirstPersonPitchMin, FirstPersonPitchMax);
+                    break;
+                case VehicleCameraMode.Bumper:
+                    _bumperYaw -= drag.Relative.X * MouseSensitivity * sensitivity;
+                    _bumperPitch = Mathf.Clamp(
+                        _bumperPitch - drag.Relative.Y * MouseSensitivity * sensitivity,
+                        FirstPersonPitchMin, FirstPersonPitchMax);
+                    break;
+                case VehicleCameraMode.RearFollow:
+                    // Temporary look-around: rotate the follow yaw while the finger is down.
+                    _orbitYaw += drag.Relative.X * scale * 0.5f;
+                    break;
+            }
+            return;
+        }
+
+        if (_lookTouches.Count == 2) {
+            float distance = CurrentPinchDistance();
+            if (_lastPinchDistance > 1f && distance > 1f) {
+                float delta = distance - _lastPinchDistance;
+                float pinchScale = sensitivity;
+                switch (Mode) {
+                    case VehicleCameraMode.Orbit:
+                        _orbitDistanceTarget = Mathf.Clamp(
+                            _orbitDistanceTarget - delta * 0.02f * pinchScale,
+                            MinOrbitDistance, MaxOrbitDistance);
+                        break;
+                    case VehicleCameraMode.RearFollow:
+                        _followDistanceTarget = Mathf.Clamp(
+                            _followDistanceTarget - delta * 0.02f * pinchScale,
+                            MinFollowDistance, MaxFollowDistance);
+                        break;
+                    case VehicleCameraMode.Cockpit:
+                    case VehicleCameraMode.Bumper:
+                        Fov = Mathf.Clamp(Fov - delta * 0.08f * pinchScale, MinFov, MaxFov);
+                        break;
+                    default:
+                        _siiViewBlendTarget = Mathf.Clamp(_siiViewBlendTarget + delta * 0.002f * pinchScale, 0f, 1f);
+                        break;
+                }
+            }
+            _lastPinchDistance = distance;
+        }
+    }
+
+    float CurrentPinchDistance() {
+        if (_lookTouches.Count < 2) {
+            return 0f;
+        }
+        using var enumerator = _lookTouches.GetEnumerator();
+        if (!enumerator.MoveNext()) {
+            return 0f;
+        }
+        Vector2 first = enumerator.Current.Value;
+        if (!enumerator.MoveNext()) {
+            return 0f;
+        }
+        return first.DistanceTo(enumerator.Current.Value);
+    }
+
+    /// <summary>Double tap on the free area: straighten a temporary look (cockpit/bumper/orbit).</summary>
+    public void ResetTouchLook() {
+        switch (Mode) {
+            case VehicleCameraMode.Cockpit:
+                _cockpitYaw = 0f;
+                _cockpitPitch = 0f;
+                break;
+            case VehicleCameraMode.Bumper:
+                _bumperYaw = 0f;
+                _bumperPitch = 0f;
+                break;
+            case VehicleCameraMode.Orbit:
+                _orbitYaw = 0f;
+                _orbitPitch = 0.35f;
+                break;
+            case VehicleCameraMode.RearFollow:
+                _orbitYaw = 0f;
+                break;
+        }
     }
 
     void RefreshFreeOrbitPivot() {

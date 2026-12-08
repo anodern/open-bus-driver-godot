@@ -5,6 +5,7 @@ using BusDriver.ConsoleHosts;
 using BusDriver.Core;
 using BusDriver.Core.fs;
 using Godot;
+using BusDriver.UI.Touch;
 using BusDriver.UI.Vehicle;
 using BusDriver.Vehicle;
 using BusDriver.World;
@@ -55,6 +56,8 @@ public partial class MapDriveTestScene : Node3D, IVehicleConsoleHost {
     VehicleInfoCard? _vehicleInfo;
     VehicleMirrorRig? _mirrorRig;
     VehicleDebugHud? _debugHud;
+    CompositeVehicleInputSource? _compositeInput;
+    TouchControlsOverlay? _touchOverlay;
     string _vehicleSiiPath = "";
     bool _streaming;
     int _streamLogFrame;
@@ -164,6 +167,10 @@ public partial class MapDriveTestScene : Node3D, IVehicleConsoleHost {
             _vehicle.ReadPlayerInput = true;
             _autoDrive.QueueShift(1);
             GD.Print("MapDriveTest: autodrive (D, throttle 0.45) for shading A/B");
+        } else {
+            // Keyboard/gamepad + touch arbitration source for the mobile overlay.
+            _compositeInput = new CompositeVehicleInputSource();
+            _vehicle.InputSource = _compositeInput;
         }
         if (System.Environment.GetEnvironmentVariable("BUSDRIVER_MAP_VEHICLE_GI_DISABLED") == "1") {
             DisableGiOnMeshes(_vehicle);
@@ -208,6 +215,15 @@ public partial class MapDriveTestScene : Node3D, IVehicleConsoleHost {
         // M2-23 rear-view mirrors: two live rear cameras in the original HUD PIP panes.
         _mirrorRig = new VehicleMirrorRig { Name = "Mirrors", Target = _vehicle };
         AddChild(_mirrorRig);
+
+        // Mobile driving overlay (Layer 15); hidden unless a touchscreen / g_touch_mode=on.
+        if (_compositeInput != null) {
+            _touchOverlay = new TouchControlsOverlay { Name = "TouchControls" };
+            AddChild(_touchOverlay);
+            _touchOverlay.BindVehicle(_vehicle, _compositeInput);
+            _touchOverlay.BindCamera(_camera);
+            _touchOverlay.BindInfoCard(_vehicleInfo);
+        }
 
         // Dev A/B frame-time probe (BUSDRIVER_MIRROR_PERF=1): mirrors off/on while stationary and moving.
         if (System.Environment.GetEnvironmentVariable("BUSDRIVER_MIRROR_PERF") == "1") {
@@ -339,6 +355,11 @@ public partial class MapDriveTestScene : Node3D, IVehicleConsoleHost {
         VehicleSpawnHelper.PlaceReplacementAt(oldVehicle, newVehicle, oldPosition);
         _vehicle = newVehicle;
         _vehicleSiiPath = path;
+
+        if (_compositeInput != null) {
+            newVehicle.InputSource = _compositeInput;
+        }
+        _touchOverlay?.BindVehicle(newVehicle, _compositeInput);
 
         if (_camera != null && GodotObject.IsInstanceValid(_camera)) {
             _camera.Target = newVehicle;

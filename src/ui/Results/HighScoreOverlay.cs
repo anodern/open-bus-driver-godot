@@ -29,6 +29,7 @@ public partial class HighScoreOverlay : CanvasLayer {
 
     Control? _root;
     HighScoreView? _view;
+    IDisposable? _backToken;
 
     public override void _Ready() {
         Instance = this;
@@ -36,6 +37,22 @@ public partial class HighScoreOverlay : CanvasLayer {
         ProcessMode = ProcessModeEnum.Always;
         Build();
         UiL10n.AddListener(OnLocaleChanged);
+        _backToken = UiBackRouter.Register(this, 70, HandleBackRequest);
+    }
+
+    /// <summary>System back closes the high-score board first (above result/picker/map/pause).</summary>
+    bool HandleBackRequest() {
+        if (!IsOpen) {
+            return false;
+        }
+        HideInternal();
+        return true;
+    }
+
+    public override void _Notification(int what) {
+        if (what == UiBackRouter.GoBackNotification) {
+            UiBackRouter.Dispatch();
+        }
     }
 
     void Build() {
@@ -117,6 +134,8 @@ public partial class HighScoreOverlay : CanvasLayer {
     }
 
     public override void _ExitTree() {
+        _backToken?.Dispose();
+        _backToken = null;
         UiL10n.RemoveListener(OnLocaleChanged);
         if (Instance == this) {
             Instance = null;

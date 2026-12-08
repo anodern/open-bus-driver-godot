@@ -53,6 +53,55 @@ public partial class VehicleInfoCard : CanvasLayer {
     Label _speed = null!;
     Label _unit = null!;
     Label _retarderBadge = null!;
+    bool _mobileCompact;
+    float _mobileTopInset;
+    float _mobileLeftInset;
+
+    /// <summary>
+    /// Mobile layout: shrink the gauge and move it to the top-left (below the touch toolbar) so the
+    /// bottom corners stay free for the thumbs (docs/mobile-input-design.md §7).
+    /// </summary>
+    public bool MobileCompact {
+        get => _mobileCompact;
+        set {
+            if (_mobileCompact == value) {
+                return;
+            }
+            _mobileCompact = value;
+            Layout();
+        }
+    }
+
+    /// <summary>Top inset (real pixels) reserved by the touch toolbar in mobile compact mode.</summary>
+    public float MobileTopInset {
+        get => _mobileTopInset;
+        set {
+            if (Mathf.Abs(_mobileTopInset - value) < 0.5f) {
+                return;
+            }
+            _mobileTopInset = value;
+            if (_mobileCompact) {
+                Layout();
+            }
+        }
+    }
+
+    /// <summary>Left inset (real pixels, includes the display safe area) in mobile compact mode.</summary>
+    public float MobileLeftInset {
+        get => _mobileLeftInset;
+        set {
+            if (Mathf.Abs(_mobileLeftInset - value) < 0.5f) {
+                return;
+            }
+            _mobileLeftInset = value;
+            if (_mobileCompact) {
+                Layout();
+            }
+        }
+    }
+
+    /// <summary>Scale applied to the dial in the mobile compact layout.</summary>
+    public const float MobileCompactScale = 0.58f;
 
     /// <summary>Vehicle whose state is shown; can be swapped when the player changes bus.</summary>
     public VehicleController? Target {
@@ -203,22 +252,35 @@ public partial class VehicleInfoCard : CanvasLayer {
 
     private void Layout() {
         float s = _metrics.Scale;
-        _cluster.OffsetLeft = _metrics.Px(24f);
-        _cluster.OffsetTop = -_metrics.Px(24f + DesignHeight);
-        _cluster.OffsetRight = _metrics.Px(24f + DesignWidth);
-        _cluster.OffsetBottom = -_metrics.Px(24f);
+        if (_mobileCompact) {
+            // Top-left compact strip: anchors switch from bottom-left to top-left.
+            s *= MobileCompactScale;
+            _cluster.AnchorTop = 0f;
+            _cluster.AnchorBottom = 0f;
+            _cluster.OffsetLeft = _mobileLeftInset + _metrics.Px(4f);
+            _cluster.OffsetTop = _mobileTopInset + _metrics.Px(4f);
+            _cluster.OffsetRight = _cluster.OffsetLeft + DesignWidth * s;
+            _cluster.OffsetBottom = _cluster.OffsetTop + DesignHeight * s;
+        } else {
+            _cluster.AnchorTop = 1f;
+            _cluster.AnchorBottom = 1f;
+            _cluster.OffsetLeft = _metrics.Px(24f);
+            _cluster.OffsetTop = -_metrics.Px(24f + DesignHeight);
+            _cluster.OffsetRight = _metrics.Px(24f + DesignWidth);
+            _cluster.OffsetBottom = -_metrics.Px(24f);
+        }
 
         _retarderBadge.Position = new Vector2((DialCenterX - 48f) * s, (DialCenterY - 49f) * s);
         _retarderBadge.Size = new Vector2(96f * s, 14f * s);
-        _retarderBadge.AddThemeFontSizeOverride("font_size", Mathf.Max(8, _metrics.Px(9f)));
+        _retarderBadge.AddThemeFontSizeOverride("font_size", Mathf.Max(8, Mathf.RoundToInt(9f * s)));
 
         _speed.Position = new Vector2((DialCenterX - 52f) * s, (DialCenterY - 41f) * s);
         _speed.Size = new Vector2(104f * s, 48f * s);
-        _speed.AddThemeFontSizeOverride("font_size", Mathf.Max(22, _metrics.Px(42f)));
+        _speed.AddThemeFontSizeOverride("font_size", Mathf.Max(18, Mathf.RoundToInt(42f * s)));
 
         _unit.Position = new Vector2((DialCenterX - 48f) * s, (DialCenterY + 6f) * s);
         _unit.Size = new Vector2(96f * s, 14f * s);
-        _unit.AddThemeFontSizeOverride("font_size", Mathf.Max(8, _metrics.Px(9.5f)));
+        _unit.AddThemeFontSizeOverride("font_size", Mathf.Max(8, Mathf.RoundToInt(9.5f * s)));
 
         _face.QueueRedraw();
         _needle.QueueRedraw();

@@ -18,8 +18,9 @@ public readonly struct ConsoleCvarDefinition {
 /// The original 60 static cvars (exe .data objects, 0xD0 bytes each), verified against the user's
 /// config.cfg in docs/debug-console-exe-recon.md §9. 56 are saved to config.cfg; <c>sys_info</c> is
 /// read-only, <c>p_profile_draws</c>/<c>fx_flat_factor</c> are internal, and <c>g_show_mirrors</c> is
-/// session-only (F9 shortcut, never persisted). Two port-only UI cvars are appended
-/// (<c>g_intro</c>, <c>g_loading_press_key</c>) for the SII-driven startup intro and loading screen.
+/// session-only (F9 shortcut, never persisted). Port-only UI cvars are appended (<c>g_intro</c>,
+/// <c>g_loading_press_key</c> for the SII startup/loading screens, plus the <c>g_touch_*</c> mobile
+/// controls from docs/mobile-input-design.md §9).
 /// </summary>
 public static class ConsoleCvarDefaults {
     const ConsoleCvarFlags S = ConsoleCvarFlags.Saved;
@@ -62,6 +63,15 @@ public static class ConsoleCvarDefaults {
         new("g_points", ConsoleCvarType.Float, "0.0", S),
         new("g_flyspeed", ConsoleCvarType.Float, "0.0", S),
         new("g_lang", ConsoleCvarType.String, "en_us", S),
+        // Mobile touch controls (docs/mobile-input-design.md §9). Saved so a phone/tablet keeps the
+        // chosen layout; `auto` enables them only when the display reports a touchscreen.
+        new("g_touch_mode", ConsoleCvarType.String, "auto", S),
+        new("g_touch_steer", ConsoleCvarType.String, "buttons", S),
+        new("g_touch_pedal", ConsoleCvarType.String, "buttons", S),
+        new("g_touch_sensitivity", ConsoleCvarType.Float, "1.0", S),
+        new("g_touch_opacity", ConsoleCvarType.Float, "0.7", S),
+        new("g_touch_scale", ConsoleCvarType.Float, "1.0", S),
+        new("g_touch_haptics", ConsoleCvarType.Int, "1", S),
     new("g_ui_style", ConsoleCvarType.String, "modern", S),
         new("g_colbox", ConsoleCvarType.Int, "0", S),
         new("g_texture_usage_stats", ConsoleCvarType.Int, "0", S),

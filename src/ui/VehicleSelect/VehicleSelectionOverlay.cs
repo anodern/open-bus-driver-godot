@@ -50,6 +50,7 @@ public sealed partial class VehicleSelectionOverlay : CanvasLayer {
     bool _switching;
     bool _suspendListRefresh;
     bool _built;
+    IDisposable? _backToken;
     bool _wasPausedBefore;
     bool _localeSubscribed;
     Input.MouseModeEnum _savedMouseMode = Input.MouseModeEnum.Visible;
@@ -178,9 +179,27 @@ public sealed partial class VehicleSelectionOverlay : CanvasLayer {
                 GD.PushWarning($"[ui-vehicle] could not subscribe to LocaleChanged: {e.Message}");
             }
         }
+        _backToken = UiBackRouter.Register(this, 40, HandleBackRequest);
+    }
+
+    /// <summary>System back closes the vehicle picker (above map and pause).</summary>
+    bool HandleBackRequest() {
+        if (!IsOpen) {
+            return false;
+        }
+        Close();
+        return true;
+    }
+
+    public override void _Notification(int what) {
+        if (what == UiBackRouter.GoBackNotification) {
+            UiBackRouter.Dispatch();
+        }
     }
 
     public override void _ExitTree() {
+        _backToken?.Dispose();
+        _backToken = null;
         if (_localeSubscribed) {
             UiL10n.RemoveListener(OnLocaleChanged);
             _localeSubscribed = false;

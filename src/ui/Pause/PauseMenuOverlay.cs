@@ -4,6 +4,7 @@ using System.Globalization;
 using BusDriver.ConsoleHosts;
 using BusDriver.Core.I18n;
 using BusDriver.UI.Options;
+using BusDriver.UI.Touch;
 using Godot;
 
 namespace BusDriver.UI.Pause;
@@ -121,6 +122,7 @@ public partial class PauseMenuOverlay : CanvasLayer {
     bool _optionsOpen;
     bool _wasPausedBefore;
     bool _localeListenerAdded;
+    IDisposable? _backToken;
 
     /// <summary>True while the overlay is on screen.</summary>
     public bool IsOpen => _root?.Visible == true;
@@ -235,9 +237,41 @@ public partial class PauseMenuOverlay : CanvasLayer {
                 GD.PushWarning($"[pause] overlay could not subscribe to LocaleChanged: {e.Message}");
             }
         }
+        _backToken = UiBackRouter.Register(this, 20, HandleBackRequest);
+    }
+
+    /// <summary>
+    /// Android system back: the pause menu is the lowest-priority gameplay handler, so map / result /
+    /// vehicle-picker overlays close first (they register at a higher priority).
+    /// </summary>
+    bool HandleBackRequest() {
+        if (ConsoleOwnsInput() || ConsoleModalLock.Held) {
+            return false;
+        }
+        if (!IsOpen) {
+            if (!CanOpenFromCurrentScene()) {
+                return false;
+            }
+            ShowInternal();
+            return true;
+        }
+        if (_optionsOpen) {
+            CloseOptions();
+            return true;
+        }
+        Resume();
+        return true;
+    }
+
+    public override void _Notification(int what) {
+        if (what == UiBackRouter.GoBackNotification) {
+            UiBackRouter.Dispatch();
+        }
     }
 
     public override void _ExitTree() {
+        _backToken?.Dispose();
+        _backToken = null;
         if (_localeListenerAdded) {
             UiL10n.RemoveListener(OnLocaleChanged);
             _localeListenerAdded = false;
@@ -742,6 +776,8 @@ public partial class PauseMenuOverlay : CanvasLayer {
     void BuildControlsTab(Container parent) {
         parent.AddChild(OptionsRow.Hint(_metrics, "ui_pause_controls_hint",
             "Key bindings are read-only here. Rebinding arrives with the controls editor."));
+
+        TouchOptionsSection.Add(parent, _metrics);
 
         foreach ((string action, string key, string fallback) in ControlActions) {
             parent.AddChild(OptionsRow.Value(_metrics, key, fallback, OptionsScreen.FormatBindings(action), keycap: true));

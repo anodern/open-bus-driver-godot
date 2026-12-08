@@ -33,6 +33,7 @@ public partial class ResultOverlay : CanvasLayer {
     public static ResultOverlay? Instance { get; private set; }
 
     ResultView? _view;
+    IDisposable? _backToken;
     RouteDriveController? _controller;
 
     /// <summary>True while the result panel is on screen.</summary>
@@ -99,9 +100,27 @@ public partial class ResultOverlay : CanvasLayer {
         Layer = OverlayLayer;
         ProcessMode = ProcessModeEnum.Always;
         Build();
+        _backToken = UiBackRouter.Register(this, 60, HandleBackRequest);
+    }
+
+    /// <summary>System back closes the result panel (above picker/map/pause).</summary>
+    bool HandleBackRequest() {
+        if (!IsOpen) {
+            return false;
+        }
+        HideInternal();
+        return true;
+    }
+
+    public override void _Notification(int what) {
+        if (what == UiBackRouter.GoBackNotification) {
+            UiBackRouter.Dispatch();
+        }
     }
 
     public override void _ExitTree() {
+        _backToken?.Dispose();
+        _backToken = null;
         if (Instance == this) {
             Instance = null;
         }

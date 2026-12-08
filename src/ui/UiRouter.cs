@@ -25,6 +25,7 @@ public partial class UiRouter : Node {
     // Keep delegates rooted so Godot/C# do not collect them between calls.
     Func<ConsoleCommandContext, int>? _consoleHandler;
     bool _consoleRegistered;
+    IDisposable? _backToken;
 
     /// <summary>Raised after the visible screen changed (<c>null</c> when the stack became empty).</summary>
     public event Action<UiScreen?>? ScreenChanged;
@@ -56,6 +57,27 @@ public partial class UiRouter : Node {
         _layer = layer;
         _metrics = metrics ?? throw new ArgumentNullException(nameof(metrics));
         _textures = textures ?? throw new ArgumentNullException(nameof(textures));
+        _backToken ??= UiBackRouter.Register(this, 10, HandleBackRequest);
+    }
+
+    /// <summary>Android system back pops one menu screen (lowest gameplay priority).</summary>
+    bool HandleBackRequest() {
+        if (_stack.Count == 0) {
+            return false;
+        }
+        Back();
+        return true;
+    }
+
+    public override void _Notification(int what) {
+        if (what == UiBackRouter.GoBackNotification) {
+            UiBackRouter.Dispatch();
+        }
+    }
+
+    public override void _ExitTree() {
+        _backToken?.Dispose();
+        _backToken = null;
     }
 
     /// <summary>Registers a lazy factory for a named screen (used by the console command and later menus).</summary>

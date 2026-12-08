@@ -30,6 +30,13 @@ L10n="*res://src/autoload/L10n.cs"
 
 window/size/viewport_width=1920
 window/size/viewport_height=1080
+; 4 = SensorLandscape: allow both landscape orientations (docs/mobile-input-design.md §4.3).
+window/handheld/orientation=4
+
+[input_devices]
+
+; Menus/popups keep working on touch through Godot's single-pointer mouse emulation.
+pointing/emulate_mouse_from_touch=true
 
 [dotnet]
 

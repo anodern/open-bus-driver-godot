@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using BusDriver.Core.I18n;
+using BusDriver.Core.Vehicle.Input;
+using BusDriver.UI.Touch;
 using Godot;
 
 namespace BusDriver.UI.Options;
@@ -50,6 +52,12 @@ public partial class OptionsScreen : UiScreen {
 
     static readonly string[] AudioCvars = {
         CvarMusicEnabled, CvarMusicVolume, CvarSfxEnabled, CvarSfxVolume,
+    };
+
+    static readonly string[] TouchCvars = {
+        TouchInputConfig.CvarMode, TouchInputConfig.CvarSteerMode, TouchInputConfig.CvarPedalMode,
+        TouchInputConfig.CvarSensitivity, TouchInputConfig.CvarOpacity, TouchInputConfig.CvarScale,
+        TouchInputConfig.CvarHaptics,
     };
 
     static readonly int[] MsaaValues = { 0, 2, 4, 8 };
@@ -567,6 +575,8 @@ public partial class OptionsScreen : UiScreen {
         parent.AddChild(OptionsRow.Hint(Metrics, "ui.controls.hint",
             "Key bindings are read-only in this build. Rebinding arrives with the M3 controls editor."));
 
+        TouchOptionsSection.Add(parent, Metrics);
+
         foreach ((string action, string key, string fallback) in ControlActions) {
             parent.AddChild(OptionsRow.Value(Metrics, key, fallback, FormatBindings(action), keycap: true));
         }
@@ -659,7 +669,11 @@ public partial class OptionsScreen : UiScreen {
         foreach (string name in AudioCvars) {
             UiSettings.ResetToDefault(name);
         }
+        foreach (string name in TouchCvars) {
+            UiSettings.ResetToDefault(name);
+        }
         UiSettings.ResetToDefault(L10n.LocaleCvar);
+        TouchControlsState.Refresh();
         LoadDisplayDraft();
         RefreshTabBar();
         RebuildTab();

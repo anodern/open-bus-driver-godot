@@ -310,6 +310,10 @@ internal static class Program {
             return I18nCommands.RunTests(args.Length > 1 ? args[1] : "i18n");
         }
 
+        if (args.Length > 0 && args[0] == "--touch-input-tests") {
+            return TouchInputTests.Run() == 0 ? 0 : 26;
+        }
+
         int smokeCode = FsSmokeRunner.Run(args);
         if (smokeCode != 0) {
             return smokeCode;

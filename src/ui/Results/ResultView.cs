@@ -2,6 +2,7 @@ using System;
 using System.Globalization;
 using BusDriver.Core.Game;
 using BusDriver.Game;
+using BusDriver.UI.Touch;
 using Godot;
 
 namespace BusDriver.UI.Results;
@@ -264,6 +265,10 @@ public partial class ResultView : Control {
     }
 
     // ---------------------------------------------------------------- lifecycle
+
+    public override void _Process(double delta) {
+        MobileKeyboardAvoidance.Apply(_center, _nameInput);
+    }
 
     public override void _Ready() {
         EnsureBuilt();
