@@ -113,7 +113,7 @@ namespace BusDriver.UI.Classic {
             a.ScorePoints != b.ScorePoints || a.TotalScore != b.TotalScore ||
             a.ScoreLogCount != b.ScoreLogCount ||
             a.EngineRpm != b.EngineRpm || a.Gear != b.Gear ||
-            a.BrakeFraction != b.BrakeFraction ||
+            a.BrakeFraction != b.BrakeFraction || a.LongitudinalG != b.LongitudinalG ||
             a.DistanceToNextStop != b.DistanceToNextStop ||
             a.Message != b.Message || a.Finished != b.Finished;
     }

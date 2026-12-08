@@ -302,6 +302,10 @@ namespace BusDriver.UI.Classic {
             Gear = 5,
             GearLabel = "5",
             BrakeFraction = 0.25f,
+            LongitudinalG = -0.10f,
+            LateralG = 0.04f,
+            JerkMs3 = 0.6f,
+            RideSatisfaction = 94f,
             Message = "Stop in the marked zone",
         };
 
@@ -759,7 +763,7 @@ namespace BusDriver.UI.Classic {
                     command.TexturePath.EndsWith("/hud/arrow.mat", StringComparison.OrdinalIgnoreCase) &&
                     Math.Abs(command.AngleDegrees) < 0.01f);
                 Check(brakeNeedle.HasValue && Math.Abs(brakeNeedle.Value.Rect.Left - 804f) < 1f,
-                    "HUD brake needle follows service-brake application");
+                    "HUD brake needle follows measured longitudinal G");
                 Check(brakeNeedle is { } brakeNeedleCommand && brakeNeedleCommand.Clip is { } brakeClip &&
                       Math.Abs(brakeClip.Top - 704f) < 0.1f &&
                       Math.Abs(brakeClip.Bottom - 752f) < 0.1f,

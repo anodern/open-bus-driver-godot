@@ -163,6 +163,22 @@ public partial class UiGameHudTestScene : Control {
             Mathf.IsEqualApprox(hud.Advisor.Size.Y, hud.Metrics.Px(GameHudView.AdvisorDesignHeight)),
             $"size={hud.Advisor?.Size}");
 
+        // Modern G ring: joystick-style body acceleration + satisfaction arc.
+        RideComfortRing? ring = hud.ComfortRing;
+        Check("ride comfort ring created", ring is not null);
+        if (ring is not null) {
+            Check("ride comfort ring follows snapshot",
+                Mathf.Abs(ring.LongitudinalG + 0.18f) < 0.01f &&
+                Mathf.Abs(ring.LateralG - 0.07f) < 0.01f &&
+                Mathf.Abs(ring.JerkMs3 - 1.2f) < 0.1f &&
+                Mathf.Abs(ring.Satisfaction - 88f) < 0.1f,
+                $"G=({ring.LongitudinalG:0.00},{ring.LateralG:0.00}) J={ring.JerkMs3:0.0} sat={ring.Satisfaction:0.0}");
+            Check("ride comfort dot stays inside ring",
+                ring.DotOffsetDesign.Length() <= RideComfortRing.RingRadius - 6f,
+                $"offset={ring.DotOffsetDesign}");
+            Check("ride comfort ring visible while driving", ring.Visible);
+        }
+
         float expectedScale = Mathf.Clamp(GetViewport().GetVisibleRect().Size.Y / UiMetrics.DesignHeight,
             UiMetrics.MinScale, UiMetrics.MaxScale);
         Check("metrics scale matches viewport",
@@ -226,6 +242,7 @@ public partial class UiGameHudTestScene : Control {
         // Finish block with debriefing + high scores + name prompt.
         hud.ApplySnapshot(MakeFinishSnapshot());
         Check("finish block visible after mission", hud.FinishVisible);
+        Check("ride comfort ring hidden after mission", hud.ComfortRing?.Visible == false);
         string finishText = hud.FinishText;
         Check("finish text contains debriefing line",
             finishText.Contains("Arrived at 4 stops", StringComparison.Ordinal), finishText);
@@ -337,6 +354,11 @@ public partial class UiGameHudTestScene : Control {
             StoppedSpeedMs = 0.5f,
             StopHoldSeconds = 0.2f,
             RequiredStoppedSeconds = 0.5f,
+            LongitudinalG = -0.18f,
+            LateralG = 0.07f,
+            JerkMs3 = 1.2f,
+            RideSatisfaction = 88f,
+            HarshBrakingCount = 1,
             PassengersOnBoard = 7,
             PassengerCapacity = 39,
             PassengersTransported = 3,

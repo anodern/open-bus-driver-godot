@@ -119,6 +119,9 @@ public partial class GameHudView : CanvasLayer {
     /// <summary>Visible compact route card (bottom-right); hidden line labels remain the test seam.</summary>
     public RouteAdvisorView? Advisor => _advisor;
 
+    /// <summary>Top-left joystick-style body-acceleration ring (modern HUD only).</summary>
+    public RideComfortRing? ComfortRing => _comfortRing;
+
     /// <summary>Assigns the road extract drawn behind the minimap stops (null falls back to the stop line).</summary>
     public void SetRoadMap(RoadMapData? roads) {
         _advisor?.SetRoadMap(roads);
@@ -144,6 +147,7 @@ public partial class GameHudView : CanvasLayer {
 
     private VBoxContainer? _lineColumn;
     private RouteAdvisorView? _advisor;
+    private RideComfortRing? _comfortRing;
     private Panel? _messageBackdrop;
     private Label? _messageLabel;
     private PanelContainer? _finishPanel;
@@ -287,6 +291,14 @@ public partial class GameHudView : CanvasLayer {
                 vehicle.Selector);
             snapshot.BrakeFraction = Mathf.Clamp(vehicle.Brakes?.Pressure ?? 0f, 0f, 1f);
         }
+
+        // The engine-independent sampler is the authoritative comfort view model: it filters the
+        // physics accelerations, derives jerk and owns the satisfaction index.
+        snapshot.LongitudinalG = session.Comfort.LongitudinalG;
+        snapshot.LateralG = session.Comfort.LateralG;
+        snapshot.JerkMs3 = session.Comfort.JerkMs3;
+        snapshot.RideSatisfaction = session.Comfort.Satisfaction;
+        snapshot.HarshBrakingCount = session.HarshBrakingCount;
         snapshot.StoppedSpeedMs = controller.StoppedSpeedMs;
         snapshot.StopHoldSeconds = controller.StopHoldSeconds;
         snapshot.RequiredStoppedSeconds = controller.StoppedSeconds;
@@ -418,9 +430,33 @@ public partial class GameHudView : CanvasLayer {
 
         ApplyParkingColor(snapshot);
         ApplyMessage(snapshot);
+        ApplyComfortRing(snapshot);
         ApplyFinish(snapshot);
         ApplyNamePrompt(snapshot);
         _advisor?.Apply(snapshot, Controller);
+    }
+
+    /// <summary>
+    /// Feeds the G ring from the comfort sampler. The ring is a modern-HUD-only widget: it is hidden
+    /// while the mission is finished (result overlays own the screen) and when no session exists.
+    /// </summary>
+    private void ApplyComfortRing(in GameHudSnapshot snapshot) {
+        if (_comfortRing is null) {
+            return;
+        }
+
+        bool visible = snapshot.HasSession && !snapshot.Finished;
+        if (_comfortRing.Visible != visible) {
+            _comfortRing.Visible = visible;
+        }
+        if (!visible) {
+            return;
+        }
+        _comfortRing.SetSample(
+            snapshot.LongitudinalG,
+            snapshot.LateralG,
+            snapshot.JerkMs3,
+            snapshot.RideSatisfaction);
     }
 
     private void SetLine(string name, string text) {
@@ -691,6 +727,13 @@ public partial class GameHudView : CanvasLayer {
             _lineColumn.Visible = false;
         }
         _advisor?.Layout(Metrics.ViewportSize);
+        if (_comfortRing is not null) {
+            _comfortRing.Size = Metrics.PxSize(RideComfortRing.DesignWidth, RideComfortRing.DesignHeight);
+            _comfortRing.Position = new Vector2(
+                Metrics.SafeMarginLeft + Metrics.Px(16f),
+                Metrics.SafeMarginTop + Metrics.Px(16f));
+            _comfortRing.QueueRedraw();
+        }
         if (_finishPanel is not null) {
             float width = Mathf.Min(Metrics.Px(680f), Mathf.Max(Metrics.Px(320f), Metrics.ViewportSize.X - Metrics.Px(64f)));
             _finishPanel.CustomMinimumSize = new Vector2(width, 0f);
@@ -712,6 +755,12 @@ public partial class GameHudView : CanvasLayer {
             Name = "RouteAdvisor",
         };
         HudRoot.AddChild(_advisor);
+
+        _comfortRing = new RideComfortRing {
+            Name = "RideComfortRing",
+            Visible = false,
+        };
+        HudRoot.AddChild(_comfortRing);
 
         _lineColumn = new VBoxContainer {
             Name = "LineColumn",

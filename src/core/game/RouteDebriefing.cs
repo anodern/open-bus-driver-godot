@@ -55,9 +55,9 @@ public sealed class RouteDebriefing {
     public int WrongStopCount;
     /// <summary>Signed points applied by wrong-stop events (negative, or 0 under the prison policy).</summary>
     public int WrongStopPoints;
-    /// <summary>Accepted collision events (score event 0x0C).</summary>
+    /// <summary>Accepted 0x0C events: contact collisions and measured intensive braking.</summary>
     public int CollisionCount;
-    /// <summary>Signed points applied by collision events (negative).</summary>
+    /// <summary>Signed points applied by 0x0C events (negative).</summary>
     public int CollisionPoints;
     /// <summary>Accepted traffic-violation events (score event 0x0E).</summary>
     public int ViolationCount;

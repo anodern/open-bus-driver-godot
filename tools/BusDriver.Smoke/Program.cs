@@ -87,6 +87,10 @@ internal static class Program {
             return ScoringTests.Run() == 0 ? 0 : 16;
         }
 
+        if (args.Length > 0 && args[0] == "--ride-comfort-tests") {
+            return RideComfortTests.Run() == 0 ? 0 : 25;
+        }
+
         if (args.Length > 0 && args[0] == "--save-tests") {
             return SaveDataTests.RunStandalone() == 0 ? 0 : 10;
         }

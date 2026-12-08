@@ -24,6 +24,12 @@ public enum RouteSessionEventType {
     MissionFinished,
     /// <summary>Collision/accident reported by the physics layer (original event 0x0C).</summary>
     Collision,
+    /// <summary>
+    /// Measured intensive braking (same original event 0x0C, whose HUD token is
+    /// <c>@@ui_intensive_braking@@</c>). Raised when the passenger-comfort sampler's longitudinal
+    /// deceleration crosses <see cref="RideComfortSampler.HarshBrakingThresholdG"/>.
+    /// </summary>
+    HarshBraking,
     /// <summary>Signalised junction crossed on the group's green phase (original event 0x0F, +30).</summary>
     TrafficRuleObeyed,
     /// <summary>Signalised junction crossed while the group was red (original event 0x0E, -200).</summary>
@@ -263,6 +269,21 @@ public sealed class RouteSession {
     public int PassengerCapacity { get; }
     /// <summary>Mission score ledger, filtered by the route's controller type (bus-lane vs prison).</summary>
     public ScoreLedger Score { get; }
+
+    /// <summary>
+    /// Passenger-comfort sampler (longitudinal/lateral g and jerk). The scene feeds it the vehicle
+    /// telemetry every physics step through <see cref="TickRideComfort"/>.
+    /// </summary>
+    public RideComfortSampler Comfort { get; } = new();
+
+    /// <summary>Last comfort sample published by <see cref="TickRideComfort"/>.</summary>
+    public RideComfortSample LatestComfort { get; private set; }
+
+    /// <summary>Threshold edges seen by the sampler (including edges blocked by the 0x0C lock).</summary>
+    public int HarshBrakingCount => Comfort.HarshBrakingCount;
+
+    /// <summary>Intensive-braking edges that the ledger actually accepted (0x0C scored).</summary>
+    public int HarshBrakingScoredCount { get; private set; }
     public IReadOnlyList<RouteSessionEvent> Events => _events;
 
     /// <summary>Seconds left before another 0x0C collision can be scored (0 = unlocked).</summary>
@@ -483,6 +504,8 @@ public sealed class RouteSession {
     /// (<c>[actor+0x1A8] = -5.0</c>) is modelled here: after an accepted hit no further collision is
     /// scored until <see cref="CollisionLockSeconds"/> elapse. The prison controller drops 0x0C, so the
     /// call returns false on those routes (the lock is only armed by an accepted event).
+    /// <para>The lock is shared with <see cref="ReportHarshBraking"/> because both are the same
+    /// original 0x0C event.</para>
     /// </summary>
     /// <returns>True when the collision was scored.</returns>
     public bool ReportCollision(float impactSpeedMetersPerSecond) {
@@ -505,6 +528,59 @@ public sealed class RouteSession {
                 ? $"碰撞（{impactSpeedMetersPerSecond:0.0} m/s）：事故罚分 -100"
                 : $"碰撞（{impactSpeedMetersPerSecond:0.0} m/s）：本线路不计分");
         return accepted;
+    }
+
+    /// <summary>
+    /// Scores one measured intensive-braking episode with the original 0x0C event (-100, quality
+    /// -0.2/-0.4). The retail dispatcher's 0x0C description is <c>@@ui_intensive_braking@@</c>, so
+    /// this shares <see cref="ReportCollision"/>'s 5 s actor lock: a collision and a braking episode
+    /// cannot both score inside the same lock window. The prison controller filters 0x0C, so this
+    /// returns false (and does not arm the lock) on prison routes.
+    /// </summary>
+    /// <param name="decelerationG">Measured braking deceleration in g (positive).</param>
+    /// <param name="jerkMs3">Filtered longitudinal jerk at the edge, m/s³ (diagnostics only).</param>
+    public bool ReportHarshBraking(float decelerationG, float jerkMs3) {
+        if (Phase == RouteSessionPhase.Finished) {
+            return false;
+        }
+        if (_collisionLockRemaining > 0f) {
+            return false;
+        }
+
+        bool accepted = Score.AddEvent(ScoreEvent.Collision, 0f);
+        if (accepted) {
+            _collisionLockRemaining = CollisionLockSeconds;
+            HarshBrakingScoredCount++;
+        }
+        Raise(RouteSessionEventType.HarshBraking, NextStopIndex,
+            accepted
+                ? $"急刹车（{decelerationG:0.00} g，jerk {jerkMs3:0.0} m/s³）：驾驶罚分 -100"
+                : $"急刹车（{decelerationG:0.00} g）：本线路不计分");
+        return accepted;
+    }
+
+    /// <summary>
+    /// Feeds one physics step of vehicle telemetry to the passenger-comfort sampler and scores a
+    /// threshold edge through <see cref="ReportHarshBraking"/>. Call once per physics step, after
+    /// <see cref="Tick"/> so the 0x0C lock has already advanced. Returns true when the edge scored.
+    /// </summary>
+    public bool TickRideComfort(
+        float deltaSeconds,
+        float longitudinalAccelMs2,
+        float lateralAccelMs2,
+        float forwardSpeedMs,
+        bool grounded = true) {
+        if (deltaSeconds <= 0f || Phase == RouteSessionPhase.Finished) {
+            return false;
+        }
+
+        RideComfortSample sample = Comfort.Sample(
+            deltaSeconds, longitudinalAccelMs2, lateralAccelMs2, forwardSpeedMs, grounded);
+        LatestComfort = sample;
+        if (!sample.HarshBraking) {
+            return false;
+        }
+        return ReportHarshBraking(decelerationG: -sample.LongitudinalG, jerkMs3: sample.JerkMs3);
     }
 
     /// <summary>

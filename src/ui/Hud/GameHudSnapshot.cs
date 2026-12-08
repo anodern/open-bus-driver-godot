@@ -59,6 +59,17 @@ public struct GameHudSnapshot {
     /// <summary>Service-brake application [0,1] (air-brake line pressure over the full-scale pressure).</summary>
     public float BrakeFraction;
 
+    /// <summary>Filtered body longitudinal acceleration in g (positive = forward).</summary>
+    public float LongitudinalG;
+    /// <summary>Filtered body lateral acceleration in g (positive = vehicle right).</summary>
+    public float LateralG;
+    /// <summary>Filtered longitudinal jerk in m/s³.</summary>
+    public float JerkMs3;
+    /// <summary>Passenger satisfaction 0..100 (100 = comfortable ride).</summary>
+    public float RideSatisfaction;
+    /// <summary>Number of intensive-braking edges (original 0x0C) seen so far.</summary>
+    public int HarshBrakingCount;
+
     public int PassengersOnBoard;
     public int PassengerCapacity;
     public int PassengersTransported;

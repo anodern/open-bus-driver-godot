@@ -346,6 +346,35 @@ public partial class RouteDriveController : Node {
         }
     }
 
+    /// <summary>
+    /// Passenger-comfort channel: feeds the body's measured longitudinal/lateral acceleration (and
+    /// the grounded state) to <see cref="RouteSession.TickRideComfort"/>. Crossing the intensive-braking
+    /// threshold scores the original 0x0C event (-100), exactly like the collision path; the session
+    /// shares the 0x0C 5 s lock so the two sources cannot double-score.
+    /// </summary>
+    void UpdateRideComfort(float dt) {
+        if (Vehicle == null) {
+            return;
+        }
+
+        bool grounded = Vehicle.GroundedWheelCount > 0;
+        bool scored = Session.TickRideComfort(
+            dt,
+            Vehicle.LongitudinalAcceleration,
+            Vehicle.LateralAcceleration,
+            Vehicle.ForwardSpeed,
+            grounded);
+        if (!scored) {
+            return;
+        }
+
+        RideComfortSample sample = Session.LatestComfort;
+        float brakingG = -sample.LongitudinalG;
+        LastMessage = $"急刹车（{brakingG:0.00} g，jerk {sample.JerkMs3:0.0} m/s³）：驾驶罚分 -100";
+        GD.Print($"RouteDriveController: intensive braking {brakingG:0.00} g " +
+                 $"(jerk {sample.JerkMs3:0.0} m/s³), score {Session.Score.FinalScore}");
+    }
+
     public override void _ExitTree() {
         if (_contactVehicle != null && GodotObject.IsInstanceValid(_contactVehicle)) {
             _contactVehicle.BodyEntered -= OnVehicleBodyEntered;
@@ -363,6 +392,7 @@ public partial class RouteDriveController : Node {
         TrackEnergy();
         float speed = Mathf.Abs(Vehicle.ForwardSpeed);
         Session.Tick(dt, speed);
+        UpdateRideComfort(dt);
 
         if (_wrongStopCooldown > 0f) {
             _wrongStopCooldown = Mathf.Max(0f, _wrongStopCooldown - dt);

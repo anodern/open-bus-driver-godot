@@ -34,7 +34,10 @@ public enum ScoreEvent {
     TrafficManeuverPenalty = 0x0A,
     /// <summary>0x0B: −5, light penalty (inference, medium).</summary>
     MinorPenalty = 0x0B,
-    /// <summary>0x0C: −100, collision/accident; quality ratios 0.2/0.4; 5 s actor lock.</summary>
+    /// <summary>
+    /// 0x0C: −100, collision/accident or measured intensive braking (the HUD token is
+    /// <c>@@ui_intensive_braking@@</c>); quality ratios 0.2/0.4; 5 s actor lock.
+    /// </summary>
     Collision = 0x0C,
     /// <summary>0x0D: value, quality ratios 0.3/0.5; emitter at 0x4DF596, semantics unknown.</summary>
     VariableRulePenalty = 0x0D,

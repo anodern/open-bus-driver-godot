@@ -48,6 +48,9 @@ namespace BusDriver.UI.Classic {
         const float PopupMaxScale = 1.8f;
         const float ScrollPixelsPerSecond = 100f;
         const float ScrollMinimumSeconds = 5.86f;
+
+        /// <summary>Braking deceleration mapped to the right end of the original brake bar (g).</summary>
+        public const float ClassicBrakeFullScaleG = 0.4f;
         const float ScrollStaleSeconds = 5f;
 
         sealed class HudScoreMessage {
@@ -207,8 +210,9 @@ namespace BusDriver.UI.Classic {
 
         /// <summary>
         /// Moves the authored <c>Jerk</c> needle (id 210) along its brake scale. The original data
-        /// stores only the neutral position; the runtime offset is derived from the bar frame and
-        /// the live service-brake application.
+        /// stores only the neutral position; the runtime offset is now driven by the measured body
+        /// longitudinal deceleration (g), so the needle travels left (no braking) to right (0.4 g
+        /// and above) along the green→red brake gradient.
         /// </summary>
         void ApplyBrakeIndicator(ClassicWindowView view) {
             ClassicUiEntity? marker = _document.Units.Values.FirstOrDefault(entity =>
@@ -218,7 +222,10 @@ namespace BusDriver.UI.Classic {
                 return;
             }
 
-            float fraction = Math.Clamp(_snapshot.BrakeFraction, 0f, 1f);
+            // Negative longitudinal g is braking. The classic brake bar is a 0..full-scale
+            // deceleration gauge: left = coasting, right = at/above the full-scale deceleration.
+            float decelerationG = Math.Max(0f, -_snapshot.LongitudinalG);
+            float fraction = Math.Clamp(decelerationG / ClassicBrakeFullScaleG, 0f, 1f);
             const float inset = 4f;
             float travel = Math.Max(0f, bar.Width - inset * 2f - markerArea.Width);
             float targetLeft = bar.Left + inset + fraction * travel;
