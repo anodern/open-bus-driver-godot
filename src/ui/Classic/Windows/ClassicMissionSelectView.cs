@@ -18,19 +18,22 @@ namespace BusDriver.UI.Classic {
     /// data-defined text slots, and adds the six tier tabs the original handler animates along the
     /// bottom edge.
     ///
-    /// <para><b>Coordinates.</b> All panels are drawn at their authored <c>coords_*</c>; this view does
-    /// not apply runtime offsets. The original handler also slides groups 10/15/20/25/30 in and out
-    /// with absolute 1024-space targets (the tier row at x=406, for example); if that slide is wired
-    /// here it must go through <see cref="ClassicSequenceSupport.AbsoluteLeftOffset"/> so the target
-    /// is converted to a relative offset instead of being added verbatim.</para>
+    /// <para><b>Transitions.</b> The mission column block (the Bottom group 10, which contains the
+    /// tier columns and tab row) rises from below the bottom edge (screen Y 1070 → 692) while the
+    /// mission details and map (Center1/Center2, groups 30/35) slide in from the left edge
+    /// (screen X -400 → 0), matching the original 0.35 s show/hide and tier-switch transitions. The
+    /// Top1/Top2 buttons stay static. Offsets are screen-space (<c>OffsetX/OffsetY</c>); the y-up
+    /// script coordinates are converted where the tier overrides are built.</para>
     ///
     /// <para>This is a presentation adapter only: launching still goes through
     /// <see cref="MissionChosen"/>, so the shared mission/loading flow stays authoritative.</para>
     /// </summary>
     public sealed class ClassicMissionSelectView {
         const int TierCount = 6;
-        // Ranks 0..4 are the five mission rows; the sixth (id low digit 6) is the column tab.
-        const int SlotsPerTier = 5;
+        // Six mission rows; the bottom row doubles as the column tab when the column is collapsed.
+        const int SlotsPerTier = 6;
+        const float TierTweenSeconds = 0.35f;
+        const float PanelExitSeconds = 0.35f;
         const float TabLeft = 406f;
         const float TabRight = 1024f;
         const float TabTop = 72f;
@@ -51,11 +54,68 @@ namespace BusDriver.UI.Classic {
         readonly ClassicUiRect[] _tabRects = new ClassicUiRect[TierCount];
         readonly Dictionary<string, int> _bestScores = new(StringComparer.Ordinal);
         MissionSaveStore? _saveStore;
+        bool _tierAnimating;
+        float _tierProgress = 1f;
+        float _columnOffsetY;
+        float _detailsOffsetX;
+        bool _mapAnimating;
+        float _mapProgress = 1f;
+        bool _hasMapCrop;
+        MapCrop _lastMapCrop;
+        MapCrop _mapFromCrop;
+
+        readonly struct MapCrop {
+            public MapCrop(float left, float right, float bottom, float top,
+                float offsetX, float offsetY, float drawWidth, float drawHeight) {
+                Left = left;
+                Right = right;
+                Bottom = bottom;
+                Top = top;
+                OffsetX = offsetX;
+                OffsetY = offsetY;
+                DrawWidth = drawWidth;
+                DrawHeight = drawHeight;
+            }
+
+            public float Left { get; }
+            public float Right { get; }
+            public float Bottom { get; }
+            public float Top { get; }
+            public float OffsetX { get; }
+            public float OffsetY { get; }
+            public float DrawWidth { get; }
+            public float DrawHeight { get; }
+
+            public static MapCrop Lerp(MapCrop from, MapCrop to, float t) => new(
+                from.Left + (to.Left - from.Left) * t,
+                from.Right + (to.Right - from.Right) * t,
+                from.Bottom + (to.Bottom - from.Bottom) * t,
+                from.Top + (to.Top - from.Top) * t,
+                from.OffsetX + (to.OffsetX - from.OffsetX) * t,
+                from.OffsetY + (to.OffsetY - from.OffsetY) * t,
+                from.DrawWidth + (to.DrawWidth - from.DrawWidth) * t,
+                from.DrawHeight + (to.DrawHeight - from.DrawHeight) * t);
+        }
 
         ClassicWindowView _view;
         int _tier = 1;
         int _tabPressed = -1;
         MissionCatalogEntry? _selected;
+
+        sealed class PanelSlide {
+            public ClassicUiEntity Entity = null!;
+            public bool Vertical;
+            public float From;
+            public float To;
+            public float Duration;
+            public float Elapsed;
+            public bool Done;
+        }
+
+        readonly List<PanelSlide> _panelSlides = new();
+        bool _panelAnimating;
+        int _panelExitReason;
+        MissionCatalogEntry? _pendingChoice;
 
         public ClassicMissionSelectView(ClassicUiTemplateSet templates, ClassicUiTokens tokens,
             ClassicUiAssets assets) {
@@ -84,13 +144,38 @@ namespace BusDriver.UI.Classic {
         public string LastAction { get; private set; } = string.Empty;
         public bool Dirty => _view.Dirty;
 
+        /// <summary>True while the original enter/exit slide is playing (input is held).</summary>
+        public bool IsPanelAnimating => _panelAnimating;
+
+        /// <summary>
+        /// Test/preview seam: <c>false</c> skips the slide and delivers start/back immediately. The
+        /// pre-existing layout self-test drives many synchronous transitions and needs the old
+        /// instant behaviour; the slide has its own deterministic test.
+        /// </summary>
+        public static bool PanelAnimationEnabled { get; set; } = true;
+
+        /// <summary>Underlying window (runtime animation state is visible here for tests).</summary>
+        public ClassicWindowView WindowView => _view;
+
+        /// <summary>Parsed <c>/ui/mission_selection.sii</c> document (test/diagnostic hook).</summary>
+        public ClassicUiDocument Document => _document;
+
         public event Action<MissionCatalogEntry>? MissionChosen;
         public event Action? BackRequested;
 
+        /// <summary>Raised when the exit slide finished: 1 = back, 2 = start mission.</summary>
+        public event Action<int>? ExitAnimationCompleted;
+
         public List<ClassicDrawCommand> BuildCommands() {
-            // Tabs are the bottom layer; the selected column's cards/header draw over them.
+            // Tabs are the bottom layer; the selected column's cards/header draw over them. The
+            // custom tier row is not a script entity, so it follows the bottom panel's vertical
+            // enter/exit transition manually.
+            float tabShiftY = CurrentPanelOffset(10, vertical: true);
             var commands = new List<ClassicDrawCommand>(_tabCommands.Count + 256);
-            commands.AddRange(_tabCommands);
+            foreach (ClassicDrawCommand tab in _tabCommands) {
+                commands.Add(Math.Abs(tabShiftY) > 0.01f ? tab.Translated(0f, tabShiftY) : tab);
+            }
+
             commands.AddRange(_view.BuildCommands());
             // The map panel's frame is authored above the Icons row; draw the mission icon strip
             // explicitly last so it stays visible below the map like the original.
@@ -108,6 +193,10 @@ namespace BusDriver.UI.Classic {
         }
 
         public bool HandleKey(Key key, bool shift) {
+            if (_panelAnimating) {
+                return true;
+            }
+
             switch (key) {
                 case Key.Pageup:
                 case Key.Left:
@@ -152,8 +241,7 @@ namespace BusDriver.UI.Classic {
             }
 
             if (focused.Id == 110) {
-                LastAction = "back";
-                BackRequested?.Invoke();
+                OnBack();
                 return true;
             }
 
@@ -168,6 +256,10 @@ namespace BusDriver.UI.Classic {
         }
 
         public bool HandleMouseMove(Vector2 position) {
+            if (_panelAnimating) {
+                return true;
+            }
+
             int tab = HitTab(position);
             if (tab >= 0) {
                 // Hovering a collapsed tier tab focuses that column, expanding it and collapsing
@@ -186,6 +278,10 @@ namespace BusDriver.UI.Classic {
         }
 
         public bool HandleMouseButton(bool down, Vector2 position) {
+            if (_panelAnimating) {
+                return true;
+            }
+
             int tab = HitTab(position);
             if (tab >= 0) {
                 if (down) {
@@ -211,6 +307,10 @@ namespace BusDriver.UI.Classic {
         public bool HandleMouseDrag(Vector2 position) => false;
 
         public void SelectTier(int tier, bool focusFirst = true) {
+            if (_panelAnimating) {
+                return;
+            }
+
             tier = Math.Clamp(tier, 0, TierCount - 1);
             if (tier == _tier && _view != null && focusFirst) {
                 FocusFirstCard();
@@ -218,14 +318,76 @@ namespace BusDriver.UI.Classic {
             }
 
             _tier = tier;
+            _bestScores.Clear();
+            _saveStore = null;
             _selected = Missions.FirstOrDefault();
+            StartMapTransition();
             UpdateTabLayout();
+            _tierProgress = 0f;
+            _tierAnimating = true;
+            _columnOffsetY = 532f;
+            _detailsOffsetX = -400f;
             _view = BuildView();
             if (focusFirst) {
                 FocusFirstCard();
             }
 
             LastAction = "tier:" + tier;
+        }
+
+        /// <summary>Advances the entry/exit slides (0.35 s) and the tier column/details + map crops.</summary>
+        public bool Tick(float delta) {
+            bool slideDirty = AdvancePanelSlides(delta);
+            if (!_tierAnimating && !_mapAnimating) {
+                return slideDirty;
+            }
+
+            if (_tierAnimating) {
+                _tierProgress = Math.Min(1f, _tierProgress + delta / TierTweenSeconds);
+                float eased = SmoothStep(_tierProgress);
+                _columnOffsetY = 532f * (1f - eased);
+                _detailsOffsetX = -400f * (1f - eased);
+                string? focusedUnit = _view.FocusedControl?.Entity.UnitName;
+                _view = BuildView();
+                if (focusedUnit != null) {
+                    _view.FocusUnit(focusedUnit);
+                }
+
+                if (_tierProgress >= 1f) {
+                    _tierAnimating = false;
+                    _columnOffsetY = 0f;
+                    _detailsOffsetX = 0f;
+                    _view = BuildView();
+                    FocusFirstCard();
+                } else {
+                    _view.Invalidate();
+                }
+            }
+
+            if (_mapAnimating) {
+                _mapProgress = Math.Min(1f, _mapProgress + delta / TierTweenSeconds);
+                _view.Invalidate();
+                if (_mapProgress >= 1f) {
+                    _mapAnimating = false;
+                }
+            }
+
+            return true;
+        }
+
+        void StartMapTransition() {
+            if (!_hasMapCrop) {
+                return;
+            }
+
+            _mapFromCrop = _lastMapCrop;
+            _mapProgress = 0f;
+            _mapAnimating = true;
+        }
+
+        static float SmoothStep(float t) {
+            t = Math.Clamp(t, 0f, 1f);
+            return t * t * (3f - 2f * t);
         }
 
         /// <summary>Re-reads mission saves and rebuilds the current tier (stars/played state).</summary>
@@ -237,17 +399,194 @@ namespace BusDriver.UI.Classic {
                             string.Equals(entry.MissionId, selectedId, StringComparison.Ordinal)) ??
                         Missions.FirstOrDefault();
             UpdateTabLayout();
+            // Drop any column/details slide left over from tier switching before the enter slide starts.
+            _tierAnimating = false;
+            _mapAnimating = false;
+            _columnOffsetY = 0f;
+            _detailsOffsetX = 0f;
             _view = BuildView();
             FocusFirstCard();
+            PlayEnterAnimation();
         }
 
-        public bool ChooseSelected() {
-            if (_selected == null) {
+        /// <summary>
+        /// Plays the original enter transition: the mission column block (the Bottom group, which
+        /// contains the tier columns and tab row) rises from below the bottom edge (screen Y 1070 →
+        /// 692), while the mission details and map (Center1/Center2) slide in from the left edge
+        /// (X -400 → 0), matching the original 0.35 s show transition. Top buttons stay in place.
+        /// </summary>
+        public void PlayEnterAnimation() {
+            _panelSlides.Clear();
+            _panelExitReason = 0;
+            _pendingChoice = null;
+            _tierAnimating = false;
+            _mapAnimating = false;
+            _columnOffsetY = 0f;
+            _detailsOffsetX = 0f;
+            if (!PanelAnimationEnabled) {
+                _panelAnimating = false;
+                _view.Invalidate();
+                return;
+            }
+
+            AddPanelSlide(10, vertical: true, fromOffset: 378f, toOffset: 0f, duration: 0.35f);
+            AddPanelSlide(30, vertical: false, fromOffset: -400f, toOffset: 0f, duration: 0.35f);
+            AddPanelSlide(35, vertical: false, fromOffset: -400f, toOffset: 0f, duration: 0.35f);
+
+            _panelAnimating = _panelSlides.Count > 0;
+            foreach (PanelSlide slide in _panelSlides) {
+                ApplyPanelOffset(slide, slide.From);
+            }
+
+            _view.Invalidate();
+        }
+
+        /// <summary>Plays the 0.35 s exit transition (column drops below; details slide left).</summary>
+        public void PlayExitAnimation(int reason) {
+            if (_panelAnimating) {
+                return;
+            }
+
+            _panelSlides.Clear();
+            _panelExitReason = reason;
+            _pendingChoice = reason == 2 ? _selected : null;
+
+            AddPanelSlide(10, vertical: true, fromOffset: 0f, toOffset: 378f, duration: PanelExitSeconds);
+            AddPanelSlide(30, vertical: false, fromOffset: 0f, toOffset: -400f, duration: PanelExitSeconds);
+            AddPanelSlide(35, vertical: false, fromOffset: 0f, toOffset: -400f, duration: PanelExitSeconds);
+
+            _panelAnimating = _panelSlides.Count > 0;
+            foreach (PanelSlide slide in _panelSlides) {
+                ApplyPanelOffset(slide, slide.From);
+            }
+
+            _view.Invalidate();
+        }
+
+        void AddPanelSlide(int id, bool vertical, float fromOffset, float toOffset, float duration) {
+            ClassicUiEntity? entity = ClassicSequenceSupport.FindById(_document, id);
+            if (entity == null || !entity.TryGetCoords(out _)) {
+                return;
+            }
+
+            _panelSlides.Add(new PanelSlide {
+                Entity = entity,
+                Vertical = vertical,
+                From = fromOffset,
+                To = toOffset,
+                Duration = Math.Max(0.01f, duration),
+            });
+        }
+
+        void ApplyPanelOffset(PanelSlide slide, float offset) {
+            ClassicWindowView.ClassicEntityAnimation animation = _view.Animate(slide.Entity);
+            if (slide.Vertical) {
+                animation.OffsetY = offset;
+            } else {
+                animation.OffsetX = offset;
+            }
+        }
+
+        float CurrentPanelOffset(int id, bool vertical) {
+            ClassicUiEntity? entity = ClassicSequenceSupport.FindById(_document, id);
+            if (entity == null || !_view.TryGetAnimation(entity, out var animation)) {
+                return 0f;
+            }
+
+            return vertical ? animation.OffsetY : animation.OffsetX;
+        }
+
+        bool AdvancePanelSlides(float delta) {
+            if (!_panelAnimating) {
                 return false;
             }
 
-            MissionChosen?.Invoke(_selected);
+            bool allDone = true;
+            foreach (PanelSlide slide in _panelSlides) {
+                if (slide.Done) {
+                    continue;
+                }
+
+                slide.Elapsed += delta;
+                float t = Math.Clamp(slide.Elapsed / slide.Duration, 0f, 1f);
+                float eased = SmoothStep(t);
+                ApplyPanelOffset(slide, slide.From + (slide.To - slide.From) * eased);
+                if (t >= 1f) {
+                    slide.Done = true;
+                } else {
+                    allDone = false;
+                }
+            }
+
+            _view.Invalidate();
+            if (!allDone) {
+                return true;
+            }
+
+            _panelAnimating = false;
+            int reason = _panelExitReason;
+            _panelExitReason = 0;
+            MissionCatalogEntry? pending = _pendingChoice;
+            _pendingChoice = null;
+            if (reason == 2 && pending != null) {
+                MissionChosen?.Invoke(pending);
+            } else if (reason == 1) {
+                BackRequested?.Invoke();
+            }
+
+            if (reason != 0) {
+                ExitAnimationCompleted?.Invoke(reason);
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Selects a mission by id across all tiers (capture/diagnostic hook; keeps the current
+        /// keyboard focus untouched). Returns false when the id is not in the catalog.
+        /// </summary>
+        public bool SelectMission(string missionId) {
+            if (string.IsNullOrWhiteSpace(missionId)) {
+                return false;
+            }
+
+            for (int tier = 0; tier < TierCount; tier++) {
+                if (!_tiers.TryGetValue(tier, out List<MissionCatalogEntry>? list)) {
+                    continue;
+                }
+
+                int index = list.FindIndex(entry =>
+                    string.Equals(entry.MissionId, missionId, StringComparison.OrdinalIgnoreCase));
+                if (index < 0) {
+                    continue;
+                }
+
+                if (tier != _tier) {
+                    SelectTier(tier, focusFirst: false);
+                }
+
+                _selected = list[index];
+                ApplySelectedFlags();
+                StartMapTransition();
+                _view.Invalidate();
+                LastAction = "select:" + missionId;
+                return true;
+            }
+
+            return false;
+        }
+
+        public bool ChooseSelected() {
+            if (_selected == null || _panelAnimating) {
+                return false;
+            }
             LastAction = "chosen:" + _selected.MissionId;
+            if (!PanelAnimationEnabled) {
+                MissionChosen?.Invoke(_selected);
+                return true;
+            }
+
+            PlayExitAnimation(2);
             return true;
         }
 
@@ -268,6 +607,9 @@ namespace BusDriver.UI.Classic {
                     AddLayout(_tabCommands, frame, area);
                 }
 
+                // The original tab ring is the blue front colour, not the grey/black frame shadow.
+                AddTabBorder(area);
+
                 if (selected && _selected != null) {
                     string icon = BusIcon(_selected);
                     AddLayout(_tabCommands,
@@ -281,6 +623,32 @@ namespace BusDriver.UI.Classic {
                               "/middle.font><color value=FF000000>" + label + "</font></align>";
                 AddLayout(_tabCommands, text, area);
             }
+        }
+
+        void AddTabBorder(ClassicUiRect area) {
+            const float thickness = 4f;
+            if (!_tokens.TryGetColor("hud_front_clr", out ClassicUiColor color)) {
+                return;
+            }
+
+            var source = new ClassicDrawRect(0f, 0f, 1f, 1f);
+            var colorValue = new ClassicUiColor(0xFF, color.R, color.G, color.B);
+            float top = ClassicWindowCanvas.CanvasHeight - area.Top;
+            float bottom = ClassicWindowCanvas.CanvasHeight - area.Bottom;
+            float width = area.Width;
+            float height = bottom - top;
+            _tabCommands.Add(ClassicDrawCommand.Image(
+                new ClassicDrawRect(area.Left, top, width, thickness), "/material/ui/white.mat",
+                source, colorValue, tile: false));
+            _tabCommands.Add(ClassicDrawCommand.Image(
+                new ClassicDrawRect(area.Left, bottom - thickness, width, thickness),
+                "/material/ui/white.mat", source, colorValue, tile: false));
+            _tabCommands.Add(ClassicDrawCommand.Image(
+                new ClassicDrawRect(area.Left, top, thickness, height), "/material/ui/white.mat",
+                source, colorValue, tile: false));
+            _tabCommands.Add(ClassicDrawCommand.Image(
+                new ClassicDrawRect(area.Right - thickness, top, thickness, height),
+                "/material/ui/white.mat", source, colorValue, tile: false));
         }
 
         void AddLayout(List<ClassicDrawCommand> commands, string pml, ClassicUiRect area) {
@@ -297,7 +665,6 @@ namespace BusDriver.UI.Classic {
         ClassicWindowView BuildView() {
             _hidden.Clear();
             _cardEntries.Clear();
-            _bestScores.Clear();
             _tierGroups.Clear();
 
             foreach (ClassicUiEntity entity in _document.Units.Values) {
@@ -327,7 +694,6 @@ namespace BusDriver.UI.Classic {
             foreach (ClassicUiEntity card in SelectedTierCards()) {
                 int slot = SlotOf(card);
                 if (slot < 0) {
-                    // Low digit 6 is the tier's collapsed tab, not a mission row.
                     _hidden.Add(card);
                     continue;
                 }
@@ -336,12 +702,33 @@ namespace BusDriver.UI.Classic {
                 if (slot < missions.Count) {
                     _cardEntries[card.UnitName] = missions[slot];
                 }
-                // A tier with fewer than five routes keeps the empty slot visible; it is drawn as
-                // the "not played" card instead of leaving a hole in the column.
+            }
+
+            Dictionary<ClassicUiEntity, ClassicUiRect>? overrides = null;
+            if (Math.Abs(_columnOffsetY) > 0.01f || Math.Abs(_detailsOffsetX) > 0.01f) {
+                overrides = new Dictionary<ClassicUiEntity, ClassicUiRect>();
+                if (Math.Abs(_columnOffsetY) > 0.01f) {
+                    ClassicUiEntity? group = _tierGroups.FirstOrDefault(entity =>
+                        string.Equals(entity.Get("name"), "Tier" + _tier, StringComparison.OrdinalIgnoreCase));
+                    if (group != null) {
+                        // Match the original tier transition: the column rises from below on screen,
+                        // which is a negative coords_t shift in the y-up script space.
+                        CollectSlideOverrides(group, overrides, 0f, -_columnOffsetY);
+                    }
+                }
+
+                if (Math.Abs(_detailsOffsetX) > 0.01f) {
+                    foreach (int id in new[] { 30, 35 }) {
+                        ClassicUiEntity? details = ClassicSequenceSupport.FindById(_document, id);
+                        if (details != null) {
+                            CollectSlideOverrides(details, overrides, _detailsOffsetX, 0f);
+                        }
+                    }
+                }
             }
 
             var view = new ClassicWindowView(new[] { _document }, _templates, _tokens, _assets,
-                entity => !_hidden.Contains(entity)) {
+                entity => !_hidden.Contains(entity), overrides) {
                 ValueOverride = ResolveValue,
             };
             foreach (ClassicUiEntity hidden in _hidden) {
@@ -357,7 +744,7 @@ namespace BusDriver.UI.Classic {
                     control.NavigationGroup = MissionGroup;
                     control.LookTemplateOverride = MissionCardLook(entry);
                 } else if (control.Entity.ClassName.Contains("button", StringComparison.Ordinal) &&
-                           control.Entity.GetInt("id", 0) % 10 is >= 1 and <= 5) {
+                           control.Entity.GetInt("id", 0) % 10 is >= 1 and <= 6) {
                     // Empty mission slot: keep the row, but use the no-star "not played" look.
                     control.NavigationGroup = MissionGroup;
                     control.LookTemplateOverride = "btn.14";
@@ -369,6 +756,19 @@ namespace BusDriver.UI.Classic {
             _tabCommands.Clear();
             BuildTabs();
             return view;
+        }
+
+        void CollectSlideOverrides(ClassicUiEntity entity,
+            IDictionary<ClassicUiEntity, ClassicUiRect> overrides, float dx, float dy) {
+            ClassicUiRect area;
+            if (entity.TryGetArea(out area) || entity.TryGetCoords(out area)) {
+                overrides[entity] = new ClassicUiRect(area.Left + dx, area.Right + dx,
+                    area.Top + dy, area.Bottom + dy);
+            }
+
+            foreach (ClassicUiEntity child in entity.Children) {
+                CollectSlideOverrides(child, overrides, dx, dy);
+            }
         }
 
         void HideTree(ClassicUiEntity entity) {
@@ -386,13 +786,13 @@ namespace BusDriver.UI.Classic {
             }
 
             if (control.Id == 110 || string.Equals(name, "Back", StringComparison.OrdinalIgnoreCase)) {
-                LastAction = "back";
-                BackRequested?.Invoke();
+                OnBack();
                 return;
             }
 
             if (_cardEntries.TryGetValue(control.Entity.UnitName, out MissionCatalogEntry? entry)) {
                 _selected = entry;
+                StartMapTransition();
                 ApplySelectedFlags();
                 LastAction = "select:" + entry.MissionId;
                 _view.Invalidate();
@@ -400,8 +800,17 @@ namespace BusDriver.UI.Classic {
         }
 
         void OnBack() {
+            if (_panelAnimating) {
+                return;
+            }
+
             LastAction = "back";
-            BackRequested?.Invoke();
+            if (!PanelAnimationEnabled) {
+                BackRequested?.Invoke();
+                return;
+            }
+
+            PlayExitAnimation(1);
         }
 
         void SyncSelection() {
@@ -413,6 +822,7 @@ namespace BusDriver.UI.Classic {
             if (_cardEntries.TryGetValue(focused.Entity.UnitName, out MissionCatalogEntry? entry) &&
                 (_selected == null || _selected.MissionId != entry.MissionId)) {
                 _selected = entry;
+                StartMapTransition();
                 ApplySelectedFlags();
                 _view.Invalidate();
             }
@@ -486,14 +896,30 @@ namespace BusDriver.UI.Classic {
                 return false;
             }
 
-            float offsetX = area.Width / cropWidth * (x - left);
-            float offsetY = area.Height / cropHeight * (y - bottom);
-            float drawWidth = area.Width * (overlayW / 1024f) / cropWidth;
-            float drawHeight = area.Height * (overlayH / 1024f) / cropHeight;
-            pml = $"<img src={mapPath} left={F(left)} right={F(right)} bottom={F(bottom)} " +
-                  $"top={F(top)} xscale=stretch yscale=stretch>" +
-                  $"<ret><offset hshift={F(offsetX)} vshift={F(offsetY)}>" +
-                  $"<img src={overlay} width={F(drawWidth)} height={F(drawHeight)}>";
+            var target = new MapCrop(left, right, bottom, top,
+                area.Width / cropWidth * (x - left),
+                area.Height / cropHeight * (y - bottom),
+                area.Width * (overlayW / 1024f) / cropWidth,
+                area.Height * (overlayH / 1024f) / cropHeight);
+            MapCrop crop = target;
+            if (_mapAnimating && _hasMapCrop) {
+                crop = MapCrop.Lerp(_mapFromCrop, target, SmoothStep(_mapProgress));
+            }
+
+            _lastMapCrop = crop;
+            _hasMapCrop = true;
+            // PML treats the exact `top=1 bottom=0` pair as the "mirror this texture" request (the
+            // corner textures use it). A full-height map crop would hit that sentinel and draw the
+            // base map upside-down (long1..long6/schoolbus4 use a full 1024 overlay at offset 0),
+            // so omit the vertical attributes for a full crop instead of sending the sentinel pair.
+            string cropAttributes = $"left={F(crop.Left)} right={F(crop.Right)} ";
+            if (!(crop.Bottom <= 0.0001f && crop.Top >= 0.9999f)) {
+                cropAttributes += $"bottom={F(crop.Bottom)} top={F(crop.Top)} ";
+            }
+
+            pml = $"<img src={mapPath} {cropAttributes}xscale=stretch yscale=stretch>" +
+                  $"<ret><offset hshift={F(crop.OffsetX)} vshift={F(crop.OffsetY)}>" +
+                  $"<img src={overlay} width={F(crop.DrawWidth)} height={F(crop.DrawHeight)}>";
             return true;
         }
 
@@ -507,7 +933,8 @@ namespace BusDriver.UI.Classic {
 
             if (name == "MissionDesc") {
                 return _selected != null
-                    ? MissionBody(_selected).Replace("\n", "<br>", StringComparison.Ordinal)
+                    ? WrapMissionBody(MissionBody(_selected), 374f)
+                        .Replace("\n", "<br>", StringComparison.Ordinal)
                     : string.Empty;
             }
 
@@ -534,7 +961,7 @@ namespace BusDriver.UI.Classic {
             }
 
             if (entity.ClassName.Contains("button", StringComparison.Ordinal) &&
-                entity.GetInt("id", 0) % 10 is >= 1 and <= 5) {
+                entity.GetInt("id", 0) % 10 is >= 1 and <= 6) {
                 return "generic1";
             }
 
@@ -635,6 +1062,88 @@ namespace BusDriver.UI.Classic {
                 ? entry.MissionId
                 : UiL10n.ResolveInlineTokens(raw).Trim();
             return string.IsNullOrWhiteSpace(text) ? entry.MissionId : text;
+        }
+
+        string WrapMissionBody(string text, float maxWidth) {
+            if (string.IsNullOrEmpty(text)) {
+                return string.Empty;
+            }
+
+            ClassicFontInfo? font = null;
+            if (_assets.TryGetFont($"/font/{_tokens.Encoding}/small.font", out ClassicFontInfo info)) {
+                font = info;
+            }
+
+            var output = new StringBuilder(text.Length + 16);
+            var line = new StringBuilder();
+            float lineWidth = 0f;
+            int paragraph = 0;
+            foreach (string rawLine in text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n')) {
+                if (paragraph++ > 0 && rawLine.Length == 0) {
+                    output.Append('\n');
+                }
+
+                line.Clear();
+                lineWidth = 0f;
+                foreach (char c in rawLine) {
+                    if (c == '\r') {
+                        continue;
+                    }
+
+                    float advance = font?.AdvanceOf(c) ?? 7f;
+                    if (lineWidth + advance > maxWidth && line.Length > 0) {
+                        int breakAt = LastSpace(line);
+                        if (breakAt > 0) {
+                            string carry = line.ToString(breakAt + 1, line.Length - breakAt - 1);
+                            output.Append(line.ToString(0, breakAt)).Append('\n');
+                            line.Clear();
+                            line.Append(carry);
+                            lineWidth = Measure(font, carry);
+                            if (c == ' ') {
+                                continue;
+                            }
+                        } else {
+                            output.Append(line).Append('\n');
+                            line.Clear();
+                            lineWidth = 0f;
+                        }
+                    }
+
+                    if (line.Length == 0 && c == ' ') {
+                        continue;
+                    }
+
+                    line.Append(c);
+                    lineWidth += advance;
+                }
+
+                if (line.Length > 0) {
+                    output.Append(line);
+                }
+
+                output.Append('\n');
+            }
+
+            return output.ToString().TrimEnd('\n');
+        }
+
+        static int LastSpace(StringBuilder line) {
+            for (int i = line.Length - 1; i >= 0; i--) {
+                if (line[i] == ' ') {
+                    return i;
+                }
+            }
+
+            return -1;
+        }
+
+        static float Measure(ClassicFontInfo? font, string text) {
+            float width = 0f;
+            foreach (char c in text) {
+                width += font?.AdvanceOf(c) ?? 7f;
+            }
+
+            return width;
         }
 
         static string MissionBody(MissionCatalogEntry entry) {

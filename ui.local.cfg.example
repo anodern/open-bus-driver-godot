@@ -1,0 +1,13 @@
+# ui.local.cfg — machine-local UI style switch (git-ignored, do not commit).
+#
+# The original Bus Driver front end (classic SII screens) is the default. The modern backend is
+# opt-in: copy this file to `ui.local.cfg` (same directory as the project / the executable) and
+# leave `style=modern` below. Delete the file or set `style=classic` to go back.
+#
+# The file is also picked up from the executable directory, the current working directory and
+# `user://`. Process environment `BUSDRIVER_UI_STYLE` has the highest priority.
+#
+# keys:
+#   style = classic|modern        default classic
+#
+# style=modern

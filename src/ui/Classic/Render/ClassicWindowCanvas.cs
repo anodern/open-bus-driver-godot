@@ -20,6 +20,20 @@ namespace BusDriver.UI.Classic {
 
         public ClassicUiAssets? Assets { get; set; }
 
+        /// <summary>
+        /// Optional live minimap painter. The HUD's authored <c>ui_map_overlay</c> rectangle becomes a
+        /// <see cref="ClassicDrawKind.MiniMap"/> command; at draw time the painter resolves the
+        /// current route and vehicle position without rebuilding the rest of the window.
+        /// </summary>
+        public ClassicMiniMapPainter? MiniMapPainter { get; set; }
+
+        /// <summary>
+        /// Optional scrolling LED text painter. The HUD's authored <c>ui::portal</c> rectangle
+        /// becomes a <see cref="ClassicDrawKind.ScrollText"/> command and the painter clips the
+        /// current message glyphs to that rectangle.
+        /// </summary>
+        public ClassicMessageScrollPainter? ScrollTextPainter { get; set; }
+
         /// <summary>Solid backdrop behind the window (the game scene supplies the 3D view otherwise).</summary>
         public Color Background { get; set; } = new(0.04f, 0.05f, 0.07f, 1f);
 
@@ -67,6 +81,12 @@ namespace BusDriver.UI.Classic {
                     case ClassicDrawKind.Text:
                         DrawText(command);
                         break;
+                    case ClassicDrawKind.MiniMap:
+                        MiniMapPainter?.Draw(this, command.Rect);
+                        break;
+                    case ClassicDrawKind.ScrollText:
+                        ScrollTextPainter?.Draw(this, command.Rect);
+                        break;
                 }
             }
         }
@@ -92,6 +112,10 @@ namespace BusDriver.UI.Classic {
 
             var destination = new Rect2(command.Rect.Left, command.Rect.Top, command.Rect.Width, command.Rect.Height);
             var source = new Rect2(command.Source.Left, command.Source.Top, command.Source.Width, command.Source.Height);
+            if (Math.Abs(command.AngleDegrees) > 0.001f) {
+                DrawRotatedImage(command, texture, destination, source, ToColor(command.Color));
+                return;
+            }
             if (IsFrameMaterial(command.TexturePath) &&
                 (FlipCornerMaterials || !IsCornerMaterial(command.TexturePath))) {
                 // The frame edge textures (c01/h01/v01) are authored top-down while the shared
@@ -103,6 +127,24 @@ namespace BusDriver.UI.Classic {
             }
 
             Color color = ToColor(command.Color);
+            if (!command.Tile && command.Clip is { } imageClip) {
+                var clip = new Rect2(imageClip.Left, imageClip.Top, imageClip.Width, imageClip.Height);
+                Rect2 visible = destination.Intersection(clip);
+                if (visible.Size.X <= 0f || visible.Size.Y <= 0f) {
+                    return;
+                }
+
+                if (!visible.IsEqualApprox(destination)) {
+                    float sx = source.Size.X / Math.Max(1f, destination.Size.X);
+                    float sy = source.Size.Y / Math.Max(1f, destination.Size.Y);
+                    source = new Rect2(
+                        source.Position.X + (visible.Position.X - destination.Position.X) * sx,
+                        source.Position.Y + (visible.Position.Y - destination.Position.Y) * sy,
+                        visible.Size.X * sx, visible.Size.Y * sy);
+                    destination = visible;
+                }
+            }
+
             if (command.Tile) {
                 DrawTiled(texture, destination, source, color);
             } else {
@@ -112,6 +154,107 @@ namespace BusDriver.UI.Classic {
             if (smooth) {
                 TextureFilter = filter;
             }
+        }
+
+        /// <summary>
+        /// Draws a needle/indicator image rotated around <see cref="ClassicDrawCommand.PivotX"/>/
+        /// <see cref="ClassicDrawCommand.PivotY"/>. A primitive keeps the rotation in virtual canvas
+        /// space, so a non-uniform viewport stretch still shears the whole HUD consistently.
+        /// </summary>
+        void DrawRotatedImage(ClassicDrawCommand command, Texture2D texture, Rect2 destination,
+            Rect2 source, Color color) {
+            float radians = Mathf.DegToRad(command.AngleDegrees);
+            float cos = Mathf.Cos(radians);
+            float sin = Mathf.Sin(radians);
+            var pivot = new Vector2(command.PivotX, command.PivotY);
+            Vector2 Rotate(Vector2 point) {
+                Vector2 local = point - pivot;
+                return new Vector2(
+                    pivot.X + local.X * cos - local.Y * sin,
+                    pivot.Y + local.X * sin + local.Y * cos);
+            }
+
+            Vector2[] points = {
+                Rotate(new Vector2(destination.Position.X, destination.Position.Y)),
+                Rotate(new Vector2(destination.End.X, destination.Position.Y)),
+                Rotate(new Vector2(destination.Position.X, destination.End.Y)),
+                Rotate(new Vector2(destination.End.X, destination.End.Y)),
+            };
+            float textureWidth = Math.Max(1f, texture.GetWidth());
+            float textureHeight = Math.Max(1f, texture.GetHeight());
+            Vector2 uv0 = new(source.Position.X / textureWidth, source.Position.Y / textureHeight);
+            Vector2 uv1 = new(source.End.X / textureWidth, source.Position.Y / textureHeight);
+            Vector2 uv2 = new(source.Position.X / textureWidth, source.End.Y / textureHeight);
+            Vector2 uv3 = new(source.End.X / textureWidth, source.End.Y / textureHeight);
+            Vector2[] uvs = { uv0, uv1, uv2, uv3 };
+            if (command.Clip is { } clipRect) {
+                var polygon = new List<(Vector2 Point, Vector2 Uv)>(4);
+                for (int i = 0; i < points.Length; i++) {
+                    polygon.Add((points[i], uvs[i]));
+                }
+
+                var clip = new Rect2(clipRect.Left, clipRect.Top, clipRect.Width, clipRect.Height);
+                polygon = ClipPolygon(polygon, clip);
+                if (polygon.Count < 3) {
+                    return;
+                }
+
+                Color[] triColors = { color, color, color };
+                for (int i = 1; i < polygon.Count - 1; i++) {
+                    Vector2[] triPoints = { polygon[0].Point, polygon[i].Point, polygon[i + 1].Point };
+                    Vector2[] triUvs = { polygon[0].Uv, polygon[i].Uv, polygon[i + 1].Uv };
+                    DrawPrimitive(triPoints, triColors, triUvs, texture);
+                }
+
+                return;
+            }
+
+            Color[] colors = { color, color, color, color };
+            DrawPrimitive(points, colors, uvs, texture);
+        }
+
+        /// <summary>
+        /// Sutherland–Hodgman clip of the rotated needle quad against the gauge face rectangle.
+        /// UV coordinates are interpolated at every cut so a needle that swings past the dial edge
+        /// is cut off by the frame instead of painting over the surrounding HUD.
+        /// </summary>
+        static List<(Vector2 Point, Vector2 Uv)> ClipPolygon(
+            List<(Vector2 Point, Vector2 Uv)> polygon, Rect2 clip) {
+            polygon = ClipPolygonEdge(polygon, true, clip.Position.X, true);
+            polygon = ClipPolygonEdge(polygon, true, clip.End.X, false);
+            polygon = ClipPolygonEdge(polygon, false, clip.Position.Y, true);
+            polygon = ClipPolygonEdge(polygon, false, clip.End.Y, false);
+            return polygon;
+        }
+
+        static List<(Vector2 Point, Vector2 Uv)> ClipPolygonEdge(
+            List<(Vector2 Point, Vector2 Uv)> polygon, bool vertical, float edge, bool keepGreater) {
+            var output = new List<(Vector2 Point, Vector2 Uv)>(polygon.Count + 2);
+            for (int i = 0; i < polygon.Count; i++) {
+                (Vector2 Point, Vector2 Uv) current = polygon[i];
+                (Vector2 Point, Vector2 Uv) previous = polygon[(i + polygon.Count - 1) % polygon.Count];
+                bool currentInside = vertical
+                    ? (keepGreater ? current.Point.X >= edge : current.Point.X <= edge)
+                    : (keepGreater ? current.Point.Y >= edge : current.Point.Y <= edge);
+                bool previousInside = vertical
+                    ? (keepGreater ? previous.Point.X >= edge : previous.Point.X <= edge)
+                    : (keepGreater ? previous.Point.Y >= edge : previous.Point.Y <= edge);
+
+                if (currentInside != previousInside) {
+                    float from = vertical ? previous.Point.X : previous.Point.Y;
+                    float to = vertical ? current.Point.X : current.Point.Y;
+                    float denominator = to - from;
+                    float t = Math.Abs(denominator) < 0.0001f ? 0f : (edge - from) / denominator;
+                    output.Add((previous.Point + (current.Point - previous.Point) * t,
+                        previous.Uv + (current.Uv - previous.Uv) * t));
+                }
+
+                if (currentInside) {
+                    output.Add(current);
+                }
+            }
+
+            return output;
         }
 
         /// <summary>
@@ -155,6 +298,9 @@ namespace BusDriver.UI.Classic {
             float scaleX = command.ScaleX > 0f ? command.ScaleX : 1f;
             float scaleY = command.ScaleY > 0f ? command.ScaleY : 1f;
             int spacing = command.Spacing;
+            Rect2? clip = command.Clip is { } clipRect
+                ? new Rect2(clipRect.Left, clipRect.Top, clipRect.Width, clipRect.Height)
+                : null;
 
             int index = 0;
             string text = command.Text;
@@ -170,23 +316,50 @@ namespace BusDriver.UI.Classic {
                         index++;
                     }
 
-                    DrawFallback(text[runStart..index], runX, penY, face.Info.VertSpan, scaleX, scaleY, color);
+                    if (clip is not { } runClip ||
+                        (runX >= runClip.Position.X && runX < runClip.End.X)) {
+                        DrawFallback(text[runStart..index], runX, penY, face.Info.VertSpan, scaleX,
+                            scaleY, color);
+                    }
+
                     penX += (index - runStart) * face.Info.VertSpan * scaleX;
                     continue;
                 }
 
-                float sourceY = glyph.Y;
-                var source = new Rect2(glyph.X, sourceY, glyph.Width, glyph.Height);
                 var destination = new Rect2(
                     penX + glyph.OffsetX * scaleX,
                     penY + glyph.OffsetY * scaleY,
                     glyph.Width * scaleX,
                     glyph.Height * scaleY);
+                var source = new Rect2(glyph.X, glyph.Y, glyph.Width, glyph.Height);
+                if (clip is { } glyphClip) {
+                    float left = Math.Max(destination.Position.X, glyphClip.Position.X);
+                    float right = Math.Min(destination.End.X, glyphClip.End.X);
+                    float top = Math.Max(destination.Position.Y, glyphClip.Position.Y);
+                    float bottom = Math.Min(destination.End.Y, glyphClip.End.Y);
+                    if (right <= left || bottom <= top) {
+                        penX += (glyph.Advance + spacing) * scaleX;
+                        index++;
+                        continue;
+                    }
+
+                    float sourceLeft = glyph.X + (left - destination.Position.X) / scaleX;
+                    float sourceTop = glyph.Y + (top - destination.Position.Y) / scaleY;
+                    source = new Rect2(sourceLeft, sourceTop,
+                        (right - left) / scaleX, (bottom - top) / scaleY);
+                    destination = new Rect2(left, top, right - left, bottom - top);
+                }
+
                 DrawTextureRectRegion(face.Atlas, destination, source, color);
                 penX += (glyph.Advance + spacing) * scaleX;
                 index++;
             }
         }
+
+        /// <summary>Fallback glyph run for the scrolling LED text painter (same Noto fallback as
+        /// <see cref="DrawText"/>).</summary>
+        internal void DrawScrollFallback(string text, float x, float top, int pixelSize, Color color) =>
+            DrawFallback(text, x, top, pixelSize, 1f, 1f, color);
 
         void DrawFallback(string text, float x, float top, int pixelSize, float scaleX, float scaleY, Color color) {
             Font? font = GetFallbackFont();

@@ -22,6 +22,7 @@ using BusDriver.UI.Map;
 using BusDriver.UI.Vehicle;
 using BusDriver.UI.Pause;
 using BusDriver.UI.Results;
+using BusDriver.UI.Touch;
 using BusDriver.Vehicle;
 using BusDriver.World;
 using Godot;
@@ -123,6 +124,12 @@ public partial class RouteDriveTestScene : Node3D, IVehicleConsoleHost, IWorldCo
     VehicleMultiViewCamera? _vehicleCamera;
     Camera3D? _stopCamera;
     int _stopCameraStopIndex = -1;
+
+    /// <summary>Keyboard/gamepad + touch arbitration source shared by the spawned and swapped vehicles.</summary>
+    CompositeVehicleInputSource? _compositeInput;
+
+    /// <summary>Mobile driving overlay (Layer 15); null in headless self-tests.</summary>
+    TouchControlsOverlay? _touchOverlay;
 
     // 6-second arrival presentation (observed ctrl+0x90 timer; walking pass is project-defined).
     bool _presentationActive;
@@ -296,6 +303,13 @@ public partial class RouteDriveTestScene : Node3D, IVehicleConsoleHost, IWorldCo
         _vehicle.Rotation = new Vector3(0f, Mathf.DegToRad(spawnHeading), 0f);
         _vehicleSiiPath = VehicleSiiLibrary.NormalizePath(_route.VehicleSiiPath);
 
+        // Mobile: the keyboard/gamepad + touch arbitration source replaces the controller's default
+        // source so swapping vehicles later keeps the same overlay binding (docs/mobile-input-design.md §5.1).
+        if (!selfTest) {
+            _compositeInput = new CompositeVehicleInputSource();
+            _vehicle.InputSource = _compositeInput;
+        }
+
         if (System.Environment.GetEnvironmentVariable("BUSDRIVER_ROUTE_STOP_MARKERS") == "0") {
             SpawnStopMarkers = false;
         }
@@ -381,22 +395,45 @@ public partial class RouteDriveTestScene : Node3D, IVehicleConsoleHost, IWorldCo
             _classicHud = new ClassicHudOverlay {
                 Name = "ClassicHudOverlay",
                 Source = hud,
+                Controller = _controller,
+                RoadMap = roads,
             };
             AddChild(_classicHud);
+            // The Transit Cockpit corner card / engine strip belongs to the modern HUD; the classic
+            // backend has its own original panels and the bottom-left minimap must not sit under it.
+            _vehicleInfo.Visible = false;
             GD.Print("[classic-ui] RouteDrive HUD switched to the classic backend");
         }
 
         // M3 UI: the route-map overlay reads the same controller (g_show_map / M toggle it) and the
         // pause overlay installs the Esc handler once per gameplay scene (docs/ui-development-plan.md §5 M3).
-        var mapOverlay = new RouteMapOverlay { Name = "RouteMapOverlay" };
-        AddChild(mapOverlay);
-        mapOverlay.SetController(_controller);
-        mapOverlay.SetRoadMap(roads);
-        bool showMapForCapture = System.Environment.GetEnvironmentVariable("BUSDRIVER_ROUTE_SHOW_MAP") == "1";
-        if (mapOverlay.WantsVisible != showMapForCapture) {
-            mapOverlay.ToggleVisible();
+        // Classic mode keeps the original bottom-left minimap on its own cvar
+        // (g_show_map_classic), so the modern full-screen map is not attached there.
+        RouteMapOverlay? mapOverlay = null;
+        if (!UiStyle.IsClassic) {
+            mapOverlay = new RouteMapOverlay { Name = "RouteMapOverlay" };
+            AddChild(mapOverlay);
+            mapOverlay.SetController(_controller);
+            mapOverlay.SetRoadMap(roads);
+            bool showMapForCapture = System.Environment.GetEnvironmentVariable("BUSDRIVER_ROUTE_SHOW_MAP") == "1";
+            if (mapOverlay.WantsVisible != showMapForCapture) {
+                mapOverlay.ToggleVisible();
+            }
         }
         PauseMenuOverlay.Ensure();
+
+        // Mobile touch driving controls (Layer 15). Always created for player-driven scenes; the
+        // overlay itself hides unless g_touch_mode/auto detection says a touchscreen is present.
+        if (_compositeInput != null) {
+            _touchOverlay = new TouchControlsOverlay { Name = "TouchControls" };
+            AddChild(_touchOverlay);
+            _touchOverlay.BindVehicle(_vehicle, _compositeInput);
+            _touchOverlay.BindController(_controller);
+            _touchOverlay.BindMap(mapOverlay);
+            _touchOverlay.BindCamera(_vehicleCamera);
+            _touchOverlay.BindInfoCard(_vehicleInfo);
+            _touchOverlay.BindHud(hud);
+        }
 
         // M4: the result overlay owns the mission-finish screen (MISSION FINISHED / score / rank /
         // name input) and the high-score board opens from it; the HUD stops drawing its own copy.
@@ -729,6 +766,12 @@ public partial class RouteDriveTestScene : Node3D, IVehicleConsoleHost, IWorldCo
         _vehicle = newVehicle;
         _vehicleSiiPath = path;
 
+        // Keep the same composite source (keyboard + touch) across the debug vehicle swap so the
+        // touch overlay's gear type / wheel feedback simply rebind to the replacement bus.
+        if (_compositeInput != null) {
+            newVehicle.InputSource = _compositeInput;
+        }
+
         _controller.SetVehicleForDebug(newVehicle);
         if (_vehicleCamera != null && GodotObject.IsInstanceValid(_vehicleCamera)) {
             _vehicleCamera.Target = newVehicle;
@@ -740,6 +783,7 @@ public partial class RouteDriveTestScene : Node3D, IVehicleConsoleHost, IWorldCo
         if (_mirrorRig != null && GodotObject.IsInstanceValid(_mirrorRig)) {
             _mirrorRig.Target = newVehicle;
         }
+        _touchOverlay?.BindVehicle(newVehicle, _compositeInput);
         SyncDebugHud(newVehicle);
 
         oldVehicle.QueueFree();

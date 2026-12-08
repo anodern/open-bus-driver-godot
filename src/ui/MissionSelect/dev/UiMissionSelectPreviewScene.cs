@@ -52,6 +52,8 @@ public partial class UiMissionSelectPreviewScene : Control {
     bool _localeChanged;
 
     public override void _Ready() {
+        // Classic is the shipped default; this preview always shows the modern mission screen.
+        System.Environment.SetEnvironmentVariable(BusDriver.UI.UiStyle.Env, BusDriver.UI.UiStyle.Modern);
         Name = "UiMissionSelectPreview";
         ProcessMode = ProcessModeEnum.Always;
         MouseFilter = MouseFilterEnum.Ignore;

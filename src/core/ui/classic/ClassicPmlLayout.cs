@@ -136,6 +136,17 @@ namespace BusDriver.Core.Ui.Classic {
     public enum ClassicDrawKind {
         Image,
         Text,
+        /// <summary>
+        /// Dynamic minimap layer. The classic canvas resolves it through its
+        /// <c>MiniMapPainter</c>; the original <c>ui_map_overlay</c> draws the live route/bus
+        /// marker inside the authored rectangle.
+        /// </summary>
+        MiniMap,
+        /// <summary>
+        /// Live scrolling LED text. The original HUD's message strip is a <c>ui::portal</c> pointing
+        /// at <c>/ui/scroll.sii</c>; the canvas resolves it through its <c>ScrollTextPainter</c>.
+        /// </summary>
+        ScrollText,
     }
 
     /// <summary>
@@ -169,7 +180,9 @@ namespace BusDriver.Core.Ui.Classic {
     public readonly struct ClassicDrawCommand {
         ClassicDrawCommand(ClassicDrawKind kind, ClassicDrawRect rect, ClassicUiColor color,
             string texturePath, ClassicDrawRect source, bool tile, bool flipX, bool flipY,
-            string? text, string? fontPath, float scaleX, float scaleY, int spacing) {
+            string? text, string? fontPath, float scaleX, float scaleY, int spacing,
+            float pivotX = 0f, float pivotY = 0f, float angleDegrees = 0f,
+            ClassicDrawRect? clip = null) {
             Kind = kind;
             Rect = rect;
             Color = color;
@@ -183,6 +196,10 @@ namespace BusDriver.Core.Ui.Classic {
             ScaleX = scaleX;
             ScaleY = scaleY;
             Spacing = spacing;
+            PivotX = pivotX;
+            PivotY = pivotY;
+            AngleDegrees = angleDegrees;
+            Clip = clip;
         }
 
         public ClassicDrawKind Kind { get; }
@@ -199,14 +216,49 @@ namespace BusDriver.Core.Ui.Classic {
         public float ScaleY { get; }
         public int Spacing { get; }
 
+        /// <summary>Rotation pivot (virtual screen pixels) for <see cref="RotatedImage"/>; otherwise 0.</summary>
+        public float PivotX { get; }
+        public float PivotY { get; }
+        /// <summary>Clockwise rotation in degrees around the pivot; 0 for an axis-aligned image.</summary>
+        public float AngleDegrees { get; }
+        /// <summary>Optional screen-space clipping rectangle for text/image commands.</summary>
+        public ClassicDrawRect? Clip { get; }
+
         public static ClassicDrawCommand Image(ClassicDrawRect rect, string texturePath, ClassicDrawRect source,
             ClassicUiColor color, bool tile, bool flipX = false, bool flipY = false) =>
             new(ClassicDrawKind.Image, rect, color, texturePath, source, tile, flipX, flipY, null, null, 1f, 1f, 0);
+
+        /// <summary>
+        /// Image rotated around an explicit pivot. The classic tachometer uses it for the needle:
+        /// the authored <c>ui_gauge</c> maps its value to an angle and the canvas keeps the needle
+        /// texture intact while rotating it.
+        /// </summary>
+        public static ClassicDrawCommand RotatedImage(ClassicDrawRect rect, string texturePath,
+            ClassicDrawRect source, ClassicUiColor color, float pivotX, float pivotY, float angleDegrees) =>
+            new(ClassicDrawKind.Image, rect, color, texturePath, source, false, false, false, null, null, 1f, 1f,
+                0, pivotX, pivotY, angleDegrees);
 
         public static ClassicDrawCommand TextRun(ClassicDrawRect rect, string text, string fontPath,
             ClassicUiColor color, float scaleX, float scaleY, int spacing) =>
             new(ClassicDrawKind.Text, rect, color, string.Empty, default, false, false, false, text, fontPath,
                 scaleX, scaleY, spacing);
+
+        /// <summary>
+        /// Placeholder for a live minimap layer. The draw list carries only the authored rectangle;
+        /// the canvas asks its owner-supplied painter for the current route/vehicle geometry at draw
+        /// time, so the map can move without rebuilding the whole classic window.
+        /// </summary>
+        public static ClassicDrawCommand MiniMap(ClassicDrawRect rect) =>
+            new(ClassicDrawKind.MiniMap, rect, new ClassicUiColor(255, 255, 255, 255), string.Empty, default,
+                false, false, false, null, null, 1f, 1f, 0);
+
+        /// <summary>
+        /// Placeholder for the original scrolling LED text. The canvas clips and draws the current
+        /// message through its owner-supplied painter inside the authored portal rectangle.
+        /// </summary>
+        public static ClassicDrawCommand ScrollText(ClassicDrawRect rect) =>
+            new(ClassicDrawKind.ScrollText, rect, new ClassicUiColor(255, 255, 255, 255), string.Empty, default,
+                false, false, false, null, null, 1f, 1f, 0);
 
         /// <summary>
         /// Returns a copy shifted by (dx, dy) in virtual screen pixels. Runtime screen animation
@@ -218,7 +270,15 @@ namespace BusDriver.Core.Ui.Classic {
                 ? this
                 : new ClassicDrawCommand(Kind, new ClassicDrawRect(Rect.Left + dx, Rect.Top + dy, Rect.Width,
                     Rect.Height), Color, TexturePath, Source, Tile, FlipX, FlipY, Text, FontPath, ScaleX,
-                    ScaleY, Spacing);
+                    ScaleY, Spacing, PivotX + dx, PivotY + dy, AngleDegrees,
+                    Clip is { } clip
+                        ? new ClassicDrawRect(clip.Left + dx, clip.Top + dy, clip.Width, clip.Height)
+                        : null);
+
+        /// <summary>Returns a copy clipped to <paramref name="clip"/> (screen-space rectangle).</summary>
+        public ClassicDrawCommand WithClip(ClassicDrawRect clip) =>
+            new(Kind, Rect, Color, TexturePath, Source, Tile, FlipX, FlipY, Text, FontPath, ScaleX, ScaleY,
+                Spacing, PivotX, PivotY, AngleDegrees, clip);
 
         /// <summary>Returns a copy with the alpha channel scaled by <paramref name="alpha"/> (0..1).</summary>
         public ClassicDrawCommand WithAlpha(float alpha) {
@@ -229,7 +289,8 @@ namespace BusDriver.Core.Ui.Classic {
             float clamped = Math.Clamp(alpha, 0f, 1f);
             byte a = (byte)Math.Clamp((int)MathF.Round(Color.A * clamped), 0, 255);
             return new ClassicDrawCommand(Kind, Rect, new ClassicUiColor(a, Color.R, Color.G, Color.B),
-                TexturePath, Source, Tile, FlipX, FlipY, Text, FontPath, ScaleX, ScaleY, Spacing);
+                TexturePath, Source, Tile, FlipX, FlipY, Text, FontPath, ScaleX, ScaleY, Spacing, PivotX,
+                PivotY, AngleDegrees, Clip);
         }
     }
 

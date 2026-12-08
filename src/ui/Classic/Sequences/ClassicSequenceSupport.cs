@@ -84,6 +84,16 @@ namespace BusDriver.UI.Classic {
             return absoluteLeft - designLeft;
         }
 
+        /// <summary>
+        /// Converts a y-up absolute top coordinate into the top-down <c>OffsetY</c> the view expects.
+        /// The original scripts store <c>coords_t</c> with y growing upwards, while the draw list uses
+        /// screen space, so the delta is negated.
+        /// </summary>
+        public static float AbsoluteTopOffset(ClassicUiEntity entity, float absoluteTop) {
+            float designTop = entity.TryGetCoords(out ClassicUiRect coords) ? coords.Top : 0f;
+            return -(absoluteTop - designTop);
+        }
+
         /// <summary>Shows a set of entities (clears <c>Hidden</c> only, keeps offsets/alpha).</summary>
         public static void Show(ClassicWindowView view, params ClassicUiEntity?[] entities) {
             foreach (ClassicUiEntity? entity in entities) {

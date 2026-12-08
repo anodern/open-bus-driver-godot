@@ -1,15 +1,26 @@
 using System;
 using System.Collections.Generic;
+using BusDriver.Core;
 using BusDriver.Core.fs;
 using BusDriver.Core.Game;
 using Godot;
 
 namespace BusDriver.UI.Map;
 
-/// <summary>One sampled road centreline in world XZ, with its paved width.</summary>
+/// <summary>One sampled road centreline in world XZ, with its paved width and origin flags.</summary>
 public sealed class RoadPolyline {
     public Vector2[] Points = Array.Empty<Vector2>();
     public float WidthMeters = 9f;
+    public uint Flag;
+
+    /// <summary>False for terrain-only road items with no road.def surface material.</summary>
+    public bool HasPavement = true;
+}
+
+/// <summary>One prefab connector polygon (parking lot, junction, yard) and its origin flags.</summary>
+public sealed class RoadPrefab {
+    public Vector2[] Points = Array.Empty<Vector2>();
+    public uint Flag;
 }
 
 /// <summary>
@@ -21,7 +32,7 @@ public sealed class RoadMapData {
     public const float DefaultMarginMeters = 450f;
 
     public IReadOnlyList<RoadPolyline> Roads { get; private init; } = Array.Empty<RoadPolyline>();
-    public IReadOnlyList<Vector2[]> Prefabs { get; private init; } = Array.Empty<Vector2[]>();
+    public IReadOnlyList<RoadPrefab> Prefabs { get; private init; } = Array.Empty<RoadPrefab>();
     public Rect2 WorldBounds { get; private init; }
     public int RoadCount => Roads.Count;
     public int PrefabCount => Prefabs.Count;
@@ -52,7 +63,7 @@ public sealed class RoadMapData {
         maxZ += margin;
 
         var roads = new List<RoadPolyline>();
-        var prefabs = new List<Vector2[]>();
+        var prefabs = new List<RoadPrefab>();
         for (uint i = 0; i < map.originCount; i++) {
             switch (map.origins[i]) {
                 case MbdFile.Road road: {
@@ -93,7 +104,13 @@ public sealed class RoadMapData {
                     } catch (Exception) {
                         // keep the default width
                     }
-                    roads.Add(new RoadPolyline { Points = points.ToArray(), WidthMeters = width });
+                    roads.Add(new RoadPolyline {
+                        Points = points.ToArray(),
+                        WidthMeters = width,
+                        Flag = road.flag,
+                        HasPavement = !GameFlags.GetFlag(road.flag, (uint)MbdFile.Road.Flag.Terrain) &&
+                            !string.IsNullOrEmpty(RoadDefLoader.GetRoadMaterialPath(road.matNum)),
+                    });
                     break;
                 }
                 case MbdFile.Prefab prefab: {
@@ -111,7 +128,10 @@ public sealed class RoadMapData {
                         }
                     }
                     if (inside && points.Count >= 3) {
-                        prefabs.Add(points.ToArray());
+                        prefabs.Add(new RoadPrefab {
+                            Points = points.ToArray(),
+                            Flag = prefab.flag,
+                        });
                     }
                     break;
                 }
@@ -125,3 +145,5 @@ public sealed class RoadMapData {
         };
     }
 }
+
+

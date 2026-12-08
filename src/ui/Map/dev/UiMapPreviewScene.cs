@@ -126,7 +126,7 @@ public partial class UiMapPreviewScene : Control {
     // ---------------------------------------------------------------- synthetic data
 
     /// <summary>
-    /// Five stops on a bent north-east line. The shape is deliberately not square so the "north-up"
+    /// Five stops on a bent north-east line. The shape is deliberately not square so the "south-up"
     /// and "east-right" tests are unambiguous: stop 0 is the south-west corner, stop 4 the far
     /// north-east one.
     /// </summary>
@@ -250,7 +250,7 @@ public partial class UiMapPreviewScene : Control {
               Near(projection.Bounds.Size.Y, projection.WorldBounds.Size.Y * projection.Scale),
             "projection keeps an equal aspect ratio (uniform scale)");
 
-        // North-up: the north-most stop (max Z) must have the smallest screen Y.
+        // South-up: the north-most stop (max Z) must have the largest screen Y (original map art).
         int north = 0, south = 0, east = 0, west = 0;
         for (int i = 1; i < route.Stops.Length; i++) {
             if (route.Stops[i].Position.z > route.Stops[north].Position.z) north = i;
@@ -258,12 +258,12 @@ public partial class UiMapPreviewScene : Control {
             if (route.Stops[i].Position.x > route.Stops[east].Position.x) east = i;
             if (route.Stops[i].Position.x < route.Stops[west].Position.x) west = i;
         }
-        Check(projection.ProjectedPoints[north].Y < projection.ProjectedPoints[south].Y,
-            "north-up: larger world Z projects to a smaller screen Y");
+        Check(projection.ProjectedPoints[north].Y > projection.ProjectedPoints[south].Y,
+            "south-up: larger world Z projects to a larger screen Y");
         Check(projection.ProjectedPoints[east].X > projection.ProjectedPoints[west].X,
             "east-right: larger world X projects to a larger screen X");
-        Check(RouteMapProjection.HeadingToScreenDirection(0f).DistanceTo(new Vector2(0f, -1f)) < 0.001f,
-            "heading 0° (+Z) points up on screen");
+        Check(RouteMapProjection.HeadingToScreenDirection(0f).DistanceTo(new Vector2(0f, 1f)) < 0.001f,
+            "heading 0° (+Z) points down on screen");
         Check(RouteMapProjection.HeadingToScreenDirection(90f).DistanceTo(new Vector2(1f, 0f)) < 0.001f,
             "heading 90° (+X) points right on screen");
 
@@ -305,8 +305,8 @@ public partial class UiMapPreviewScene : Control {
 
         Check(overlay.VehicleMarker is Vector2 marker && overlay.Projection?.ContainsScreenPoint(marker) == true,
             "vehicle marker is projected inside the route bounds");
-        Check(overlay.VehicleDirection is Vector2 up && up.DistanceTo(new Vector2(0f, -1f)) < 0.01f,
-            "vehicle heading 0° points up on the map");
+        Check(overlay.VehicleDirection is Vector2 down && down.DistanceTo(new Vector2(0f, 1f)) < 0.01f,
+            "vehicle heading 0° points down on the south-up map");
 
         if (_vehicle != null) {
             _vehicle.Rotation = new Vector3(0f, Mathf.Pi * 0.5f, 0f);

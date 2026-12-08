@@ -52,6 +52,8 @@ public partial class UiOptionsPreviewScene : Control {
 
     /// <inheritdoc />
     public override void _Ready() {
+        // Classic is the shipped default; this preview always shows the modern options screen.
+        System.Environment.SetEnvironmentVariable(BusDriver.UI.UiStyle.Env, BusDriver.UI.UiStyle.Modern);
         ProcessMode = ProcessModeEnum.Always;
         SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
         MouseFilter = MouseFilterEnum.Ignore;

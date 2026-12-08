@@ -52,6 +52,9 @@ public static class ConsoleCvarDefaults {
         new("g_reflection", ConsoleCvarType.Int, "0", S),
         new("g_mph", ConsoleCvarType.Int, "1", S),
         new("g_show_map", ConsoleCvarType.Int, "0", S),
+        // Classic backend's original bottom-left navigation map defaults on; the modern
+        // full-screen route map keeps its own g_show_map default off.
+        new("g_show_map_classic", ConsoleCvarType.Int, "1", S),
         // Port-only UI preferences (not part of the original 60): startup intro playback and the
         // original loading screen's "press any key" wait. Defaults match the source game.
         new("g_intro", ConsoleCvarType.Int, "1", S),
@@ -72,7 +75,9 @@ public static class ConsoleCvarDefaults {
         new("g_touch_opacity", ConsoleCvarType.Float, "0.7", S),
         new("g_touch_scale", ConsoleCvarType.Float, "1.0", S),
         new("g_touch_haptics", ConsoleCvarType.Int, "1", S),
-    new("g_ui_style", ConsoleCvarType.String, "modern", S),
+        // Original SII front end ships by default; the modern backend is opt-in through
+        // ui.local.cfg (style=modern), BUSDRIVER_UI_STYLE or this cvar.
+        new("g_ui_style", ConsoleCvarType.String, "classic", S),
         new("g_colbox", ConsoleCvarType.Int, "0", S),
         new("g_texture_usage_stats", ConsoleCvarType.Int, "0", S),
         new("g_fps", ConsoleCvarType.Int, "0", S),

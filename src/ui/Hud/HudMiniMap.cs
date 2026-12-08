@@ -9,7 +9,7 @@ using Godot;
 namespace BusDriver.UI.Hud;
 
 /// <summary>
-/// Small north-up route map used inside the corner route advisor. It draws the route polyline,
+/// Small south-up route map used inside the corner route advisor. It draws the route polyline,
 /// stop dots, the next-stop ring and the player arrow. Road geometry from the MBD map is layered in
 /// by <see cref="RoadMapLayer"/> when a map is assigned; without one it falls back to the stop line.
 /// </summary>
@@ -100,11 +100,11 @@ public partial class HudMiniMap : Control {
         if (vehicle != null) {
             Vector2 marker = projection.Project(vehicle.GlobalPosition);
             Vector3 forward = vehicle.GlobalTransform.Basis.Z;
-            var dir = new Vector2(forward.X, -forward.Z);
+            var dir = new Vector2(forward.X, forward.Z);
             if (dir.LengthSquared() > 0.0001f) {
                 dir = dir.Normalized();
             } else {
-                dir = new Vector2(0, -1);
+                dir = new Vector2(0, 1);
             }
             Vector2 tip = marker + dir * 10 * s;
             Vector2 back = marker - dir * 6 * s;
@@ -113,7 +113,7 @@ public partial class HudMiniMap : Control {
             DrawPolyline(new[] { tip, back + side, back - side, tip }, new Color("080a0d"), 1.2f * s, true);
         }
 
-        DrawTextCentered("N", new Vector2(14 * s, 14 * s), 8, new Color("8f979f"));
+        DrawTextCentered("S", new Vector2(14 * s, 14 * s), 8, new Color("8f979f"));
         DrawText($"M {UiL10n.Tr("ui_hud_map_short", "map")}", new Vector2(9 * s, Size.Y - 8 * s),
             8, new Color("687078"));
     }
@@ -124,13 +124,13 @@ public partial class HudMiniMap : Control {
             return false;
         }
 
-        foreach (Vector2[] prefab in roads.Prefabs) {
-            if (prefab.Length < 3) {
+        foreach (RoadPrefab prefab in roads.Prefabs) {
+            if (prefab.Points.Length < 3) {
                 continue;
             }
-            var pts = new Vector2[prefab.Length];
-            for (int i = 0; i < prefab.Length; i++) {
-                pts[i] = projection.Project(new Vector3(prefab[i].X, 0, prefab[i].Y));
+            var pts = new Vector2[prefab.Points.Length];
+            for (int i = 0; i < prefab.Points.Length; i++) {
+                pts[i] = projection.Project(new Vector3(prefab.Points[i].X, 0, prefab.Points[i].Y));
             }
             DrawColoredPolygon(pts, new Color("2b3239"));
         }

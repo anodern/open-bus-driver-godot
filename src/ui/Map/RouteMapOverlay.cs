@@ -17,7 +17,7 @@ namespace BusDriver.UI.Map;
 /// (straight stop-to-stop segments — the M3 approximation of the original road-geometry line), one
 /// dot + number per <see cref="RouteStopDefinition"/>, a larger gold highlight for the next stop
 /// (<see cref="RouteSession.NextStopIndex"/>), a heading arrow for the player vehicle, the title and a
-/// legend. The map uses <see cref="RouteMapProjection"/>: north-up (world +Z = screen up), uniform
+/// legend. The map uses <see cref="RouteMapProjection"/>: south-up (world +Z = screen down), uniform
 /// scale, no distortion.</para>
 ///
 /// <para><b>Visibility.</b> Mirrors the original <c>g_show_map</c> cvar (M3 parity: the original
@@ -67,6 +67,7 @@ public partial class RouteMapOverlay : CanvasLayer {
     MapCanvas _canvas = null!;
     ConsoleCvarStore? _store;
     bool _cvarSubscribed;
+    IDisposable? _backToken;
 
     RouteDriveController? _controller;
     RoadMapData? _roads;
@@ -205,10 +206,28 @@ public partial class RouteMapOverlay : CanvasLayer {
 
         TrySubscribeCvar();
         SyncFromCvar();
+        _backToken = UiBackRouter.Register(this, 30, HandleBackRequest);
+    }
+
+    /// <summary>System back closes the route map before the pause menu opens.</summary>
+    bool HandleBackRequest() {
+        if (!WantsVisible) {
+            return false;
+        }
+        ToggleVisible();
+        return true;
+    }
+
+    public override void _Notification(int what) {
+        if (what == UiBackRouter.GoBackNotification) {
+            UiBackRouter.Dispatch();
+        }
     }
 
     /// <inheritdoc />
     public override void _ExitTree() {
+        _backToken?.Dispose();
+        _backToken = null;
         if (_cvarSubscribed && _store != null) {
             _store.Changed -= OnCvarChanged;
         }
@@ -445,7 +464,7 @@ public partial class RouteMapOverlay : CanvasLayer {
         _vehicleMarker = _projection.Project(vehicle.GlobalPosition);
         // VehicleController local frame: +Z forward (AGENTS.md). Project that axis to screen space.
         Vector3 forward = vehicle.GlobalTransform.Basis.Z;
-        var direction = new Vector2(forward.X, -forward.Z);
+        var direction = new Vector2(forward.X, forward.Z);
         _vehicleDirection = direction.LengthSquared() > 0.000001f ? direction.Normalized() : new Vector2(0f, -1f);
     }
 

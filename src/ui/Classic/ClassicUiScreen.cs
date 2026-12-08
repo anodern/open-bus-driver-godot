@@ -40,13 +40,28 @@ namespace BusDriver.UI.Classic {
             _canvas = new ClassicWindowCanvas {
                 Name = "ClassicCanvas",
                 Assets = _assets,
-                Background = new Color(0.07f, 0.08f, 0.10f, 1f),
+                // Original behaviour: the menu window has no full-screen fill, the live 3D menu
+                // scene shows through. Without the background layer keep the opaque fallback.
+                Background = UiRoot.Instance?.MenuBackground != null
+                    ? new Color(0f, 0f, 0f, 0f)
+                    : new Color(0.07f, 0.08f, 0.10f, 1f),
                 MouseFilter = MouseFilterEnum.Ignore,
             };
             _canvas.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
             AddChild(_canvas);
             _canvas.SetCommands(_host.BuildCommands());
+            SetProcess(true);
             GD.Print($"[classic-ui] classic menu screen ready (screen={_host.ScreenName})");
+        }
+
+        public override void _Process(double delta) {
+            if (_host == null || _canvas == null) {
+                return;
+            }
+
+            if (_host.Tick((float)delta)) {
+                _canvas.SetCommands(_host.BuildCommands());
+            }
         }
 
         public override void OnShow() {

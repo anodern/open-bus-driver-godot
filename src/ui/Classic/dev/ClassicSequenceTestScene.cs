@@ -203,7 +203,10 @@ namespace BusDriver.UI.Classic {
                 }
 
                 CheckDrawCommandTransforms();
+                CheckUiStyleLocalConfig();
                 CheckMissionSelectCoordinates();
+                CheckMissionSelectSlide();
+                CheckMissionMapOrientation();
                 CheckIntroSequence();
                 CheckLoadingSequence();
                 await CheckUiRootIntegrationAsync();
@@ -230,8 +233,19 @@ namespace BusDriver.UI.Classic {
                                              Math.Abs(moved.Rect.Height - 40f) < 0.01f);
         }
 
-        // ---------------------------------------------------------------- mission select audit
+        // ---------------------------------------------------------------- ui style
 
+        /// <summary>Classic is the default; the modern backend is a local-file/env opt-in.</summary>
+        void CheckUiStyleLocalConfig() {
+            Check("ui.local.cfg accepts style=modern",
+                UiStyle.ParseStyle(new[] { "style=modern" }) == UiStyle.Modern);
+            Check("ui.local.cfg accepts ui=classic",
+                UiStyle.ParseStyle(new[] { "# comment", "ui=classic" }) == UiStyle.Classic);
+            Check("ui.local.cfg accepts a bare modern line",
+                UiStyle.ParseStyle(new[] { "\"modern\"" }) == UiStyle.Modern);
+        }
+
+        // ---------------------------------------------------------------- mission select audit
         /// <summary>
         /// The mission-selection page renders its panels at the authored <c>coords_*</c> and does not
         /// use runtime offsets today, so it cannot show the intro's double-offset bug. This check
@@ -265,6 +279,148 @@ namespace BusDriver.UI.Classic {
             }
 
             Check("mission select panels were audited", audited >= 3, audited.ToString());
+        }
+
+        // ---------------------------------------------------------------- mission select slide
+
+        /// <summary>
+        /// Drives the original enter/exit slide deterministically (the host ticks it once per frame in
+        /// the real screen): panels start off their authored positions and return to them, and the
+        /// deferred start/back action fires only after the 0.35 s exit.
+        /// </summary>
+        void CheckMissionSelectSlide() {
+            if (!GamePaths.Vfs.Exists(ClassicUiScreens.MissionSelection)) {
+                return;
+            }
+
+            if (!ClassicSequenceSupport.TryCreateContext(out ClassicUiTemplateSet templates,
+                    out ClassicUiTokens tokens, out ClassicUiAssets assets)) {
+                Check("mission select slide context", false);
+                return;
+            }
+
+            var view = new ClassicMissionSelectView(templates, tokens, assets);
+            view.Refresh();
+            Check("mission select enter transition starts", view.IsPanelAnimating);
+            Check("mission column enters from the bottom",
+                Math.Abs(PanelOffsetOf(view, 10, true) - 378f) < 1f,
+                PanelOffsetOf(view, 10, true).ToString("0.#"));
+            Check("mission details enter from the left",
+                Math.Abs(PanelOffsetOf(view, 30, false) + 400f) < 1f,
+                PanelOffsetOf(view, 30, false).ToString("0.#"));
+            Check("mission map enters with the details",
+                Math.Abs(PanelOffsetOf(view, 35, false) + 400f) < 1f,
+                PanelOffsetOf(view, 35, false).ToString("0.#"));
+
+            view.Tick(0.2f);
+            Check("enter transition is mid-flight after 0.2 s",
+                PanelOffsetOf(view, 10, true) is > 1f and < 378f,
+                PanelOffsetOf(view, 10, true).ToString("0.#"));
+
+            view.Tick(0.2f);
+            Check("enter transition settles on the authored positions",
+                !view.IsPanelAnimating &&
+                Math.Abs(PanelOffsetOf(view, 10, true)) < 0.5f &&
+                Math.Abs(PanelOffsetOf(view, 30, false)) < 0.5f &&
+                Math.Abs(PanelOffsetOf(view, 35, false)) < 0.5f,
+                $"{PanelOffsetOf(view, 10, true):0.#}/{PanelOffsetOf(view, 30, false):0.#}/{PanelOffsetOf(view, 35, false):0.#}");
+
+            int completed = 0;
+            int chosen = 0;
+            view.ExitAnimationCompleted += reason => completed = reason;
+            view.MissionChosen += _ => chosen++;
+            view.PlayExitAnimation(2);
+            Check("exit transition starts", view.IsPanelAnimating);
+            view.Tick(0.4f);
+            Check("exit transition defers the mission start until it ends",
+                !view.IsPanelAnimating && chosen == 1 && completed == 2,
+                $"chosen={chosen} completed={completed}");
+            Check("mission column exits downward",
+                Math.Abs(PanelOffsetOf(view, 10, true) - 378f) < 1.5f,
+                PanelOffsetOf(view, 10, true).ToString("0.#"));
+            Check("mission details exit to the left",
+                Math.Abs(PanelOffsetOf(view, 30, false) + 400f) < 1.5f,
+                PanelOffsetOf(view, 30, false).ToString("0.#"));
+
+            int backs = 0;
+            view.BackRequested += () => backs++;
+            view.PlayEnterAnimation();
+            view.Tick(1.6f);
+            view.PlayExitAnimation(1);
+            view.Tick(0.4f);
+            Check("back slide returns through BackRequested",
+                backs == 1 && completed == 1, $"backs={backs} completed={completed}");
+        }
+
+        static float PanelOffsetOf(ClassicMissionSelectView view, int id, bool vertical) {
+            ClassicUiEntity? entity = ClassicSequenceSupport.FindById(view.Document, id);
+            if (entity == null || !view.WindowView.TryGetAnimation(entity, out var animation)) {
+                return float.NaN;
+            }
+
+            return vertical ? animation.OffsetY : animation.OffsetX;
+        }
+
+        // ---------------------------------------------------------------- mission map orientation
+
+        /// <summary>
+        /// Full-height mission crops must not emit the PML `top=1 bottom=0` mirror sentinel. Before
+        /// this check, long1..long6/schoolbus4 (1024 overlay, offset 0) drew the base map upside-down
+        /// while the overlay markers stayed upright, so the mission page looked mirrored.
+        /// </summary>
+        void CheckMissionMapOrientation() {
+            if (!GamePaths.Vfs.Exists(ClassicUiScreens.MissionSelection)) {
+                return;
+            }
+
+            if (!ClassicSequenceSupport.TryCreateContext(out ClassicUiTemplateSet templates,
+                    out ClassicUiTokens tokens, out ClassicUiAssets assets)) {
+                Check("mission map orientation context", false);
+                return;
+            }
+
+            bool previous = ClassicMissionSelectView.PanelAnimationEnabled;
+            ClassicMissionSelectView.PanelAnimationEnabled = false;
+            try {
+                var view = new ClassicMissionSelectView(templates, tokens, assets);
+                view.Refresh();
+                Check("long1 mission can be selected", view.SelectMission("long1"));
+                Check("long1 full-map crop is not mirror-flipped", MissionMapFlip(view) == false,
+                    MissionMapFlip(view)?.ToString() ?? "no map command");
+                Check("long1 full-map crop keeps the whole texture", MissionMapIsFullHeight(view, assets));
+                view.SelectMission("factory1");
+                Check("cropped mission map is not mirror-flipped", MissionMapFlip(view) == false,
+                    MissionMapFlip(view)?.ToString() ?? "no map command");
+            } finally {
+                ClassicMissionSelectView.PanelAnimationEnabled = previous;
+            }
+        }
+
+        static bool? MissionMapFlip(ClassicMissionSelectView view) {
+            foreach (ClassicDrawCommand command in view.BuildCommands()) {
+                if (command.Kind == ClassicDrawKind.Image &&
+                    command.TexturePath.EndsWith("/mission/map.mat", StringComparison.Ordinal)) {
+                    return command.FlipY;
+                }
+            }
+
+            return null;
+        }
+
+        static bool MissionMapIsFullHeight(ClassicMissionSelectView view, ClassicUiAssets assets) {
+            if (!assets.TryGetSize("/material/ui/mission/map.mat", out _, out int textureHeight)) {
+                return false;
+            }
+
+            foreach (ClassicDrawCommand command in view.BuildCommands()) {
+                if (command.Kind == ClassicDrawKind.Image &&
+                    command.TexturePath.EndsWith("/mission/map.mat", StringComparison.Ordinal)) {
+                    return Math.Abs(command.Source.Top) < 0.5f &&
+                           Math.Abs(command.Source.Height - textureHeight) < 1f;
+                }
+            }
+
+            return false;
         }
 
         // ---------------------------------------------------------------- intro

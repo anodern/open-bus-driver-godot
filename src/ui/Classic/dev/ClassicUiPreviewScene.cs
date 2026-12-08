@@ -5,6 +5,7 @@ using System.Linq;
 using BusDriver.Core;
 using BusDriver.Core.Game;
 using BusDriver.Core.Ui.Classic;
+using BusDriver.Core.Vehicle.Powertrain;
 using BusDriver.Game;
 using BusDriver.UI.Hud;
 using Godot;
@@ -29,6 +30,8 @@ namespace BusDriver.UI.Classic {
     /// <item><c>BUSDRIVER_CLASSIC_WIDTH</c>/<c>_HEIGHT</c> — window size, default 1024×768.</item>
     /// <item><c>BUSDRIVER_CLASSIC_SHOW_CREDITS=1</c> — open the About/Credits modal before capture.</item>
     /// <item><c>BUSDRIVER_CLASSIC_FOCUS=play|options|quit|about</c> — initial main-menu focus.</item>
+    /// <item><c>BUSDRIVER_CLASSIC_HUD_EVENT=1</c> — when the HUD screen is active, feed a synthetic
+    /// collision event so the LED penalty popup and scrolling description are captured.</item>
     /// </list>
     /// </summary>
     public partial class ClassicUiPreviewScene : Control {
@@ -39,6 +42,7 @@ namespace BusDriver.UI.Classic {
         List<ClassicDrawCommand> _commands = new();
         string _lastHostAction = string.Empty;
         string _renderLocale = string.Empty;
+        GameHudSnapshot? _animatedHud;
         bool _captureQueued;
         bool _mouseLeftDown;
         int _frames;
@@ -47,6 +51,9 @@ namespace BusDriver.UI.Classic {
             SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
             MouseFilter = MouseFilterEnum.Ignore;
             ProcessMode = ProcessModeEnum.Always;
+            // The structural self-test drives many synchronous menu transitions; keep its old
+            // instant behaviour. Windowed captures may show the real enter/exit slide (ticks below).
+            ClassicMissionSelectView.PanelAnimationEnabled = !ReadBoolEnv("BUSDRIVER_CLASSIC_SELFTEST");
 
             int width = ReadIntEnv("BUSDRIVER_CLASSIC_WIDTH", ClassicWindowCanvas.CanvasWidth);
             int height = ReadIntEnv("BUSDRIVER_CLASSIC_HEIGHT", ClassicWindowCanvas.CanvasHeight);
@@ -71,6 +78,10 @@ namespace BusDriver.UI.Classic {
                 _assets = new ClassicUiAssets();
                 _host = new ClassicScreenHost(templates, _tokens, _assets);
                 ApplyScreenEnvironment(_host);
+                if (ReadBoolEnv("BUSDRIVER_CLASSIC_HUD_MAP") && _host.Hud != null) {
+                    _host.Hud.SetShowMap(true);
+                }
+
                 _commands = _host.BuildCommands();
             } catch (Exception e) {
                 Console.WriteLine($"ClassicUiPreview: FAIL loading classic screens: {e}");
@@ -88,6 +99,8 @@ namespace BusDriver.UI.Classic {
                 Name = "ClassicWindowCanvas",
                 Assets = _assets,
                 Background = new Color(0.07f, 0.08f, 0.10f, 1f),
+                MiniMapPainter = _host.Hud?.MiniMap,
+                ScrollTextPainter = _host.Hud?.ScrollPainter,
             };
             _canvas.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
             _canvas.MouseFilter = MouseFilterEnum.Ignore;
@@ -147,6 +160,26 @@ namespace BusDriver.UI.Classic {
 
         public override void _Process(double delta) {
             _frames++;
+            if (_canvas != null && _host != null) {
+                bool hudMode = _host.Mode == ClassicScreenMode.Hud;
+                _canvas.MiniMapPainter = hudMode ? _host.Hud?.MiniMap : null;
+                _canvas.ScrollTextPainter = hudMode ? _host.Hud?.ScrollPainter : null;
+            }
+
+            if (_host != null && _host.Tick((float)delta)) {
+                _commands = _host.BuildCommands();
+                _canvas?.SetCommands(_commands);
+            }
+
+            if (_animatedHud is { } animated && _host != null) {
+                GameHudSnapshot next = animated;
+                next.ElapsedSeconds += (float)delta;
+                _animatedHud = next;
+                _host.ShowHud(next);
+                _commands = _host.BuildCommands();
+                _canvas?.SetCommands(_commands);
+            }
+
             if (!_captureQueued || _frames < ReadIntEnv("BUSDRIVER_CLASSIC_CAPTURE_FRAMES", 10)) {
                 return;
             }
@@ -162,10 +195,37 @@ namespace BusDriver.UI.Classic {
             switch (screen) {
                 case "missions":
                 case "mission_select":
+                    string captureMission = SysEnv.GetEnvironmentVariable("BUSDRIVER_CLASSIC_MISSION") ?? string.Empty;
+                    if (captureMission.Trim().Length > 0) {
+                        // Jumping straight to a specific mission needs the tier switch to be instant.
+                        ClassicMissionSelectView.PanelAnimationEnabled = false;
+                    }
+
                     host.ShowMissionSelect();
+                    if (captureMission.Trim().Length > 0) {
+                        host.MissionSelect?.SelectMission(captureMission.Trim());
+                    }
                     break;
                 case "hud":
                     host.ShowHud(SampleHudSnapshot());
+                    string eventKind = SysEnv.GetEnvironmentVariable("BUSDRIVER_CLASSIC_HUD_EVENT") ?? string.Empty;
+                    if (eventKind.Length > 0) {
+                        bool bonus = string.Equals(eventKind, "bonus", StringComparison.OrdinalIgnoreCase);
+                        GameHudSnapshot eventSnapshot = SampleHudSnapshot();
+                        eventSnapshot.ElapsedSeconds = 63f;
+                        eventSnapshot.Message = string.Empty;
+                        eventSnapshot.ScoreLog = new[] {
+                            new ScoreLogEntry {
+                                Event = bonus ? ScoreEvent.StopArrived : ScoreEvent.Collision,
+                                Points = bonus ? 100 : -100,
+                                Accepted = true,
+                                ElapsedSeconds = 63f,
+                            },
+                        };
+                        eventSnapshot.ScoreLogCount = eventSnapshot.ScoreLog.Count;
+                        _animatedHud = eventSnapshot;
+                        host.ShowHud(eventSnapshot);
+                    }
                     break;
                 case "clock":
                     host.ShowClock(DateTime.Now.ToString("HH:mm"));
@@ -235,7 +295,13 @@ namespace BusDriver.UI.Classic {
             PassengerCapacity = 30,
             PassengersTransported = 3,
             DisplayedScorePercent = 25,
+            ScorePoints = 1234,
+            TotalScore = 56789,
             SpeedMs = 8.33f,
+            EngineRpm = 1850f,
+            Gear = 5,
+            GearLabel = "5",
+            BrakeFraction = 0.25f,
             Message = "Stop in the marked zone",
         };
 
@@ -517,7 +583,7 @@ namespace BusDriver.UI.Classic {
                 Check(missionFocusTint, "focused mission card uses the selection-colour background");
                 List<ClassicControl> missionCards = mission.Controls
                     .Where(control => control.Id > 1000).ToList();
-                Check(missionCards.Count == 5, "mission column keeps five card rows");
+                Check(missionCards.Count == 6, "mission column keeps six card rows");
                 Check(missionCards.All(control => control.LookTemplateOverride.Length > 0),
                     "mission cards select a played-state look");
                 Check(missionDraw.All(command =>
@@ -606,11 +672,24 @@ namespace BusDriver.UI.Classic {
                 for (int tier = 0; tier < mission.TierCountValue; tier++) {
                     mission.SelectTier(tier, focusFirst: true);
                     int cardCount = mission.Controls.Count(control => control.Id > 1000);
-                    Check(cardCount == 5, $"tier {tier} keeps five mission rows");
+                    Check(cardCount == 6, $"tier {tier} keeps six mission rows");
                     Check(mission.Controls.Where(control => control.Id > 1000)
                         .All(control => control.Area.Width >= 80f && control.Area.Width <= 110f),
                         $"tier {tier} keeps authored card widths");
                 }
+
+                mission.SelectTier(2, focusFirst: true);
+                mission.SelectTier(1, focusFirst: true);
+                mission.Tick(0.4f);
+                float settledTop = mission.Controls.First(control => control.Id == 1101).Area.Top;
+                mission.SelectTier(2, focusFirst: true);
+                mission.SelectTier(1, focusFirst: true);
+                mission.Tick(0.1f);
+                float slidingTop = mission.Controls.First(control => control.Id == 1101).Area.Top;
+                Check(slidingTop < settledTop - 10f, "mission column slides in from the bottom");
+                mission.Tick(0.4f);
+                Check(Math.Abs(mission.Controls.First(control => control.Id == 1101).Area.Top - settledTop) < 1f,
+                    "mission column settles at its authored y");
 
                 mission.SelectTier(tierBefore, focusFirst: true);
                 englishHost.HandleKey(Key.Pagedown, false);
@@ -630,6 +709,15 @@ namespace BusDriver.UI.Classic {
                 SysEnv.SetEnvironmentVariable(MissionResultStore.SaveDirectoryEnv,
                     previousSaveDirectory);
 
+                // Electrified vehicles have no diesel gearbox: the classic gear slot must mirror the
+                // driver's D/N/R selector instead of reporting a permanent N.
+                Check(GameHudView.ResolveGear(null, true, DriveSelector.Drive) == (1, "D") &&
+                      GameHudView.ResolveGear(null, true, DriveSelector.Reverse) == (-1, "R") &&
+                      GameHudView.ResolveGear(null, true, DriveSelector.Neutral) == (0, "N"),
+                    "electrified gear slot follows the D/N/R selector");
+                Check(GameHudView.ResolveGear(null, false, DriveSelector.Drive) == (0, "N"),
+                    "a vehicle without a powertrain keeps the neutral gear slot");
+
                 englishHost.ShowHud(SampleHudSnapshot());
                 Check(englishHost.Mode == ClassicScreenMode.Hud, "classic HUD screen entered");
                 Check(Build(englishHost) > 100, "classic HUD draws");
@@ -639,6 +727,151 @@ namespace BusDriver.UI.Classic {
                 englishHost.ShowHud(faster);
                 Check(englishHost.Hud?.TextFor("Speed10") == "5", "HUD speed updates when the snapshot changes");
                 Check(englishHost.Hud?.TextFor("NumSit") == "7", "HUD passenger count follows the snapshot");
+                Check(englishHost.Hud?.TextForId(2150) == "0", "driver face starts grey");
+
+                // Top-left points / top-right total score use the original barrel slots.
+                var hud = englishHost.Hud!;
+                Check(hud.TextForId(2130) == "0" && hud.TextForId(2120) == "0" &&
+                      hud.TextForId(2110) == "0" && hud.TextForId(2100) == "0",
+                    "HUD points barrel starts at zero");
+                Check(hud.TextForId(2240) == "5" && hud.TextForId(2230) == "6" &&
+                      hud.TextForId(2220) == "7" && hud.TextForId(2210) == "8" &&
+                      hud.TextForId(2200) == "9", "HUD total-score barrel follows the snapshot");
+                Check(hud.TextForId(250) == "5", "HUD gear slot follows the engaged gear");
+
+                List<ClassicDrawCommand> hudCommands = englishHost.BuildCommands();
+                ClassicDrawCommand? rpmNeedle = hudCommands.FirstOrDefault(command =>
+                    command.Kind == ClassicDrawKind.Image &&
+                    command.TexturePath.EndsWith("/hud/arrow.mat", StringComparison.OrdinalIgnoreCase) &&
+                    Math.Abs(command.AngleDegrees) > 0.01f);
+                Check(rpmNeedle.HasValue && Math.Abs(rpmNeedle.Value.AngleDegrees - (-3.075f)) < 0.5f,
+                    "HUD tachometer needle angle follows engine RPM");
+                Check(rpmNeedle is { } rpmNeedleCommand &&
+                      Math.Abs(rpmNeedleCommand.PivotX - 960f) < 0.1f &&
+                      Math.Abs(rpmNeedleCommand.PivotY - 756f) < 0.1f &&
+                      rpmNeedleCommand.Rect.Width < 12f && rpmNeedleCommand.Rect.Height <= 34f &&
+                      rpmNeedleCommand.Clip is { } rpmClip &&
+                      Math.Abs(rpmClip.Left - 900f) < 0.1f && Math.Abs(rpmClip.Top - 696f) < 0.1f &&
+                      Math.Abs(rpmClip.Width - 120f) < 0.1f && Math.Abs(rpmClip.Height - 64f) < 0.1f,
+                    "HUD tachometer needle sits inside the dial and clips to its face");
+                ClassicDrawCommand? brakeNeedle = hudCommands.FirstOrDefault(command =>
+                    command.Kind == ClassicDrawKind.Image &&
+                    command.TexturePath.EndsWith("/hud/arrow.mat", StringComparison.OrdinalIgnoreCase) &&
+                    Math.Abs(command.AngleDegrees) < 0.01f);
+                Check(brakeNeedle.HasValue && Math.Abs(brakeNeedle.Value.Rect.Left - 804f) < 1f,
+                    "HUD brake needle follows service-brake application");
+                Check(brakeNeedle is { } brakeNeedleCommand && brakeNeedleCommand.Clip is { } brakeClip &&
+                      Math.Abs(brakeClip.Top - 704f) < 0.1f &&
+                      Math.Abs(brakeClip.Bottom - 752f) < 0.1f,
+                    $"HUD brake needle clips to the brake panel " +
+                    (brakeNeedle is { } dbg && dbg.Clip is { } dc
+                        ? $"({dc.Left:0.#},{dc.Top:0.#},{dc.Width:0.#},{dc.Height:0.#})"
+                        : "(no clip)"));
+                // LED message strip: authored light background/grid/frame plus the original
+                // penalty popup (txt.16) and scrolling description (scroll.sii portal).
+                var eventSnapshot = SampleHudSnapshot();
+                eventSnapshot.ElapsedSeconds = 63f;
+                eventSnapshot.Message = string.Empty;
+                eventSnapshot.ScoreLog = new[] {
+                    new ScoreLogEntry {
+                        Event = ScoreEvent.Collision,
+                        Points = -100,
+                        Accepted = true,
+                        ElapsedSeconds = 63f,
+                    },
+                };
+                eventSnapshot.ScoreLogCount = eventSnapshot.ScoreLog.Count;
+                englishHost.ShowHud(eventSnapshot);
+                Check(englishHost.Hud?.TextFor("ScaledMessage") == "1|FFFFFFFF|PENALTY -100",
+                    "penalty popup starts at scale 1");
+                Check(englishHost.Hud?.TextForId(2150) == "2" &&
+                      englishHost.BuildCommands().Any(command =>
+                          command.TexturePath.EndsWith("/emo_ride2.mat",
+                              StringComparison.OrdinalIgnoreCase)),
+                    "penalty turns the driver face red");
+                Check(englishHost.Hud?.TextForId(2130) == "-" &&
+                      englishHost.Hud?.TextForId(2120) == "1" &&
+                      englishHost.Hud?.TextForId(2110) == "0" &&
+                      englishHost.Hud?.TextForId(2100) == "0",
+                    "penalty event fills the points barrel with -100");
+                Check(englishHost.Hud?.ScrollPainter.Text ==
+                      "OVERBRAKING - DISTRESSED PASSENGERS -100",
+                    "penalty event queues the original scrolling description");
+                float scrollStart = englishHost.Hud?.ScrollPainter.OffsetX ?? 0f;
+                List<ClassicDrawCommand> ledCommands = englishHost.BuildCommands();
+                Check(ledCommands.Any(command => command.Kind == ClassicDrawKind.ScrollText),
+                    "HUD emits the scroll.sii LED text layer");
+                Check(ledCommands.Any(command => command.Kind == ClassicDrawKind.Image &&
+                      command.TexturePath.EndsWith("/light_field.mat", StringComparison.OrdinalIgnoreCase) &&
+                      command.Rect.Left >= 210f && command.Rect.Right <= 812f &&
+                      command.Rect.Top <= 20f && command.Rect.Bottom <= 90f),
+                    "HUD slides the message LED background to the top of the screen");
+
+                var eventLater = eventSnapshot;
+                eventLater.ElapsedSeconds = 63.5f;
+                englishHost.ShowHud(eventLater);
+                Check((englishHost.Hud?.TextFor("ScaledMessage") ?? string.Empty).StartsWith("1.4|"),
+                    "penalty popup grows over its one-second lifetime");
+                Check((englishHost.Hud?.ScrollPainter.OffsetX ?? 0f) > scrollStart,
+                    "scrolling description advances");
+
+                var eventExpired = eventLater;
+                eventExpired.ElapsedSeconds = 64.2f;
+                englishHost.ShowHud(eventExpired);
+                Check(englishHost.Hud?.TextFor("ScaledMessage") == null,
+                    "penalty popup ends after one second");
+
+                var faceGrey = eventExpired;
+                faceGrey.ElapsedSeconds = 66.2f;
+                englishHost.ShowHud(faceGrey);
+                Check(englishHost.Hud?.TextForId(2150) == "0" &&
+                      englishHost.BuildCommands().Any(command =>
+                          command.TexturePath.EndsWith("/emo_ride0.mat",
+                              StringComparison.OrdinalIgnoreCase)),
+                    "driver face returns grey after three seconds");
+                Check(englishHost.Hud?.TextForId(2130) == "0" &&
+                      englishHost.Hud?.TextForId(2120) == "0" &&
+                      englishHost.Hud?.TextForId(2110) == "0" &&
+                      englishHost.Hud?.TextForId(2100) == "0",
+                    "points barrel returns to zero with the grey face");
+
+                var bonus = faceGrey;
+                bonus.ElapsedSeconds = 67f;
+                bonus.ScoreLog = new[] {
+                    eventSnapshot.ScoreLog[0],
+                    new ScoreLogEntry {
+                        Event = ScoreEvent.StopArrived,
+                        Points = 100,
+                        Accepted = true,
+                        ElapsedSeconds = 67f,
+                    },
+                };
+                bonus.ScoreLogCount = bonus.ScoreLog.Count;
+                englishHost.ShowHud(bonus);
+                Check(englishHost.Hud?.TextForId(2150) == "1" &&
+                      englishHost.BuildCommands().Any(command =>
+                          command.TexturePath.EndsWith("/emo_ride1.mat",
+                              StringComparison.OrdinalIgnoreCase)),
+                    "bonus turns the driver face green");
+                Check(englishHost.Hud?.TextForId(2130) == "0" &&
+                      englishHost.Hud?.TextForId(2120) == "1" &&
+                      englishHost.Hud?.TextForId(2110) == "0" &&
+                      englishHost.Hud?.TextForId(2100) == "0",
+                    "bonus event fills the points barrel with +100");
+
+                // Original bottom-left navigation map (g_show_map_classic). The authored map group adds the
+                // frame/light grid/labels and one live MiniMap layer; the distance readout is the
+                // three barrel digit slots 2020/2010/2000.
+                var hudView = englishHost.Hud!;
+                int hiddenMapCommands = Build(englishHost);
+                Check(hudView.SetShowMap(true), "HUD map group can be enabled");
+                int visibleMapCommands = Build(englishHost);
+                Check(visibleMapCommands > hiddenMapCommands + 40, "HUD map group adds the original frame and grid");
+                Check(englishHost.BuildCommands().Any(command => command.Kind == ClassicDrawKind.MiniMap),
+                    "HUD map group emits the live minimap layer");
+                Check(hudView.TextForId(2020) == "0" && hudView.TextForId(2010) == "1" &&
+                      hudView.TextForId(2000) == "2", "HUD map distance digits follow the snapshot");
+                Check(hudView.SetShowMap(false), "HUD map group can be hidden again");
 
                 englishHost.ShowResult(SampleDebriefing(), 2379, true, 1, SampleResultRows(), "anodern");
                 Check(englishHost.Mode == ClassicScreenMode.Result && Build(englishHost) > 80,

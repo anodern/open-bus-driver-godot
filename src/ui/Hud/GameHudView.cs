@@ -2,8 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using BusDriver.Core.Game;
+using BusDriver.Core.Vehicle.Powertrain;
 using BusDriver.Game;
 using BusDriver.UI.Map;
+using BusDriver.UI.Touch;
 using BusDriver.Vehicle;
 using Godot;
 
@@ -145,6 +147,7 @@ public partial class GameHudView : CanvasLayer {
     private Panel? _messageBackdrop;
     private Label? _messageLabel;
     private PanelContainer? _finishPanel;
+    private Control? _finishCenter;
     private Label? _finishTitle;
     private Label? _finishBody;
     private VBoxContainer? _namePrompt;
@@ -182,6 +185,7 @@ public partial class GameHudView : CanvasLayer {
     }
 
     public override void _Process(double delta) {
+        MobileKeyboardAvoidance.Apply(_finishCenter, _nameInput);
         if (Controller is not { } controller || controller.Session is null) {
             return;
         }
@@ -259,6 +263,10 @@ public partial class GameHudView : CanvasLayer {
         snapshot.BonusPoints = session.Score.BonusPoints;
         snapshot.PenaltyPoints = session.Score.PenaltyPoints;
         snapshot.FinalScore = session.Score.FinalScore;
+        snapshot.ScorePoints = session.Score.FinalScore;
+        snapshot.TotalScore = RunningTotalScore(session);
+        snapshot.ScoreLog = session.Score.Log;
+        snapshot.ScoreLogCount = session.Score.Log.Count;
 
         if (controller.Vehicle is { } vehicle) {
             snapshot.DoorsState = vehicle.Doors.State;
@@ -266,6 +274,18 @@ public partial class GameHudView : CanvasLayer {
             snapshot.DoorsInterlockDisabled = vehicle.Doors.InterlockDisabled;
             snapshot.HandbrakeEngaged = vehicle.Aids.ParkingBrakeEngaged;
             snapshot.SpeedMs = Mathf.Abs(vehicle.ForwardSpeed);
+
+            // Classic HUD gauges: the same authoritative step-end values the modern dashboard reads.
+            float rpm = vehicle.Powertrain?.EngineRpm ?? 0f;
+            if (rpm <= 0.01f && vehicle.Electric is { } electric) {
+                rpm = electric.MotorRpm;
+            }
+            snapshot.EngineRpm = rpm;
+            (snapshot.Gear, snapshot.GearLabel) = ResolveGear(
+                vehicle.Powertrain,
+                vehicle.Electric != null || vehicle.Hybrid != null,
+                vehicle.Selector);
+            snapshot.BrakeFraction = Mathf.Clamp(vehicle.Brakes?.Pressure ?? 0f, 0f, 1f);
         }
         snapshot.StoppedSpeedMs = controller.StoppedSpeedMs;
         snapshot.StopHoldSeconds = controller.StopHoldSeconds;
@@ -281,6 +301,7 @@ public partial class GameHudView : CanvasLayer {
             // The finish panel and the "Saved: … (score N)" line use the observed original
             // debriefing total, not the driving-only running score.
             snapshot.FinalScore = debriefing.TotalScore;
+            snapshot.TotalScore = debriefing.TotalScore;
             // M5: localized lines from the structured fields (legacy English Lines only when empty).
             string[] lines = DebriefingText.BuildLines(debriefing, controller.Route);
             snapshot.DebriefingLines = lines.Length > 0 ? lines : debriefing.Lines ?? Array.Empty<string>();
@@ -292,6 +313,42 @@ public partial class GameHudView : CanvasLayer {
         }
         return snapshot;
     }
+
+    /// <summary>
+    /// Running total score shown while the mission is still being driven: passengers already
+    /// transported plus the running driving points. The punctuality component only becomes part of
+    /// the visible total at the debriefing (the original HUD starts both counters at zero), and the
+    /// finished snapshot uses the debriefing total directly.
+    /// </summary>
+    private static int RunningTotalScore(RouteSession session) =>
+        session.PassengersTransported * RouteSession.PassengerPointsEach + session.Score.FinalScore;
+
+    /// <summary>
+    /// Resolves the gear slot shown next to the classic speed digits. A vehicle with a diesel
+    /// powertrain reports its engaged mechanical gear (N / R / 1..N). Battery-electric and
+    /// parallel-hybrid vehicles have no diesel gearbox, so they mirror the driver's D/N/R selector
+    /// (the same source the modern dashboard uses) instead of falling back to a permanent "N".
+    /// </summary>
+    internal static (int Gear, string Label) ResolveGear(
+        Powertrain? powertrain, bool electrified, DriveSelector selector) {
+        if (powertrain != null) {
+            return (powertrain.Gear, FormatGear(powertrain.Gear));
+        }
+        if (electrified) {
+            return selector switch {
+                DriveSelector.Drive => (1, "D"),
+                DriveSelector.Reverse => (-1, "R"),
+                _ => (0, "N"),
+            };
+        }
+        return (0, "N");
+    }
+
+    private static string FormatGear(int gear) => gear switch {
+        < 0 => "R",
+        0 => "N",
+        _ => gear.ToString(CultureInfo.InvariantCulture),
+    };
 
     private static void CaptureLegProgress(RouteDriveController controller, RouteSession session,
         ref GameHudSnapshot snapshot) {
@@ -755,6 +812,7 @@ public partial class GameHudView : CanvasLayer {
             MouseFilter = Control.MouseFilterEnum.Ignore,
         };
         center.SetAnchorsPreset(Control.LayoutPreset.FullRect);
+        _finishCenter = center;
         HudRoot.AddChild(center);
 
         _finishPanel = new PanelContainer {

@@ -118,6 +118,8 @@ namespace BusDriver.UI.Classic {
             public float Alpha = 1f;
             public bool Hidden;
             public string? TextOverride;
+            /// <summary>Optional draw-order override for this entity and its subtree.</summary>
+            public int? LayerOverride;
         }
 
         /// <summary>Returns (creating on first use) the animation state of <paramref name="entity"/>.</summary>
@@ -227,6 +229,29 @@ namespace BusDriver.UI.Classic {
             }
 
             if (className == "ui::portal") {
+                // The HUD message strip portals to /ui/scroll.sii. The rendered text lives in the
+                // painter (the portal itself has no static children), but the authored rectangle
+                // still fixes the clipping window and draw layer.
+                ClassicUiRect portalArea = ResolveArea(entity);
+                commands.Add(ClassicDrawCommand.ScrollText(new ClassicDrawRect(
+                    portalArea.Left + offsetX,
+                    ClassicWindowCanvas.CanvasHeight - portalArea.Top + offsetY,
+                    portalArea.Width, portalArea.Height)));
+                return;
+            }
+
+            if (className == "ui_map_overlay") {
+                // The original HUD's live minimap layer. Only the authored rectangle is stored in
+                // the draw list; the canvas paints the current route/bus marker from its data
+                // source, so the map can follow the bus without rebuilding the window.
+                ClassicUiRect mapArea = ResolveArea(entity);
+                commands.Add(ClassicDrawCommand.MiniMap(new ClassicDrawRect(mapArea.Left,
+                    ClassicWindowCanvas.CanvasHeight - mapArea.Top, mapArea.Width, mapArea.Height)));
+                return;
+            }
+
+            if (className == "ui_gauge") {
+                AddGauge(commands, entity, subtreeX, subtreeY);
                 return;
             }
 
@@ -239,7 +264,11 @@ namespace BusDriver.UI.Classic {
             if (className == "ui::text") {
                 string pml = _tokens.Resolve(RawText(entity, "text"));
                 if (pml.Length > 0) {
-                    AddLayout(commands, pml, area, subtreeX, subtreeY, subtreeAlpha);
+                    // The brake/Jerk needle is a ui::text image whose arrow atlas is taller than
+                    // its 16x48 marker; clip it so it cannot paint over the panel's outer frame.
+                    bool clip = entity.GetInt("id", 0) == 210;
+                    AddLayout(commands, pml, area, subtreeX, subtreeY, subtreeAlpha,
+                        clip ? area : null);
                 }
 
                 return;
@@ -284,8 +313,91 @@ namespace BusDriver.UI.Classic {
             }
         }
 
+        /// <summary>
+        /// Draws a <c>ui_gauge</c> needle. The authored <c>min</c>/<c>max</c> are the needle angle
+        /// limits (degrees around the vertical), <c>range</c> is the full-scale value and the live
+        /// value comes from the owner (or the authored default). The face itself is a separate
+        /// <c>ui::text</c> unit; this only emits the rotated needle texture.
+        ///
+        /// <para>The 16x128 arrow atlas is drawn at half the authored face height, with its
+        /// <c>xref_pos</c>/<c>yref_pos</c> pixel placed on the dial's lower-left reference point.
+        /// Only the bright 15%..60% band of the atlas is the actual needle; the transparent tail
+        /// below <c>yref_pos</c> is left out so the needle cannot paint over the dial's outer
+        /// frame. The whole command is clipped to the face rectangle as a final guard.</para>
+        /// </summary>
+        void AddGauge(List<ClassicDrawCommand> commands, ClassicUiEntity entity, float offsetX, float offsetY) {
+            string material = entity.Get("material");
+            if (material.Length == 0 || !_assets.TryGetSize(material, out int texW, out int texH) ||
+                texW <= 0 || texH <= 0) {
+                return;
+            }
+
+            float range = entity.GetFloat("range", 0f);
+            float value = entity.GetFloat("value", 0f);
+            string? live = ValueOverride?.Invoke(entity);
+            if (!string.IsNullOrWhiteSpace(live) &&
+                float.TryParse(live, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed)) {
+                value = parsed;
+            }
+
+            float ratio = range > 0f ? Math.Clamp(value / range, 0f, 1f) : 0f;
+            float minAngle = entity.GetFloat("min", 0f);
+            float maxAngle = entity.GetFloat("max", 0f);
+            float angle = minAngle + (maxAngle - minAngle) * ratio;
+
+            ClassicUiRect area = ResolveArea(entity);
+            float screenTop = ClassicWindowCanvas.CanvasHeight - area.Top;
+            // Only the upper 45% of the atlas is the needle; the rest is the transparent tail.
+            float sourceTop = texH * 0.15f;
+            float sourceHeight = texH * 0.45f;
+            float sourceBottom = sourceTop + sourceHeight;
+            float needleHeight = area.Height * 0.5f;
+            float scale = needleHeight / sourceHeight;
+            float referenceY = entity.GetFloat("yref_pos", sourceBottom);
+
+            float pivotX = area.Left + area.Width * 0.5f + offsetX;
+            float pivotY = screenTop + area.Height - (referenceY - sourceBottom) * scale + offsetY;
+            var destination = new ClassicDrawRect(pivotX - texW * scale * 0.5f,
+                pivotY - needleHeight, texW * scale, needleHeight);
+            var source = new ClassicDrawRect(0f, sourceTop, texW, sourceHeight);
+            ClassicDrawCommand command = ClassicDrawCommand.RotatedImage(
+                destination, material, source, new ClassicUiColor(255, 255, 255, 255),
+                pivotX, pivotY, angle);
+            commands.Add(command.WithClip(new ClassicDrawRect(area.Left + offsetX, screenTop + offsetY,
+                area.Width, area.Height)));
+        }
+
         void AddTextCommon(List<ClassicDrawCommand> commands, ClassicUiEntity entity, ClassicUiRect area,
             float offsetX = 0f, float offsetY = 0f, float alpha = 1f) {
+            // The original barrel readouts are single-digit slots cropped from a vertical digit
+            // strip. The ported HUD renders the digit with the bitmap number font inside the
+            // authored cell; the score/total cells already have their own dark background painted
+            // by the surrounding TextOverlay, so only the digit is added there.
+            int barrelId = entity.GetInt("id", 0);
+            if (entity.Get("look_template") == "txt.6") {
+                bool scoreSlot = barrelId is >= 2100 and <= 2130 && (barrelId - 2100) % 10 == 0;
+                bool totalSlot = barrelId is >= 2200 and <= 2240 && (barrelId - 2200) % 10 == 0;
+                bool distanceSlot = barrelId is 2000 or 2010 or 2020 && IsInsideNamedGroup(entity, "map");
+                if (scoreSlot || totalSlot || distanceSlot) {
+                    string digit = RawText(entity, "value") ?? string.Empty;
+                    if (digit.Length > 0) {
+                        if (distanceSlot) {
+                            AddLayout(commands,
+                                $"<img src=/material/ui/white.mat width={area.Width:0.###} height={area.Height:0.###} color=FFFFFFFF>",
+                                area, offsetX, offsetY, alpha);
+                        }
+
+                        AddLayout(commands,
+                            _tokens.Resolve(
+                                "<align hstyle=center vstyle=center><font face=/font/number.font spacing=1>" +
+                                "<color value=@@hud_barrel_font_clr@@>" + digit +
+                                "</font></align>"), area, offsetX, offsetY, alpha);
+                    }
+
+                    return;
+                }
+            }
+
             string look = entity.Get("look_template");
             ClassicUiTemplate? template = ResolveTextTemplate(look);
             string value = _tokens.Resolve(RawText(entity, "value"));
@@ -298,7 +410,8 @@ namespace BusDriver.UI.Classic {
             }
 
             if (pml.Length > 0) {
-                AddLayout(commands, pml, area, offsetX, offsetY, alpha);
+                bool clip = string.Equals(entity.Get("name"), "ScaledMessage", StringComparison.Ordinal);
+                AddLayout(commands, pml, area, offsetX, offsetY, alpha, clip ? area : null);
             }
         }
 
@@ -447,7 +560,7 @@ namespace BusDriver.UI.Classic {
         }
 
         void AddLayout(List<ClassicDrawCommand> commands, string pml, ClassicUiRect area,
-            float offsetX = 0f, float offsetY = 0f, float alpha = 1f) {
+            float offsetX = 0f, float offsetY = 0f, float alpha = 1f, ClassicUiRect? clipArea = null) {
             List<ClassicDrawCommand> block = ClassicPmlLayout.Build(new ClassicPmlRequest {
                 Pml = pml,
                 Area = area,
@@ -455,6 +568,11 @@ namespace BusDriver.UI.Classic {
                 Textures = _assets,
                 Fonts = _assets,
             });
+            ClassicDrawRect? clip = clipArea is { } clipRect
+                ? new ClassicDrawRect(clipRect.Left + offsetX,
+                    ClassicWindowCanvas.CanvasHeight - clipRect.Top + offsetY,
+                    clipRect.Width, clipRect.Height)
+                : null;
 
             foreach (ClassicDrawCommand command in block) {
                 if (command.Kind == ClassicDrawKind.Image &&
@@ -462,9 +580,15 @@ namespace BusDriver.UI.Classic {
                     continue;
                 }
 
-                commands.Add(alpha >= 0.999f && Math.Abs(offsetX) < 0.01f && Math.Abs(offsetY) < 0.01f
+                ClassicDrawCommand output = alpha >= 0.999f &&
+                                            Math.Abs(offsetX) < 0.01f && Math.Abs(offsetY) < 0.01f
                     ? command
-                    : command.Translated(offsetX, offsetY).WithAlpha(alpha));
+                    : command.Translated(offsetX, offsetY).WithAlpha(alpha);
+                if (clip is { } screenClip) {
+                    output = output.WithClip(screenClip);
+                }
+
+                commands.Add(output);
             }
         }
 
@@ -806,15 +930,20 @@ namespace BusDriver.UI.Classic {
             return entity.TryGetCoords(out area);
         }
 
-        static IEnumerable<ClassicUiEntity> SortByLayer(IReadOnlyList<ClassicUiEntity> children) =>
+        IEnumerable<ClassicUiEntity> SortByLayer(IReadOnlyList<ClassicUiEntity> children) =>
             children.OrderBy(EffectiveLayer);
 
-        static int EffectiveLayer(ClassicUiEntity entity) {
+        int EffectiveLayer(ClassicUiEntity entity) {
             // A group's draw order must follow the highest layer in its subtree, not just its own
             // layer: several option pages give a container layer 0 while its buttons are layer 1,
             // and the page background (a later sibling with layer 0) would otherwise paint over
             // them.
             int best = entity.GetInt("layer", -1);
+            if (_animations.TryGetValue(entity, out ClassicEntityAnimation? animation) &&
+                animation.LayerOverride.HasValue) {
+                best = animation.LayerOverride.Value;
+            }
+
             if (entity.ClassName == "ui::window" || entity.ClassName == "ui::group") {
                 foreach (ClassicUiEntity child in entity.Children) {
                     best = Math.Max(best, EffectiveLayer(child));
@@ -822,6 +951,16 @@ namespace BusDriver.UI.Classic {
             }
 
             return best;
+        }
+
+        static bool IsInsideNamedGroup(ClassicUiEntity entity, string name) {
+            for (ClassicUiEntity? current = entity; current != null; current = current.Parent) {
+                if (string.Equals(current.Get("name"), name, StringComparison.Ordinal)) {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         static string FirstNonEmpty(ClassicUiTemplate template, params string[] fields) {

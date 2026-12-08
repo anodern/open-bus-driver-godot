@@ -29,7 +29,7 @@ namespace BusDriver.UI.Classic {
         static readonly string[] Touched = {
             "r_mode", "r_fullscreen", "r_msaa", "g_quality", "g_reflection", "r_texture_detail",
             "r_anisotropy_factor", "s_music_enabled", "s_music_volume", "s_sfx_enabled",
-            "s_sfx_volume", "s_reverse_stereo", "g_lang", "g_show_map", "g_mph", "g_clock_24",
+            "s_sfx_volume", "s_reverse_stereo", "g_lang", "g_show_map_classic", "g_mph", "g_clock_24",
             "r_path", "i_feedback", "i_force_gain", "g_steering_func_param", "g_joy_axis_steer",
             "g_joy_axis_steer_dz", "g_joy_axis_throttle", "g_joy_axis_throttle_dz",
             "g_joy_axis_brake", "g_joy_axis_brake_dz",
@@ -122,7 +122,7 @@ namespace BusDriver.UI.Classic {
 
         string? GameplayText(int id) => id switch {
             130 => LanguageName(UiSettings.GetString("g_lang", UiL10n.Locale)),
-            230 => OnOff(UiSettings.GetBool("g_show_map", false)),
+            230 => OnOff(UiSettings.GetBool("g_show_map_classic", true)),
             330 => UiSettings.GetBool("g_mph", true) ? "MPH" : "KM/H",
             430 => _manualTransmission ? "Manual" : "Auto",
             630 => UiSettings.GetBool("g_clock_24", false) ? "24H" : "12H",
@@ -288,7 +288,8 @@ namespace BusDriver.UI.Classic {
                 case 210:
                 case 220:
                 case 230:
-                    return UiSettings.SetBool("g_show_map", !UiSettings.GetBool("g_show_map"));
+                    return UiSettings.SetBool("g_show_map_classic",
+                        !UiSettings.GetBool("g_show_map_classic", true));
                 case 310:
                 case 320:
                 case 330:

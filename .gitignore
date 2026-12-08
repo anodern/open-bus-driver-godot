@@ -127,4 +127,8 @@ __pycache__/
 
 # 本机 ETS2 挂载设置（编辑器 F6 用；不含分发包数据，仅本机路径）
 ets2.local.cfg
+
+# 本机 UI 风格开关（默认经典；写 style=modern 才启用新 UI）
+ui.local.cfg
+/local.cfg
 /docs/ui-hud-advisor-pilot/

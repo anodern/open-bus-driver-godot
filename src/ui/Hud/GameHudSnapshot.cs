@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using BusDriver.Core.Game;
 using BusDriver.Vehicle;
 
@@ -49,6 +50,15 @@ public struct GameHudSnapshot {
     public float StopHoldSeconds;
     public float RequiredStoppedSeconds;
 
+    /// <summary>Engine RPM shown by the classic tachometer (motor RPM on a battery-electric vehicle).</summary>
+    public float EngineRpm;
+    /// <summary>Display gear: -1 reverse, 0 neutral, 1..N forward (electrified vehicles: selector direction).</summary>
+    public int Gear;
+    /// <summary>Driver-facing gear label (N / R / 1..N; D/R/N selector on electrified vehicles).</summary>
+    public string GearLabel;
+    /// <summary>Service-brake application [0,1] (air-brake line pressure over the full-scale pressure).</summary>
+    public float BrakeFraction;
+
     public int PassengersOnBoard;
     public int PassengerCapacity;
     public int PassengersTransported;
@@ -57,6 +67,18 @@ public struct GameHudSnapshot {
     public int BonusPoints;
     public int PenaltyPoints;
     public int FinalScore;
+    /// <summary>Running driving points (bonuses minus penalties) shown by the classic HUD.</summary>
+    public int ScorePoints;
+    /// <summary>Running total score: passengers + punctuality + driving points.</summary>
+    public int TotalScore;
+
+    /// <summary>
+    /// Score ledger dispatch log (accepted and filtered entries in order). The classic HUD reads
+    /// newly accepted entries to play the original penalty/bonus popup and scrolling description.
+    /// </summary>
+    public IReadOnlyList<ScoreLogEntry> ScoreLog;
+    /// <summary>Number of entries in <see cref="ScoreLog"/>; cheap change detector for the HUD.</summary>
+    public int ScoreLogCount;
 
     public string Message;
 

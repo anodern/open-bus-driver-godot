@@ -52,6 +52,8 @@ public partial class UiSmokeTestScene : Control {
 
     /// <inheritdoc />
     public override void _Ready() {
+        // Classic is the shipped default; this suite always exercises the modern backend.
+        System.Environment.SetEnvironmentVariable(BusDriver.UI.UiStyle.Env, BusDriver.UI.UiStyle.Modern);
         ProcessMode = ProcessModeEnum.Always;
         SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
         MouseFilter = MouseFilterEnum.Ignore;

@@ -7,17 +7,16 @@ using Godot;
 namespace BusDriver.UI.Map;
 
 /// <summary>
-/// North-up, equal-aspect 2D projection of a route's stop positions into a screen rectangle
+/// South-up, equal-aspect 2D projection of a route's stop positions into a screen rectangle
 /// (docs/ui-development-plan.md §5 M3: <c>UiMapOverlay</c> uses the <see cref="RouteDefinition"/>
-/// geometry for a 2D <c>Control._Draw</c> map; the original <c>ui_map</c> window is a north-up map
-/// with route/stop/bus markers and no 3D portal).
+/// geometry for a 2D <c>Control._Draw</c> map).
 ///
 /// <para><b>Axes.</b> Only world X/Z is used (the route stops are authored on the ground plane; Y is
-/// vertical and deliberately ignored). The projection is <b>north-up</b>: world <c>+Z</c> (the
-/// vehicle/world "north" used by the rest of the project, where the bus model forward is <c>+Z</c>)
-/// maps to <b>screen up</b> (<c>-Y</c>), and world <c>+X</c> (east) maps to <b>screen right</b>
-/// (<c>+X</c>). This matches <see cref="RouteStopDefinition.HeadingDegrees"/> (<c>atan2(x, z)</c>:
-/// 0° = +Z) so a heading of 0° points up on the map.</para>
+/// vertical and deliberately ignored). The projection is <b>south-up</b>: world <c>+Z</c> maps to
+/// <b>screen down</b> (<c>+Y</c>) and world <c>+X</c> maps to <b>screen right</b> (<c>+X</c>). This
+/// matches the original <c>mission/map.mat</c> artwork, which is authored south-up (its airport lies
+/// at the bottom of the image while the airport stops have the largest world Z); the mission-select
+/// map and the in-game minimap therefore share one orientation instead of being mirrored.</para>
 ///
 /// <para><b>Fit.</b> The projected content is uniformly scaled (same metres→pixels factor on both
 /// axes, so the map is not distorted) and centred inside <see cref="Area"/> minus
@@ -84,7 +83,7 @@ public sealed class RouteMapProjection {
         Bounds = new Rect2(origin, contentSize);
 
         _minWorldX = centerX - spanX * 0.5f;
-        _maxWorldZ = centerZ + spanZ * 0.5f;
+        _minWorldZ = centerZ - spanZ * 0.5f;
 
         for (int i = 0; i < count; i++) {
             points[i] = Project(worldPoints[i]);
@@ -94,7 +93,7 @@ public sealed class RouteMapProjection {
     }
 
     float _minWorldX;
-    float _maxWorldZ;
+    float _minWorldZ;
 
     /// <summary>Screen-space rectangle the content was fitted into.</summary>
     public Rect2 Area { get; }
@@ -118,8 +117,8 @@ public sealed class RouteMapProjection {
     /// <summary>Projected stop positions, in the same order as the constructor input.</summary>
     public IReadOnlyList<Vector2> ProjectedPoints { get; }
 
-    /// <summary>True: world +Z points up on screen and +X points right.</summary>
-    public static bool NorthUp => true;
+    /// <summary>True: world +Z points down on screen (south-up) and +X points right.</summary>
+    public static bool SouthUp => true;
 
     /// <summary>Projects a world position (Y ignored) to screen space.</summary>
     public Vector2 Project(Vec3 world) => ProjectXZ(world.x, world.z);
@@ -137,7 +136,7 @@ public sealed class RouteMapProjection {
         }
         return new Vector2(
             Bounds.Position.X + (worldX - _minWorldX) * Scale,
-            Bounds.Position.Y + (_maxWorldZ - worldZ) * Scale);
+            Bounds.Position.Y + (worldZ - _minWorldZ) * Scale);
     }
 
     /// <summary>Unprojects a screen point to ground-plane world X/Z.</summary>
@@ -147,7 +146,7 @@ public sealed class RouteMapProjection {
         }
         return new Vector2(
             _minWorldX + (screen.X - Bounds.Position.X) / Scale,
-            _maxWorldZ - (screen.Y - Bounds.Position.Y) / Scale);
+            _minWorldZ + (screen.Y - Bounds.Position.Y) / Scale);
     }
 
     /// <summary>True when <paramref name="screen"/> lies inside <see cref="Bounds"/> (with a small tolerance).</summary>
@@ -156,11 +155,11 @@ public sealed class RouteMapProjection {
 
     /// <summary>
     /// Unit screen direction for a world heading in degrees (<c>atan2(x, z)</c>, 0° = +Z).
-    /// North-up: 0° → (0, −1) (up), 90° → (1, 0) (right/east).
+    /// South-up: 0° → (0, 1) (down), 90° → (1, 0) (right/+X).
     /// </summary>
     public static Vector2 HeadingToScreenDirection(float headingDegrees) {
         float radians = Mathf.DegToRad(headingDegrees);
-        return new Vector2(Mathf.Sin(radians), -Mathf.Cos(radians));
+        return new Vector2(Mathf.Sin(radians), Mathf.Cos(radians));
     }
 
     /// <summary>Convenience factory projecting an assembled route's ordered stops.</summary>

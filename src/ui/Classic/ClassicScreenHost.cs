@@ -261,6 +261,15 @@ namespace BusDriver.UI.Classic {
 
         // ---------------------------------------------------------------- rendering
 
+        /// <summary>Advances screen-local UI tweens; returns true when a redraw is needed.</summary>
+        public bool Tick(float delta) {
+            if (Mode == ClassicScreenMode.MissionSelect && _missionSelect != null) {
+                return _missionSelect.Tick(delta);
+            }
+
+            return false;
+        }
+
         public List<ClassicDrawCommand> BuildCommands() {
             var commands = new List<ClassicDrawCommand>();
             switch (Mode) {
