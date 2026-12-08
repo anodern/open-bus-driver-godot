@@ -2449,18 +2449,26 @@ public partial class VehicleAudioTestScene : Node3D {
             Check("[A9]", "body-event-oneshots", bonusPlayed && crashPlayed,
                 $"plusBonus={bonusPlayed} crash={crashPlayed}");
 
-            // Hold the service brake for 3 s and count air-brake one-shots. The original schedules a
-            // random release hiss roughly once per second while braking, not one every frame.
+            // Hold the service brake for 3 s and count air-brake one-shots. The original arms a 1 s
+            // countdown per brake application; holding the pedal must not repeat it. A second press
+            // after release must arm a new one-shot.
             int airBrakeCount = 0;
             if (audio != null) {
                 loaded.Input.Brake = 1f;
                 await Frames(180);
+                int afterFirstPress = audio.AirBrakePlayCount;
+                loaded.Input.Brake = 0f;
+                await Frames(6);
+                loaded.Input.Brake = 1f;
+                await Frames(90);
                 airBrakeCount = audio.AirBrakePlayCount;
                 loaded.Input.Brake = 0f;
                 await Frames(2);
+                Check("[A9]", "air-brake-first-press", afterFirstPress == 1,
+                    $"3s brake held -> airBrakePlays={afterFirstPress} (expect exactly 1)");
             }
-            Check("[A9]", "air-brake-rate", airBrakeCount is >= 1 and <= 2,
-                $"3s brake held -> airBrakePlays={airBrakeCount} (expect 1..2, never overlapping)");
+            Check("[A9]", "air-brake-rate", airBrakeCount == 2,
+                $"two brake applications -> airBrakePlays={airBrakeCount} (expect exactly 2)");
         } catch (Exception e) {
             RecordFailure("[A9]", "loader-attaches-sii-profile", $"{e.GetType().Name}: {e.Message}");
         } finally {

@@ -406,7 +406,7 @@ SII 只提供素材、RPM 窗口和音高窗口；四层增益公式是原版代
 | 命令 | 结果 |
 |---|---|
 | `dotnet run --project tools/BusDriver.Smoke -- --sii-audio-tests` | 7/7 PASS（四层映射、body 槽位/2D 标记、窗口/音高、VFS 可用性、null/skip 回退） |
-| `… --headless --fixed-fps 60 scenes/dev/VehicleAudioTest.tscn` | **PASS 91/91，0 skipped，exit 0**；A9 覆盖 `sdata_ext` 解析、XMQ profile 编译（45 个采样 / 38 个 body 声部）、按车型选择（XMQ vs old-ext）、`VehicleLoader` 端到端挂接 `LoadedFromSii` |
+| `… --headless --fixed-fps 60 scenes/dev/VehicleAudioTest.tscn` | **PASS 92/92，0 skipped，exit 0**；A9 覆盖 `sdata_ext` 解析、XMQ profile 编译（45 个采样 / 38 个 body 声部）、按车型选择（XMQ vs old-ext）、`VehicleLoader` 端到端挂接 `LoadedFromSii` |
 | `… --headless --fixed-fps 60 scenes/dev/VehicleSystemsTest.tscn` | PASS 89/89（车辆加载/门/灯/HUD 无回归） |
 
 ## 11. 按原版声组补全车辆音频（2026-12-05）
@@ -433,8 +433,8 @@ SII 只提供素材、RPM 窗口和音高窗口；四层增益公式是原版代
   - 挡位变化 → `change_gear` 一次性；
   - 挡位 = −1 → `reverse` 2D 循环，退出倒挡停止；
   - 左/右转向灯或双闪 → `blinker` 2D 循环；
-  - 服务制动 > 0.1 时按原版 1 s 计时器播放随机 `air_brake`；同一时间只允许一个该样本在播，
-    播完才会重新武装，避免 0.6–1.9 s 的样本重叠成持续气刹声；
+  - 服务制动 > 0.1 时按原版 1 s 计时器播放随机 `air_brake`；每次制动只武装一次，按住踏板
+    不会重复触发，松开后再次制动才重新武装；
   - 车身接触且相对速度 ≥15 km/h → 随机 `crash_metal/soft/scratch`（0.25 s 冷却）；
   - 到站 → `current_stop`；发车 → `next_stop`；精准停站 → `plus_bonus`；
     乘客遗留 → `minus_bonus`；上客 → `passenger_enter`。
@@ -446,7 +446,7 @@ SII 只提供素材、RPM 窗口和音高窗口；四层增益公式是原版代
 | 命令 | 结果 |
 |---|---|
 | `dotnet run --project tools/BusDriver.Smoke -- --sii-audio-tests` | 7/7 PASS |
-| `… --headless --fixed-fps 60 scenes/dev/VehicleAudioTest.tscn` | PASS 91/91，exit 0 |
+| `… --headless --fixed-fps 60 scenes/dev/VehicleAudioTest.tscn` | PASS 92/92，exit 0 |
 | `… --headless --fixed-fps 60 scenes/dev/VehicleSystemsTest.tscn` | PASS 89/89 |
 | `… --headless --fixed-fps 60 scenes/dev/VehicleDynamicsTest.tscn` | PASS 14/14 |
 | `BUSDRIVER_ROUTE_SELFTEST=1 … scenes/dev/RouteDriveTest.tscn` | PASS，exit 0 |

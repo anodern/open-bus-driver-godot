@@ -372,6 +372,7 @@ public partial class VehicleAudioController : Node3D {
     private float _engineEnvelope;
     private bool _engineEnvelopeInitialized;
     private float _airBrakeDelay;
+    private bool _airBrakeLatched;
     private float _crashCooldown;
 
     // P3.5 selectable motor sound backend (generic | vvvf). Resolution: BUSDRIVER_AUDIO_MODEL env
@@ -1577,13 +1578,16 @@ public partial class VehicleAudioController : Node3D {
             allow);
 
         // Air-brake release: the original arms a 1 s countdown when the service brake is applied and
-        // plays one random air_brake sample when it expires. Keep that random re-arm, but never arm a
-        // new one while an air-brake sample is still playing: the port's one-shots are 0.6–1.9 s long,
-        // so overlapping repeats would sound like a continuous hiss.
+        // plays one random air_brake sample when it expires. Latch it per brake application: holding
+        // the pedal must not re-arm the countdown, otherwise the 0.6–1.9 s one-shots overlap and sound
+        // like a continuous hiss. A new press after release arms it again.
         float brake = _frame.ServiceBrake01.OrZero;
         bool braking = brake > 0.1f;
-        bool airBrakePlaying = IsBodySoundPlaying(VehicleBodySoundKind.AirBrake);
-        if (allow && braking && !airBrakePlaying && _airBrakeDelay <= 0f && _random.NextDouble() > 0.8) {
+        if (!braking) {
+            _airBrakeLatched = false;
+        }
+        if (allow && braking && !_airBrakeLatched) {
+            _airBrakeLatched = true;
             _airBrakeDelay = AirBrakeReleaseSeconds;
         }
         if (_airBrakeDelay > 0f) {
@@ -2460,6 +2464,7 @@ public partial class VehicleAudioController : Node3D {
             }
         }
         _airBrakeDelay = 0f;
+        _airBrakeLatched = false;
     }
 
     private void StopAllPlayback(bool releaseVoices) {
