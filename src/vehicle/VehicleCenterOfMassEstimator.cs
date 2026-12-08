@@ -12,13 +12,12 @@ public static class VehicleCenterOfMassEstimator {
     /// Sets preset + rigid-body CoM from <see cref="VisualBody"/> mesh bounds when available,
     /// otherwise from wheel mount positions (NWH-style average).
     /// </summary>
-    public static bool TryApply(VehicleController vehicle, Node3D visualBody, VehiclePreset preset) {
+    public static bool TryApply(VehicleController vehicle, Aabb? visualBounds, VehiclePreset preset) {
         if (vehicle == null || preset == null) {
             return false;
         }
 
-        if (visualBody != null
-            && VehicleWheelVisualBuilder.TryComputeMeshAabbInRootSpace(visualBody, out Aabb aabb)) {
+        if (visualBounds is Aabb aabb) {
             Vector3 com = FromVisualAabb(aabb, vehicle.GetWheels(), preset);
             Apply(vehicle, preset, com, "visual AABB", aabb.Size);
             return true;

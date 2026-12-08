@@ -36,23 +36,29 @@ public sealed class DifferentialComponent : PowertrainComponent {
     public float AverageAngularVelocity => 0.5f * (OutputA.WheelAngularVelocity + OutputB.WheelAngularVelocity);
 
     /// <summary>Distributes <paramref name="inputTorque"/> (Nm at the wheels) to both outputs.</summary>
-    public void Distribute(float inputTorque) {
+    public void Distribute(float inputTorque, float dt) {
         float half = inputTorque * 0.5f;
         float wA = OutputA.WheelAngularVelocity;
         float wB = OutputB.WheelAngularVelocity;
         float diff = wA - wB;
 
+        // Explicit-Euler stability bound for a two-inertia damper is c < I / dt. Cap effective
+        // stiffness at 0.45 * min(Ia, Ib) / dt so lighter SII wheels cannot oscillate or diverge.
+        float minInertia = Mathf.Min(Mathf.Max(OutputA.Inertia, 1e-3f), Mathf.Max(OutputB.Inertia, 1e-3f));
+        float safeDt = Mathf.Max(dt, 1e-4f);
+        float maxStableStiffness = 0.45f * minInertia / safeDt;
+
         float coupling = 0f;
         switch (Type) {
             case DifferentialType.Locked:
-                coupling = -diff * LockStiffness;
+                coupling = -diff * Mathf.Min(LockStiffness, maxStableStiffness);
                 break;
             case DifferentialType.LimitedSlip:
-                coupling = -diff * LockStiffness * 0.4f;
+                coupling = -diff * Mathf.Min(LockStiffness * 0.4f, maxStableStiffness);
                 break;
         }
 
-        OutputA.ApplyMotorTorque(half + coupling);
-        OutputB.ApplyMotorTorque(half - coupling);
+        OutputA.ApplyMotorTorque(half, coupling);
+        OutputB.ApplyMotorTorque(half, -coupling);
     }
 }

@@ -260,7 +260,7 @@ public partial class VehicleController : RigidBody3D {
     public float LateralAcceleration { get; private set; }
     /// <summary>Longitudinal acceleration, m/s² (positive = forward).</summary>
     public float LongitudinalAcceleration { get; private set; }
-    /// <summary>Body roll angle in degrees.</summary>
+    /// <summary>Body roll angle in degrees (positive = leaning toward physical right / -X).</summary>
     public float RollAngleDegrees { get; private set; }
     /// <summary>Body pitch angle in degrees (positive = nose down: -forward.Y is positive when the nose dips).</summary>
     public float PitchAngleDegrees { get; private set; }
@@ -483,6 +483,12 @@ public partial class VehicleController : RigidBody3D {
         // controller subscribes to BodyEntered and only counts bodies on the Traffic layer.
         ContactMonitor = true;
         MaxContactsReported = 4;
+        // Low-friction, non-bouncy chassis shell so scraping a guardrail, curb or traffic shell
+        // slides cleanly instead of snagging and flipping the bus (default Jolt friction is 1.0).
+        PhysicsMaterialOverride ??= new PhysicsMaterial {
+            Friction = 0.1f,
+            Bounce = 0f,
+        };
         // Damping is a *numerical* stabiliser, not the aero drag model (ApplyAeroDrag handles that).
         // Godot combines the body damp with the project default (0.1), which silently capped heavy
         // vehicles at ~30 km/h and damped yaw. Replace mode keeps only the small values below.
@@ -632,6 +638,7 @@ public partial class VehicleController : RigidBody3D {
 
         foreach (WheelController wheel in _wheels) {
             wheel.MotorTorque = 0f;
+            wheel.DifferentialTorque = 0f;
         }
 
         // Documented electrified step order (impl doc §5.1): BeginStep (HV/accessories/temperature +
@@ -646,11 +653,18 @@ public partial class VehicleController : RigidBody3D {
             _powertrain?.RequestEngineStart();
         }
 
-        _powertrain?.Update(Input.Throttle, Input.Clutch, Input.ShiftUp, Input.ShiftDown, ForwardSpeed, dt);
+        bool parkingEngaged = (_brakes?.ParkingBrakeEngaged ?? false)
+                              || (DrivingSystems?.ParkingBrakeRequested ?? false)
+                              || Input.Handbrake > 0.05f;
+        _powertrain?.Update(Input.Throttle, Input.Clutch, Input.ShiftUp, Input.ShiftDown,
+            ForwardSpeed, dt, parkingEngaged);
 
-        // Electric air compressor: the core decides when it runs; the brake system may only refill the
-        // reservoir while it is actually powered (diesel vehicles keep the legacy always-on compressor).
-        _brakes.SetCompressorPowerAvailable(Electric?.CompressorRunning ?? Hybrid?.CompressorRunning ?? true);
+        // Air compressor availability: electrified vehicles run an electric compressor only when HV
+        // is ready; diesel vehicles run an engine-driven compressor (stops when engine is stalled).
+        bool compressorAvailable = Electric?.CompressorRunning
+                                   ?? Hybrid?.CompressorRunning
+                                   ?? !(_powertrain?.EngineStalled ?? false);
+        _brakes.SetCompressorPowerAvailable(compressorAvailable);
         _brakes.Update(Input.Brake, Input.Handbrake, _axles, dt);
 
         // Replace part of the friction service demand with regen before the driving aids see the wheel
@@ -658,11 +672,28 @@ public partial class VehicleController : RigidBody3D {
         Electric?.BlendServiceBrakes(this, dt);
         Hybrid?.BlendServiceBrakes(this, dt);
 
-        // Electronic aids override brake/drive torques for this step before the wheels integrate.
+        // Phase 1: resolve this step's contact speeds and normal loads for ABS and tyre friction.
+        foreach (WheelController wheel in _wheels) {
+            wheel.StepSuspension(space, this, linVel, angVel, com, dt);
+        }
+
+        int grounded = 0;
+        foreach (WheelController wheel in _wheels) {
+            if (wheel.IsGrounded) {
+                grounded++;
+            }
+        }
+        _groundedWheelCount = grounded;
+
+        // Anti-roll load transfer feeds the driving aids and tyres in this same step.
+        foreach (VehicleAxle axle in _axles) {
+            axle.ApplyAntiRollBar(this);
+        }
+
         DrivingSystems?.Update(Input, Commands, ForwardSpeed, dt);
 
-        // No drive/regen torque while fully airborne (prevents in-air wheel spin feeding landing
-        // impulses and forbids free regen from a proposal).
+        // No drive/regen torque while fully airborne (using current-step ground contact prevents
+        // one-frame lag on take-off/landing and forbids free regen from a proposal).
         if (_groundedWheelCount == 0) {
             foreach (WheelController wheel in _wheels) {
                 wheel.MotorTorque = 0f;
@@ -670,8 +701,16 @@ public partial class VehicleController : RigidBody3D {
             }
         }
 
+        float load = 0f;
         foreach (WheelController wheel in _wheels) {
-            wheel.Step(space, this, linVel, angVel, com, Mass, _combinedLoad, dt);
+            load += wheel.Load;
+        }
+        _combinedLoad = load > 1f ? load : 1f;
+
+        // Phase 2: contact-patch slip, tyre friction forces, reaction torques and wheel visuals
+        // using this step's authoritative combinedLoad.
+        foreach (WheelController wheel in _wheels) {
+            wheel.StepFriction(this, linVel, Mass, _combinedLoad, dt);
         }
 
         // Settle the electric / hybrid energy ledger from the work actually executed this step.
@@ -680,24 +719,9 @@ public partial class VehicleController : RigidBody3D {
 
         PublishTransmissionDisplay();
 
-        foreach (VehicleAxle axle in _axles) {
-            axle.ApplyAntiRollBar(this);
-        }
-
         ApplyWeightTransferPitch(dt, bodyState);
 
         ApplyAeroDrag(linVel);
-
-        float load = 0f;
-        int grounded = 0;
-        foreach (WheelController wheel in _wheels) {
-            load += wheel.Load;
-            if (wheel.IsGrounded) {
-                grounded++;
-            }
-        }
-        _combinedLoad = load > 1f ? load : 1f;
-        _groundedWheelCount = grounded;
 
         Doors?.Update(Input, Commands, dt);
         Wipers?.Update(Commands, dt);
@@ -729,7 +753,8 @@ public partial class VehicleController : RigidBody3D {
         Vector3 forward,
         float dt) {
         Vector3 up = GlobalTransform.Basis.Y.Normalized();
-        Vector3 right = GlobalTransform.Basis.X.Normalized();
+        // Local frame convention: +Z forward, +Y up, -X physical RIGHT (forward × up).
+        Vector3 right = -GlobalTransform.Basis.X.Normalized();
 
         SpeedKmh = linVel.Length() * 3.6f;
         YawRate = angVel.Dot(up);
@@ -739,7 +764,8 @@ public partial class VehicleController : RigidBody3D {
         LateralAcceleration = accel.Dot(right);
         _prevLinVel = linVel;
 
-        RollAngleDegrees = Mathf.RadToDeg(Mathf.Atan2(right.Y, up.Y));
+        // Positive roll = right side (-X) dips downward (clockwise about forward +Z).
+        RollAngleDegrees = Mathf.RadToDeg(Mathf.Atan2(-right.Y, up.Y));
         PitchAngleDegrees = Mathf.RadToDeg(Mathf.Asin(Mathf.Clamp(-forward.Y, -1f, 1f)));
 
         // Force feedback for a physical steering wheel (if one is attached).
@@ -935,6 +961,15 @@ public partial class VehicleController : RigidBody3D {
         AngularVelocity = Vector3.Zero;
         Rotation = new Vector3(0f, Rotation.Y, 0f);
         Sleeping = false;
+        _prevLinVel = Vector3.Zero;
+        _prevForwardSpeed = 0f;
+        _smoothedLongAccel = 0f;
+        ForwardSpeed = 0f;
+        LongitudinalAcceleration = 0f;
+        LateralAcceleration = 0f;
+        foreach (WheelController wheel in _wheels) {
+            wheel.ResetRuntimeState(0f);
+        }
         ClearDriverInput();
     }
 
@@ -955,8 +990,8 @@ public partial class VehicleController : RigidBody3D {
         AddChild(bodyModel);
     }
 
-    /// <summary>Replaces or creates the chassis box collider from PMC data.</summary>
-    public void ApplyBodyCollider(BoxShape3D shape, Vector3 position, Vector3 rotationDegrees) {
+    /// <summary>Replaces or creates the chassis box collider from PMC data (Euler angles in radians).</summary>
+    public void ApplyBodyCollider(BoxShape3D shape, Vector3 position, Vector3 rotationRadians) {
         CollisionShape3D collider = GetNodeOrNull<CollisionShape3D>("BodyCollider");
         if (collider == null) {
             foreach (Node child in GetChildren()) {
@@ -972,7 +1007,34 @@ public partial class VehicleController : RigidBody3D {
         }
         collider.Shape = shape;
         collider.Position = position;
-        collider.Rotation = rotationDegrees;
+        collider.Rotation = rotationRadians;
+    }
+
+    /// <summary>
+    /// Replaces existing chassis colliders with a multi-box set (e.g. multi-block PMC files).
+    /// The first box reuses <c>BodyCollider</c>; additional boxes are created as <c>BodyCollider_1</c>…
+    /// </summary>
+    public void ApplyBodyColliders(IReadOnlyList<(BoxShape3D Shape, Vector3 Position, Vector3 RotationRadians)> boxes) {
+        if (boxes == null || boxes.Count == 0) {
+            return;
+        }
+        // Remove any extra colliders from a previous build while keeping the primary BodyCollider.
+        for (int i = GetChildCount() - 1; i >= 0; i--) {
+            Node child = GetChild(i);
+            if (child is CollisionShape3D && child.Name != "BodyCollider") {
+                child.QueueFree();
+            }
+        }
+        ApplyBodyCollider(boxes[0].Shape, boxes[0].Position, boxes[0].RotationRadians);
+        for (int i = 1; i < boxes.Count; i++) {
+            var extra = new CollisionShape3D {
+                Name = $"BodyCollider_{i}",
+                Shape = boxes[i].Shape,
+                Position = boxes[i].Position,
+                Rotation = boxes[i].RotationRadians,
+            };
+            AddChild(extra);
+        }
     }
 
     /// <summary>Returns wheels in axle order (left then right per axle).</summary>
@@ -985,5 +1047,25 @@ public partial class VehicleController : RigidBody3D {
         }
         CenterOfMassMode = CenterOfMassModeEnum.Custom;
         CenterOfMass = localOffset;
+    }
+
+    /// <summary>Sets inertia from one body envelope so collision proxy count and overlap do not change it.</summary>
+    internal void ApplyChassisInertia(Aabb chassisBounds) {
+        Vector3 size = chassisBounds.Size;
+        if (!size.IsFinite() || size.X <= 0f || size.Y <= 0f || size.Z <= 0f) {
+            return;
+        }
+
+        Vector3 square = size * size;
+        Vector3 offset = chassisBounds.GetCenter() - CenterOfMass;
+        Vector3 offsetSquare = offset * offset;
+        // Diagonal box moments at the envelope center, translated to the configured body CoM.
+        Vector3 estimate = Mass * new Vector3(
+            (square.Y + square.Z) / 12f + offsetSquare.Y + offsetSquare.Z,
+            (square.X + square.Z) / 12f + offsetSquare.X + offsetSquare.Z,
+            (square.X + square.Y) / 12f + offsetSquare.X + offsetSquare.Y);
+        if (estimate.IsFinite()) {
+            Inertia = estimate;
+        }
     }
 }

@@ -80,12 +80,12 @@ public sealed class VehicleDrivingSystems {
                     _drivenWheels.Add(axle.Left);
                     _drivenWheels.Add(axle.Right);
                 }
-                if (axle.Preset.IsSteering) {
+                if (axle.Preset.IsSteering && axle.Preset.SteerCoefficient > 0f) {
                     _frontWheels.Add(axle.Left);
                     _frontWheels.Add(axle.Right);
                     frontZ += axle.Preset.PositionZ;
                     frontCount++;
-                } else {
+                } else if (!axle.Preset.IsSteering) {
                     rearZ += axle.Preset.PositionZ;
                     rearCount++;
                 }
@@ -145,9 +145,12 @@ public sealed class VehicleDrivingSystems {
                                     && input.Throttle < 0.05f
                                     && speedAbs > _aidsPreset.ExhaustBrakeMinSpeedMs;
         powertrain?.SetEngineBrakeActive(engineBrakeProducing);
-        _aids.EngineBrakeActive = engineBrakeProducing
-                                  && powertrain != null
-                                  && powertrain.EngineRpm > idleRpm * 1.1f;
+        HybridPowertrain? hybrid = _vehicle?.Hybrid;
+        hybrid?.SetEngineBrakeActive(engineBrakeProducing);
+        float activeEngineRpm = powertrain != null
+            ? powertrain.EngineRpm
+            : (hybrid is { EngineRunning: true } ? hybrid.EngineRpm : 0f);
+        _aids.EngineBrakeActive = engineBrakeProducing && activeEngineRpm > idleRpm * 1.1f;
 
         // ---- 缓速器挡位：用 Aids.RetarderLevel 作为唯一状态（外部清零/测试写入立即生效）----
         int retarderLevels = _aidsPreset.RetarderEnabled
@@ -193,7 +196,7 @@ public sealed class VehicleDrivingSystems {
         ApplyTractionControl(forwardSpeed);
 
         // ---- ESC（可选）：过度转向时制动外侧前轮 ----
-        ApplyStabilityControl(speedAbs, maxBrakeTorque);
+        ApplyStabilityControl(forwardSpeed, speedAbs, maxBrakeTorque);
     }
 
     /// <summary>
@@ -214,6 +217,7 @@ public sealed class VehicleDrivingSystems {
         int absWheelCount = 0;
         float activitySum = 0f;
         int activityCount = 0;
+        float minSpeed = Mathf.Max(_aidsPreset.AbsMinSpeedMs, 1e-3f);
 
         for (int i = 0; i < _wheels.Count; i++) {
             WheelController wheel = _wheels[i];
@@ -221,33 +225,20 @@ public sealed class VehicleDrivingSystems {
             float regenTorque = Mathf.Max(wheel.RegenTorque, 0f);  // electric regenerative braking
             float totalServiceTorque = baseTorque + regenTorque;
             float modifier = 1f;
+            float slip = 0f;
 
-            bool wheelEligible = enabled
-                                 && wheel.IsGrounded
-                                 && wheel.Load > 500f
-                                 && speedAbs > _aidsPreset.AbsMinSpeedMs
-                                 && totalServiceTorque > _aidsPreset.AbsMinBrakeTorque;
+            bool canModulate = enabled && wheel.IsGrounded && wheel.Load > 500f
+                               && totalServiceTorque > _aidsPreset.AbsMinBrakeTorque;
+            // Keep the vehicle-wide low-speed hand-off synchronized. A nearly stationary inner
+            // tyre also exits locally, since there isn't enough patch speed for a reliable ratio.
+            bool wheelEligible = canModulate && speedAbs > minSpeed
+                                 && TryMeasureBrakeSlip(wheel.ForwardSpeed, wheel.AngularVelocity * wheel.Radius, out slip);
             // ABS is still holding the brake pressure below its minimum speed: hand the driver's full
             // pressure back gradually instead of dumping it in one step (see
             // DrivingAidsPreset.AbsLowSpeedHandoffSeconds — the step is what makes the nose dive hard
             // right before stopping with the service brake).
-            bool lowSpeedHandoff = !wheelEligible
-                                    && enabled
-                                    && wheel.IsGrounded
-                                    && wheel.Load > 500f
-                                    && speedAbs <= _aidsPreset.AbsMinSpeedMs
-                                    && totalServiceTorque > _aidsPreset.AbsMinBrakeTorque;
+            bool lowSpeedHandoff = canModulate && !wheelEligible;
             if (wheelEligible) {
-                // 滑移率：以轮端原始纵向滑移率为主；同时用轮角速度换算一个等效滑移率并取较大者。
-                // 这样即使轮胎求解器把轮速“拉回”滚动状态，也能识别出车轮被制动扭矩抱死的趋势
-                // （WheelController 的独立轮速求解器只在扭矩超过车轮惯量/步长阈值时才真正锁死）。
-                float slipRatio = wheel.SlipRatio;
-                float wheelSurfaceSpeed = Mathf.Abs(wheel.AngularVelocity) * wheel.Radius;
-                float wheelBasedSlip = speedAbs > 1e-3f
-                    ? (speedAbs - wheelSurfaceSpeed) / speedAbs
-                    : 0f;
-                // 正 = 车轮比地面慢（制动滑移，可能抱死）
-                float slip = Mathf.Max(slipRatio, wheelBasedSlip);
                 if (slip > target + hysteresis) {
                     // 接近/已经抱死：快速卸压，让车轮恢复转动。
                     _absModifier[i] = Mathf.MoveToward(_absModifier[i],
@@ -300,6 +291,17 @@ public sealed class VehicleDrivingSystems {
         _aids.AbsActive = enabled && (activityCount > 0 || absWheelCount > 0);
     }
 
+    internal static bool TryMeasureBrakeSlip(float groundSpeed, float treadSpeed, out float slip) {
+        const float minPatchSpeed = 0.5f;
+        if (Mathf.Abs(groundSpeed) <= minPatchSpeed) {
+            slip = 0f;
+            return false;
+        }
+        // Positive slip means the tread is moving slower than this patch, in either travel direction.
+        slip = (groundSpeed - treadSpeed) / groundSpeed;
+        return true;
+    }
+
     /// <summary>
     /// ASR 驱动防滑：驱动轮加速滑移超过目标时削减 <see cref="WheelController.MotorTorque"/>，
     /// 滑移过大再对该轮加制动。削扭比例写入 <see cref="DriverAidState.TractionCutFraction"/>。
@@ -343,19 +345,25 @@ public sealed class VehicleDrivingSystems {
     /// 可选车身稳定辅助（ESC）：以“方向盘期望横摆率 vs 实际横摆率”的误差判断过度转向，
     /// 对产生反向横摆力矩的外侧前轮施加制动。默认关闭（<see cref="DrivingAidsPreset.StabilityControlEnabled"/>）。
     /// </summary>
-    private void ApplyStabilityControl(float speedAbs, float maxBrakeTorque) {
+    private void ApplyStabilityControl(float forwardSpeed, float speedAbs, float maxBrakeTorque) {
         if (!_aidsPreset.StabilityControlEnabled
             || speedAbs < _aidsPreset.StabilityMinSpeedMs
             || _frontWheels.Count == 0) {
             return;
         }
 
-        float steer = _vehicle?.Steering?.CurrentSteer ?? 0f;
-        // 期望横摆率 = 方向盘位置 × 车速 / 轴距（自行车模型），高速时按不足转向趋势折减。
-        // 注意 Godot +Y 正旋转 = 左转，而 steer > 0 = 右转，所以期望横摆率取负号。
-        float desiredYaw = -steer * speedAbs / _wheelbase;
-        float highSpeed = Mathf.Clamp(speedAbs / 25f, 0f, 1f);
-        desiredYaw *= Mathf.Lerp(1f, 0.55f, highSpeed);
+        // 用实际前轮平均转角 δ（已含速度敏感转向缩减）套入运动学自行车模型：
+        //   desiredYaw = -v * tan(δ) / L（Godot +Y 正旋转 = 左转，SteerAngle > 0 = 右转）。
+        // 带符号车速 forwardSpeed 自动兼容倒车时的横摆方向。
+        float steerDegSum = 0f;
+        foreach (WheelController wheel in _frontWheels) {
+            steerDegSum += wheel.SteerAngle;
+        }
+        float avgSteerRad = Mathf.DegToRad(steerDegSum / _frontWheels.Count);
+        float desiredYaw = -forwardSpeed * Mathf.Tan(avgSteerRad) / _wheelbase;
+        // 按物理侧向附着上限（μg/v）限制目标横摆率，避免高速时追逐物理上不可能达到的横摆率。
+        float maxPhysicalYaw = speedAbs > 1f ? 9.81f * 0.85f / speedAbs : 2f;
+        desiredYaw = Mathf.Clamp(desiredYaw, -maxPhysicalYaw, maxPhysicalYaw);
 
         float actualYaw = _vehicle?.YawRate ?? 0f;
         float yawError = actualYaw - desiredYaw;
@@ -363,7 +371,7 @@ public sealed class VehicleDrivingSystems {
             return;
         }
 
-        // 过度转向修正：正横摆误差 = 实际横摆偏左（左转过多）→ 制动右侧前轮（局部 -X 侧）产生右转（-Y）力矩。
+        // 过度转向修正：正横摆误差 = 实际横摆偏左 → 前进时制动右侧前轮（-X）产生右转（-Y）力矩；倒车时相反。
         float correction = Mathf.Clamp(Mathf.Abs(yawError) * _aidsPreset.StabilityGain, 0f, 1f)
                            * maxBrakeTorque
                            * Mathf.Clamp(_aidsPreset.StabilityMaxBrakeFraction, 0f, 1f);
@@ -371,7 +379,8 @@ public sealed class VehicleDrivingSystems {
             return;
         }
 
-        float wantedSide = -Mathf.Sign(yawError);
+        float travelSign = forwardSpeed >= 0f ? 1f : -1f;
+        float wantedSide = -Mathf.Sign(yawError) * travelSign;
         bool applied = false;
         foreach (WheelController wheel in _frontWheels) {
             if (!wheel.IsGrounded || Mathf.Abs(wheel.Position.X) < 0.05f) {

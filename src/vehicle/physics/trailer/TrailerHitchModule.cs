@@ -4,9 +4,8 @@ namespace BusDriver.Vehicle;
 
 /// <summary>
 /// Fifth-wheel hitch for a towing vehicle. Attach as a child of the tractor's
-/// <see cref="VehicleController"/>. Creates a <see cref="Generic6DofJoint3D"/> at the coupling point
-/// that locks all translation, frees yaw (and optionally limits pitch / locks roll), and slaves the
-/// trailer's brake input to the tractor.
+/// <see cref="VehicleController"/>. Creates a 6DOF joint with fixed anchors in both body frames,
+/// limits relative rotation and slaves the trailer's brake input to the tractor.
 ///
 /// Ported in spirit from NWH TrailerHitchModule.
 /// </summary>
@@ -16,7 +15,7 @@ public partial class TrailerHitchModule : Node {
     [Export] public Vector3 AttachmentOffset = new(0f, 1.05f, -2.5f);
 
     /// <summary>Optional pre-assigned trailer to couple with.</summary>
-    [Export] public NodePath TrailerModulePath;
+    [Export] public NodePath TrailerModulePath = new();
 
     /// <summary>Distance within which a trailer kingpin can be coupled, metres.</summary>
     [Export] public float AttachRange = 0.7f;
@@ -24,17 +23,27 @@ public partial class TrailerHitchModule : Node {
     /// <summary>Couple the assigned trailer automatically when the scene starts.</summary>
     [Export] public bool AttachOnReady = true;
 
-    /// <summary>Lock yaw too (for articulated buses / rigid couplings).</summary>
+    /// <summary>Articulated-bus yaw hinge mode (uses tighter <see cref="ArticulatedYawLimit"/> instead of semi-trailer yaw).</summary>
     [Export] public bool UseHingeJoint;
 
     /// <summary>Maximum trailer pitch relative to the tractor, radians.</summary>
     [Export] public float PitchLimit = 0.18f;
 
-    private VehicleController _tractor;
-    private TrailerModule _trailer;
-    private Generic6DofJoint3D _joint;
+    /// <summary>Maximum semi-trailer yaw angle before mechanical stop (prevents 180° jackknife clipping), radians (~83°).</summary>
+    [Export] public float YawLimit = 1.45f;
 
-    public bool Attached => _joint != null && IsInstanceValid(_joint);
+    /// <summary>Maximum articulated-bus yaw angle when <see cref="UseHingeJoint"/> is true, radians (~50°).</summary>
+    [Export] public float ArticulatedYawLimit = 0.87f;
+
+    /// <summary>Small roll compliance so tractor/trailer suspensions do not fight an over-constrained rigid roll lock, radians (~4.6°).</summary>
+    [Export] public float RollLimit = 0.08f;
+
+    private VehicleController? _tractor;
+    private TrailerModule? _trailer;
+    private Rid _joint;
+    private Rid _coupledBody;
+
+    public bool Attached => _joint.IsValid;
 
     public Vector3 AttachmentGlobal => _tractor != null ? _tractor.GlobalTransform * AttachmentOffset : Vector3.Zero;
 
@@ -44,12 +53,17 @@ public partial class TrailerHitchModule : Node {
             GD.PushError($"{Name}: TrailerHitchModule must be a child of a VehicleController.");
             return;
         }
-        if (TrailerModulePath != null && !TrailerModulePath.IsEmpty) {
+        bool explicitlyAssigned = _trailer != null;
+        if (!explicitlyAssigned && !TrailerModulePath.IsEmpty) {
             _trailer = GetNodeOrNull<TrailerModule>(TrailerModulePath);
         }
-        if (AttachOnReady && _trailer != null) {
-            CallDeferred(nameof(TryAttach));
+        if (_trailer != null && (AttachOnReady || explicitlyAssigned)) {
+            CallDeferred(nameof(TryAssignedAttach));
         }
+    }
+
+    public override void _ExitTree() {
+        Detach();
     }
 
     public override void _PhysicsProcess(double delta) {
@@ -67,58 +81,80 @@ public partial class TrailerHitchModule : Node {
             }
         }
 
-        if (Attached && _trailer != null) {
-            SlaveTrailerInput();
+        if (Attached) {
+            if (_trailer is { } module && IsInstanceValid(module)
+                && IsInstanceValid(module.Trailer) && module.Trailer.IsInsideTree()) {
+                SlaveTrailerInput(_tractor, module.Trailer);
+            } else {
+                Detach();
+            }
         }
     }
 
-    private void SlaveTrailerInput() {
-        VehicleInputState trailerInput = _trailer.Trailer.Input;
+    private static void SlaveTrailerInput(VehicleController tractor, VehicleController trailer) {
+        VehicleInputState trailerInput = trailer.Input;
         trailerInput.Throttle = 0f;
-        trailerInput.Brake = _tractor.Input.Brake;
-        trailerInput.Handbrake = _tractor.Input.Handbrake;
+        trailerInput.Brake = tractor.Input.Brake;
+        trailerInput.Handbrake = tractor.Input.Handbrake;
+        // Mirror the tractor's pneumatic spring parking-brake request so M-key parking locks the trailer too.
+        trailer.SetParkingBrakeRequested(tractor.DrivingSystems?.ParkingBrakeRequested ?? false);
     }
 
-    /// <summary>Assigns a specific trailer; couples on the next physics flush unless <see cref="AttachOnReady"/> handles it.</summary>
+    /// <summary>Assigns a specific trailer and tries to couple after both bodies are ready.</summary>
     public void CoupleTo(TrailerModule module) {
-        _trailer = module;
-        if (!AttachOnReady) {
-            CallDeferred(nameof(TryAttach));
-        }
-    }
-
-    /// <summary>Attempts to couple with the assigned (or nearest in-range) trailer.</summary>
-    public void TryAttach() {
-        if (Attached || _tractor == null) {
+        if (Attached) {
             return;
         }
-        if (_trailer == null) {
-            _trailer = FindTrailerInRange();
+        _trailer = module;
+        if (IsNodeReady()) {
+            CallDeferred(nameof(TryAssignedAttach));
         }
-        if (_trailer == null || _trailer.Trailer == null) {
+    }
+
+    private void TryAssignedAttach() => TryAttach(AttachOnReady);
+
+    /// <summary>Attempts to couple with the assigned (or nearest in-range) trailer.</summary>
+    public void TryAttach() => TryAttach(false);
+
+    private void TryAttach(bool snapAssignedTrailer) {
+        if (Attached || _tractor == null || !IsInsideTree()) {
+            return;
+        }
+        if (_trailer == null || !IsInstanceValid(_trailer)
+            || (!snapAssignedTrailer && (_trailer.Attached || _trailer.KingpinGlobal.DistanceTo(AttachmentGlobal) > AttachRange))) {
+            TrailerModule? nearby = FindTrailerInRange();
+            if (nearby != null) {
+                _trailer = nearby;
+            }
+        }
+        if (_trailer is not { Attached: false, Trailer: { } trailer }
+            || !IsInstanceValid(trailer) || !trailer.IsInsideTree() || trailer == _tractor) {
             return;
         }
 
         float distance = _trailer.KingpinGlobal.DistanceTo(AttachmentGlobal);
-        if (!AttachOnReady && distance > AttachRange) {
+        float yawLimit = Mathf.Clamp(UseHingeJoint ? ArticulatedYawLimit : YawLimit, 0.1f, Mathf.Pi);
+        Vector3 trailerForward = _tractor.GlobalBasis.Orthonormalized().Inverse() * trailer.GlobalBasis.Z;
+        float yaw = Mathf.Atan2(trailerForward.X, trailerForward.Z);
+        if ((!snapAssignedTrailer && distance > AttachRange) || Mathf.Abs(yaw) > yawLimit) {
             return;
         }
 
-        Attach();
+        Attach(_tractor, _trailer, trailer, yawLimit);
     }
 
-    private TrailerModule FindTrailerInRange() {
-        Node scene = GetTree().CurrentScene ?? _tractor.GetParent();
+    private TrailerModule? FindTrailerInRange() {
+        Node? scene = GetTree().CurrentScene ?? _tractor?.GetParent();
         if (scene == null) {
             return null;
         }
-        TrailerModule best = null;
+        TrailerModule? best = null;
         float bestDist = AttachRange;
         FindTrailerRecursive(scene, ref best, ref bestDist);
         return best;
     }
 
-    private void FindTrailerRecursive(Node node, ref TrailerModule best, ref float bestDist) {
+    private void FindTrailerRecursive(Node node, ref TrailerModule? best, ref float bestDist) {
         if (node is TrailerModule tm && tm.Trailer != null && !tm.Attached) {
             float d = tm.KingpinGlobal.DistanceTo(AttachmentGlobal);
             if (d < bestDist) {
@@ -131,83 +167,65 @@ public partial class TrailerHitchModule : Node {
         }
     }
 
-    private void Attach() {
-        VehicleController trailerVc = _trailer.Trailer;
-
+    private void Attach(VehicleController tractor, TrailerModule module, VehicleController trailer, float yawLimit) {
         // Snap the trailer so its kingpin meets the fifth wheel, preserving orientation.
-        Vector3 delta = _trailer.KingpinGlobal - AttachmentGlobal;
-        if (delta.LengthSquared() > 1e-6f) {
-            trailerVc.GlobalPosition -= delta;
-        }
+        trailer.GlobalPosition += AttachmentGlobal - module.KingpinGlobal;
 
-        // At rest (typical scene spawn) zero both bodies; otherwise match to avoid a coupling impulse.
-        float speed = _tractor.LinearVelocity.Length();
-        if (speed < 1f) {
-            _tractor.LinearVelocity = Vector3.Zero;
-            _tractor.AngularVelocity = Vector3.Zero;
-            trailerVc.LinearVelocity = Vector3.Zero;
-            trailerVc.AngularVelocity = Vector3.Zero;
-        } else {
-            PhysicsDirectBodyState3D tractorState = PhysicsServer3D.BodyGetDirectState(_tractor.GetRid());
-            trailerVc.LinearVelocity = tractorState.LinearVelocity;
-            trailerVc.AngularVelocity = tractorState.AngularVelocity;
-        }
+        // Match the velocities of the two anchors to avoid an impulse when coupling while moving.
+        Vector3 tractorCom = tractor.GlobalTransform * tractor.CenterOfMass;
+        Vector3 trailerCom = trailer.GlobalTransform * trailer.CenterOfMass;
+        trailer.AngularVelocity = tractor.AngularVelocity;
+        trailer.LinearVelocity = tractor.LinearVelocity + tractor.AngularVelocity.Cross(trailerCom - tractorCom);
 
-        _joint = new Generic6DofJoint3D { Name = $"Hitch_{_tractor.Name}_{trailerVc.Name}" };
-        Node parent = _tractor.GetParent() ?? (Node)_tractor;
-        parent.AddChild(_joint);
+        Rid tractorBody = tractor.GetRid();
+        Rid trailerBody = trailer.GetRid();
+        _coupledBody = trailerBody;
+        _joint = PhysicsServer3D.JointCreate();
+        // Both frames use their own chassis axes. Zero joint yaw always means straight, even when
+        // the kingpin is coupled while the trailer is already turning.
+        PhysicsServer3D.JointMakeGeneric6Dof(_joint,
+            tractorBody, new Transform3D(Basis.Identity, AttachmentOffset),
+            trailerBody, new Transform3D(Basis.Identity, module.KingpinOffset));
+        ConfigureJointAxis(Vector3.Axis.X, Mathf.Max(PitchLimit, 0f));
+        ConfigureJointAxis(Vector3.Axis.Y, yawLimit);
+        ConfigureJointAxis(Vector3.Axis.Z, Mathf.Max(RollLimit, 0f));
+        PhysicsServer3D.JointDisableCollisionsBetweenBodies(_joint, true);
 
-        _joint.GlobalTransform = new Transform3D(_tractor.GlobalTransform.Basis, AttachmentGlobal);
-        ConfigureJoint(_joint);
-
-        _joint.NodeA = _joint.GetPathTo(_tractor);
-        _joint.NodeB = _joint.GetPathTo(trailerVc);
-
-        _tractor.AddExclusion(trailerVc.GetRid());
-        trailerVc.AddExclusion(_tractor.GetRid());
-
-        _trailer.OnAttach();
+        tractor.AddExclusion(trailerBody);
+        trailer.AddExclusion(tractorBody);
+        module.OnAttach();
+        SlaveTrailerInput(tractor, trailer);
     }
 
-    private void ConfigureJoint(Generic6DofJoint3D joint) {
-        // Lock all translation.
-        joint.SetFlagX(Generic6DofJoint3D.Flag.EnableLinearLimit, true);
-        joint.SetFlagY(Generic6DofJoint3D.Flag.EnableLinearLimit, true);
-        joint.SetFlagZ(Generic6DofJoint3D.Flag.EnableLinearLimit, true);
-        joint.SetParamX(Generic6DofJoint3D.Param.LinearLowerLimit, 0f);
-        joint.SetParamX(Generic6DofJoint3D.Param.LinearUpperLimit, 0f);
-        joint.SetParamY(Generic6DofJoint3D.Param.LinearLowerLimit, 0f);
-        joint.SetParamY(Generic6DofJoint3D.Param.LinearUpperLimit, 0f);
-        joint.SetParamZ(Generic6DofJoint3D.Param.LinearLowerLimit, 0f);
-        joint.SetParamZ(Generic6DofJoint3D.Param.LinearUpperLimit, 0f);
-
-        // Pitch (about lateral X): limited nodding.
-        joint.SetFlagX(Generic6DofJoint3D.Flag.EnableAngularLimit, true);
-        joint.SetParamX(Generic6DofJoint3D.Param.AngularLowerLimit, -PitchLimit);
-        joint.SetParamX(Generic6DofJoint3D.Param.AngularUpperLimit, PitchLimit);
-
-        // Yaw (about vertical Y): free for a semi-trailer, locked for a rigid/articulated coupling.
-        joint.SetFlagY(Generic6DofJoint3D.Flag.EnableAngularLimit, UseHingeJoint);
-        if (UseHingeJoint) {
-            joint.SetParamY(Generic6DofJoint3D.Param.AngularLowerLimit, 0f);
-            joint.SetParamY(Generic6DofJoint3D.Param.AngularUpperLimit, 0f);
-        }
-
-        // Roll (about longitudinal Z): locked.
-        joint.SetFlagZ(Generic6DofJoint3D.Flag.EnableAngularLimit, true);
-        joint.SetParamZ(Generic6DofJoint3D.Param.AngularLowerLimit, 0f);
-        joint.SetParamZ(Generic6DofJoint3D.Param.AngularUpperLimit, 0f);
+    private void ConfigureJointAxis(Vector3.Axis axis, float angularLimit) {
+        PhysicsServer3D.Generic6DofJointSetFlag(_joint, axis, PhysicsServer3D.G6DofJointAxisFlag.EnableLinearLimit, true);
+        PhysicsServer3D.Generic6DofJointSetParam(_joint, axis, PhysicsServer3D.G6DofJointAxisParam.LinearLowerLimit, 0f);
+        PhysicsServer3D.Generic6DofJointSetParam(_joint, axis, PhysicsServer3D.G6DofJointAxisParam.LinearUpperLimit, 0f);
+        PhysicsServer3D.Generic6DofJointSetFlag(_joint, axis, PhysicsServer3D.G6DofJointAxisFlag.EnableAngularLimit, true);
+        PhysicsServer3D.Generic6DofJointSetParam(_joint, axis, PhysicsServer3D.G6DofJointAxisParam.AngularLowerLimit, -angularLimit);
+        PhysicsServer3D.Generic6DofJointSetParam(_joint, axis, PhysicsServer3D.G6DofJointAxisParam.AngularUpperLimit, angularLimit);
     }
 
     public void Detach() {
-        if (_joint != null && IsInstanceValid(_joint)) {
-            if (_trailer != null) {
-                _tractor.RemoveExclusion(_trailer.Trailer.GetRid());
-                _trailer.Trailer.RemoveExclusion(_tractor.GetRid());
-                _trailer.OnDetach();
+        if (!Attached) {
+            return;
+        }
+        PhysicsServer3D.FreeRid(_joint);
+        _joint = default;
+        if (_tractor is { } tractor && IsInstanceValid(tractor)) {
+            tractor.RemoveExclusion(_coupledBody);
+        }
+        _coupledBody = default;
+        if (_trailer is { } module && IsInstanceValid(module) && IsInstanceValid(module.Trailer)) {
+            VehicleController trailer = module.Trailer;
+            if (_tractor is { } towingVehicle && IsInstanceValid(towingVehicle)) {
+                trailer.RemoveExclusion(towingVehicle.GetRid());
             }
-            _joint.QueueFree();
-            _joint = null;
+            trailer.Input.Brake = 0f;
+            trailer.Input.Handbrake = 0f;
+            // Losing the supply line requests the trailer's fail-safe spring brakes.
+            trailer.SetParkingBrakeRequested(true);
+            module.OnDetach();
         }
     }
 }

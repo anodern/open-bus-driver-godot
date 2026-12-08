@@ -123,6 +123,8 @@ public sealed class BrakeController {
     }
 
     private readonly List<float> _serviceTorquePerWheel = new();
+    private bool[] _frontMask = System.Array.Empty<bool>();
+    private float[] _axleShare = System.Array.Empty<float>();
 
     /// <summary>
     /// 本步各轮“服务制动摩擦扭矩需求”(N·m)，**ABS 之前**、不含驻车与缓速器：
@@ -228,8 +230,9 @@ public sealed class BrakeController {
                 Mathf.Max(_air.CompressorRateBarPerSecond, 0f) * dt);
         }
 
-        // ---- 管路压力按 apply/release 速率跟随踏板命令 ----
-        float targetBar = brake * Mathf.Max(_air.MaxServicePressureBar, 0f);
+        // ---- 管路压力按 apply/release 速率跟随踏板命令，并受储气筒可用气压约束 ----
+        float available = Mathf.Max(0f, _reservoirBar - Mathf.Max(_air.ServicePressureSafetyMarginBar, 0f));
+        float targetBar = Mathf.Min(brake * Mathf.Max(_air.MaxServicePressureBar, 0f), available);
         float previous = _serviceBar;
         float rate = targetBar > _serviceBar
             ? Mathf.Max(_air.ApplyRateBarPerSecond, 0f)
@@ -242,9 +245,16 @@ public sealed class BrakeController {
                 _reservoirBar - (_serviceBar - previous) * _air.ReservoirConsumptionPerBar);
         }
 
-        // ---- 储气筒余量限制实际可用压力；压力越低制动力越弱 ----
-        float available = Mathf.Max(0f, _reservoirBar - Mathf.Max(_air.ServicePressureSafetyMarginBar, 0f));
-        BrakePressureBar = Mathf.Min(_serviceBar, available);
+        // ---- 储气筒余量限制 + 继动阀一阶滞后得到气室实际作用压力 ----
+        float clampedChamberTarget = Mathf.Min(_serviceBar,
+            Mathf.Max(0f, _reservoirBar - Mathf.Max(_air.ServicePressureSafetyMarginBar, 0f)));
+        float relayLag = Mathf.Max(_air.RelayValveLagSeconds, 0f);
+        if (relayLag > 1e-4f) {
+            float alpha = 1f - Mathf.Exp(-dt / relayLag);
+            BrakePressureBar = Mathf.Lerp(BrakePressureBar, clampedChamberTarget, alpha);
+        } else {
+            BrakePressureBar = clampedChamberTarget;
+        }
 
         // ---- 弹簧驻车制动：手柄请求或储气筒压力不足时抱死（fail-safe）----
         bool springWanted = ParkingBrakeRequested
@@ -280,13 +290,18 @@ public sealed class BrakeController {
         bool legacy = !_air.AirBrakes;
 
         int count = axles.Count;
+        if (_frontMask.Length != count) {
+            _frontMask = new bool[count];
+            _axleShare = new float[count];
+        }
 
-        // 前轴组：优先取转向轴；没有转向轴时（挂车、全驱车）不区分前后。
-        var frontMask = new bool[count];
+        // 前轴组：仅取正向转向的前轴（排除后随动反相转向轴 SteerCoefficient < 0）；
+        // 没有前转向轴时（挂车、全驱车）不区分前后。
         int frontCount = 0;
         for (int i = 0; i < count; i++) {
-            if (!trailer && axles[i].Preset.IsSteering) {
-                frontMask[i] = true;
+            bool isFront = !trailer && axles[i].Preset.IsSteering && axles[i].Preset.SteerCoefficient > 0f;
+            _frontMask[i] = isFront;
+            if (isFront) {
                 frontCount++;
             }
         }
@@ -312,7 +327,7 @@ public sealed class BrakeController {
         }
 
         // ---- 轴向份额（沿左右各轮共享；sum(share)=1）----
-        float[] share = new float[count];
+        float[] share = _axleShare;
         if (trailer || frontCount == 0) {
             // 挂车 / 无转向轴：各轴平均分配
             float equal = 1f / count;
@@ -326,13 +341,13 @@ public sealed class BrakeController {
             // 载荷感知比例阀：按后轴实际载荷 / 额定后轴载荷修正后轴份额，再归一化。
             float rearLoad = 0f;
             for (int i = 0; i < count; i++) {
-                if (!frontMask[i]) {
+                if (!_frontMask[i]) {
                     rearLoad += Mathf.Max(axles[i].Load, 0f);
                 }
             }
             float loadFactor = 1f;
             if (_air.LoadSensingProportioning && _air.LoadSensingStrength > 0f && rearLoad > 1f) {
-                float nominalRearLoad = EstimateNominalRearLoad(axles, frontMask);
+                float nominalRearLoad = EstimateNominalRearLoad(axles, _frontMask);
                 if (nominalRearLoad > 1f) {
                     // 后轴实际载荷偏离额定值 → 后轴份额相应增减，强度由 LoadSensingStrength 控制
                     float ratio = Mathf.Clamp(rearLoad / nominalRearLoad, 0.5f, 1.15f);
@@ -350,15 +365,20 @@ public sealed class BrakeController {
             float frontPer = frontShare / sum / frontCount;
             float rearPer = rearCount > 0 ? sensedRear / sum / rearCount : 0f;
             for (int i = 0; i < count; i++) {
-                share[i] = frontMask[i] ? frontPer : rearPer;
+                share[i] = _frontMask[i] ? frontPer : rearPer;
             }
         }
 
         float airServiceTotal = 0f;
         for (int i = 0; i < count; i++) {
             VehicleAxle axle = axles[i];
-            // 2 × 轴份额：份额 0.5/0.5 时每个车轮拿到其额定 MaxBrakeTorque。
-            float servicePerWheel = Mathf.Max(2f * share[i] * pressureFraction * baseBrakeTorque
+            // count × 轴份额：均分时每轴均获 1.0 × MaxBrakeTorque（2 轴保持 2×share，3 轴挂车/客车不再缩水）。
+            // 对非均分多轴限制单轴放大倍率上限，防止 3 轴车单前轴拿到过高比例过早抱死。
+            float axleScale = count * share[i];
+            if (count > 2) {
+                axleScale = Mathf.Min(axleScale, 1.35f);
+            }
+            float servicePerWheel = Mathf.Max(axleScale * pressureFraction * baseBrakeTorque
                                               * Mathf.Max(axle.Preset.BrakeCoefficient, 0f), 0f);
             float park = Mathf.Max(parkFraction * handbrakeTorque
                                    * Mathf.Max(axle.Preset.HandbrakeCoefficient, 0f), 0f);

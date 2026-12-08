@@ -71,6 +71,9 @@ public static class VehicleSpawnHelper {
         vehicle.Position = pos;
         vehicle.LinearVelocity = Vector3.Zero;
         vehicle.AngularVelocity = Vector3.Zero;
+        foreach (WheelController wheel in vehicle.GetWheels()) {
+            wheel.ResetRuntimeState(RestCompression);
+        }
     }
 
     /// <summary>
@@ -114,6 +117,9 @@ public static class VehicleSpawnHelper {
         replacement.Rotation = rotation;
         replacement.LinearVelocity = Vector3.Zero;
         replacement.AngularVelocity = Vector3.Zero;
+        foreach (WheelController wheel in replacement.GetWheels()) {
+            wheel.ResetRuntimeState(RestCompression);
+        }
     }
 
     /// <summary>

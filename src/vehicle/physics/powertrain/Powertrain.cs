@@ -336,7 +336,7 @@ public sealed class Powertrain {
 
     /// <summary>Advances one physics step and writes the drive torque to the driven wheels.</summary>
     public void Update(float throttle, float clutchInput, bool shiftUp, bool shiftDown,
-        float forwardSpeed, float dt) {
+        float forwardSpeed, float dt, bool parkingBrakeEngaged = false) {
         if (dt < 1e-6f) {
             dt = 1e-6f;
         }
@@ -345,13 +345,13 @@ public sealed class Powertrain {
             UpdateLegacy(throttle, clutchInput, shiftUp, shiftDown, forwardSpeed, dt);
             return;
         }
-        UpdatePhysical(throttle, clutchInput, shiftUp, shiftDown, forwardSpeed, dt);
+        UpdatePhysical(throttle, clutchInput, shiftUp, shiftDown, forwardSpeed, dt, parkingBrakeEngaged);
     }
 
     // ---- Physical transmission step -------------------------------------------------------------
 
     private void UpdatePhysical(float throttle, float clutchInput, bool shiftUp, bool shiftDown,
-        float forwardSpeed, float dt) {
+        float forwardSpeed, float dt, bool parkingBrakeEngaged) {
         float drivetrainOmega = 0f;
         for (int i = 0; i < _axleDiffs.Count; i++) {
             drivetrainOmega += _axleDiffs[i].AverageAngularVelocity * _axleBias[i];
@@ -365,6 +365,12 @@ public sealed class Powertrain {
         float outputOmega = _avgWheelRadius > 0.01f
             ? forwardSpeed / _avgWheelRadius * _finalDrive
             : drivetrainOmega * _finalDrive;
+        if (EngineStalled) {
+            // At rest the sprung body can rock after a brake release while the driven wheels
+            // stay still. Only wheel rotation can turn a dead engine through a closed clutch.
+            float roadSpeedWeight = Mathf.SmoothStep(0.08f, 0.15f, Mathf.Abs(forwardSpeed));
+            outputOmega = Mathf.Lerp(drivetrainOmega * _finalDrive, outputOmega, roadSpeedWeight);
+        }
         if (!float.IsFinite(outputOmega)) {
             outputOmega = 0f;
         }
@@ -402,7 +408,7 @@ public sealed class Powertrain {
             ExhaustBrakeRequested = _exhaustBrakeRequested,
             MotorTorqueNm = 0f,
             AmbientTemperatureC = AmbientTemperatureC,
-            ParkingBrakeEngaged = false,
+            ParkingBrakeEngaged = parkingBrakeEngaged,
             Paused = false,
         };
 
@@ -429,7 +435,12 @@ public sealed class Powertrain {
 
         float outputTorque = float.IsFinite(result.OutputTorqueNm) ? result.OutputTorqueNm : 0f;
         float efficiency = result.EngagedGear < 0 ? _reverseEfficiency : _forwardEfficiency;
-        float wheelTorque = outputTorque * _finalDrive * efficiency;
+        // Power flowing engine -> wheels loses efficiency (* eta); power flowing wheels -> engine
+        // (engine/exhaust braking) adds driveline drag (/ eta).
+        bool engineBrakingFlow = outputTorque * outputOmega < -1e-2f;
+        float wheelTorque = engineBrakingFlow
+            ? outputTorque * _finalDrive / efficiency
+            : outputTorque * _finalDrive * efficiency;
         if (!float.IsFinite(wheelTorque)) {
             wheelTorque = 0f;
         }
@@ -444,7 +455,7 @@ public sealed class Powertrain {
                      $"v={forwardSpeed:0.##} outOmega={outputOmega:0.##}");
         }
         for (int i = 0; i < _axleDiffs.Count; i++) {
-            _axleDiffs[i].Distribute(wheelTorque * (_axleBias[i] / _totalBias));
+            _axleDiffs[i].Distribute(wheelTorque * (_axleBias[i] / _totalBias), dt);
         }
 
         UpdatePhysicalTelemetry(result, efficiency);
@@ -611,7 +622,7 @@ public sealed class Powertrain {
                 _axleDiffs[i].OutputB.ApplyMotorTorque(0f);
             } else {
                 float axleTorque = wheelTorque * (_axleBias[i] / _totalBias);
-                _axleDiffs[i].Distribute(axleTorque);
+                _axleDiffs[i].Distribute(axleTorque, dt);
             }
         }
 

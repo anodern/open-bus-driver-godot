@@ -116,6 +116,80 @@ public partial class VehicleSystemsTestScene : Node3D {
         await RunS7DebugInterlockAsync();
         await RunS8PedalRampAsync();
         await RunS9MirrorsAsync();
+        RunS10ChassisCalibration();
+    }
+
+    private void RunS10ChassisCalibration() {
+        const string id = "S10";
+        using var left = new WheelController { Preset = new WheelPreset(), MotorTorque = 1200f };
+        using var right = new WheelController { Preset = new WheelPreset() };
+        left.ApplyPreset();
+        right.ApplyPreset();
+        left.StepFriction(_vehicle, Vector3.Zero, _vehicle.Mass, 1f, _dt);
+        var diff = new DifferentialComponent(new WheelComponent(left), new WheelComponent(right),
+            DifferentialType.Locked) { LockStiffness = 1e6f };
+        diff.Distribute(1000f, _dt);
+        left.MotorTorque *= 0.5f;
+        Check(id, "one-wheel ASR leaves the differential torque pair intact",
+            left.DifferentialTorque < 0f && right.DifferentialTorque == -left.DifferentialTorque
+            && left.MotorTorque + right.MotorTorque == 750f,
+            $"source={left.MotorTorque + right.MotorTorque:F1} Nm, coupling={left.DifferentialTorque:F1} Nm");
+        float coupling = left.DifferentialTorque;
+        diff.Distribute(1000f, 2f * _dt);
+        Check(id, "differential stability bound uses the current time step",
+            Mathf.IsEqualApprox(left.DifferentialTorque, 0.5f * coupling),
+            $"coupling={coupling:F1}→{left.DifferentialTorque:F1} Nm");
+
+        VehiclePreset bus = VehiclePresetFactory.CityBus2Axle();
+        bus.BrakeSystem.FrontBrakeShare = 0.8f;
+        bus.BrakeSystem.LoadSensingProportioning = false;
+        var brakes = new BrakeController(bus);
+        brakes.Update(1f, 0f, new List<VehicleAxle> {
+            new(bus.Axles[0], left, right),
+            new(bus.Axles[1], left, right),
+        }, _dt);
+        float frontScale = brakes.ServiceBrakeTorquePerWheel[0]
+                           / (bus.MaxBrakeTorque * brakes.Pressure * bus.Axles[0].BrakeCoefficient);
+        Check(id, "two-axle brake bias keeps the 2 × share mapping",
+            Mathf.IsEqualApprox(frontScale, 1.6f), $"front multiplier={frontScale:F3}");
+        bool turningInnerWheel = VehicleDrivingSystems.TryMeasureBrakeSlip(0.4f, 0.4f, out _);
+        bool rollingOuterWheel = VehicleDrivingSystems.TryMeasureBrakeSlip(2.5f, 2.5f, out float outerSlip);
+        bool reversingWheel = VehicleDrivingSystems.TryMeasureBrakeSlip(-2.5f, -1.5f, out float reverseSlip);
+        Check(id, "ABS rejects a near-stationary patch and uses signed speed in reverse",
+            !turningInnerWheel && rollingOuterWheel && outerSlip == 0f && reversingWheel
+            && Mathf.IsEqualApprox(reverseSlip, 0.4f),
+            $"inner active={turningInnerWheel}, outer slip={outerSlip:F2}, reverse slip={reverseSlip:F2}");
+
+        (float pushBefore, float unloadBefore) = VehicleAxle.ResolveBarLoads(4000f, 12000f, 1f);
+        (float pushAfter, float unloadAfter) = VehicleAxle.ResolveBarLoads(4000f, 12000f, 0f);
+        Check(id, "anti-roll transfer is continuous at wheel lift",
+            Mathf.Abs(pushBefore - pushAfter) <= 1f && unloadBefore <= 1f && unloadAfter == 0f && pushAfter > 0f,
+            $"compressed side={pushBefore:F1}→{pushAfter:F1} N");
+
+        VehiclePreset threeAxle = VehiclePresetFactory.Tractor6x4();
+        threeAxle.Axles[0].PositionZ = 4f;
+        threeAxle.Axles[1].PositionZ = -2f;
+        threeAxle.Axles[2].PositionZ = -4f;
+        threeAxle.CenterOfMass = new Vector3(0f, 1f, 3f);
+        float[] loads = VehiclePresetBuilder.EstimateAxleLoads(threeAxle);
+        float totalLoad = loads[0] + loads[1] + loads[2];
+        float axleMoment = 4f * loads[0] - 2f * loads[1] - 4f * loads[2];
+        Check(id, "three-axle loads stay nonnegative and satisfy force and moment equilibrium",
+            loads[2] == 0f && Mathf.IsEqualApprox(totalLoad, threeAxle.Mass * 9.81f)
+            && Mathf.IsEqualApprox(axleMoment, 3f * totalLoad),
+            $"load={totalLoad:F1} N, moment={axleMoment:F1} Nm");
+
+        VehiclePresetBuilder.ScaleSuspensionForMass(threeAxle);
+        WheelPreset wheel = threeAxle.Axles[0].Wheel;
+        float spring = wheel.SpringMaxForce;
+        float damper = wheel.DamperBumpSlow;
+        float nominal = threeAxle.TireModel.NominalLoad;
+        VehiclePresetBuilder.ApplyMassDelta(threeAxle, -0.25f * threeAxle.Mass);
+        Check(id, "reducing mass recalibrates spring, damper and nominal load together",
+            Mathf.IsEqualApprox(wheel.SpringMaxForce / spring, 0.75f)
+            && Mathf.IsEqualApprox(wheel.DamperBumpSlow / damper, 0.75f)
+            && Mathf.IsEqualApprox(threeAxle.TireModel.NominalLoad / nominal, 0.75f),
+            $"spring={wheel.SpringMaxForce / spring:F3}, damper={wheel.DamperBumpSlow / damper:F3}, tyre={threeAxle.TireModel.NominalLoad / nominal:F3}");
     }
 
     // ---- world / vehicle ---------------------------------------------------------------------

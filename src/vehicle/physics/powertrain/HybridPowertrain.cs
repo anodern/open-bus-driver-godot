@@ -67,6 +67,7 @@ public sealed class HybridPowertrain {
 
     private bool _chargePlugInserted;
     private bool _powerOnRequested = true;
+    private bool _exhaustBrakeRequested;
     private DriveSelector _selector = DriveSelector.Neutral;
     private float _ambientTempC;
     private bool _externalChargingSuppressed;
@@ -460,6 +461,12 @@ public sealed class HybridPowertrain {
         GD.Print($"{_preset.DisplayName}: charging plug {(inserted ? "inserted (drive interlocked, engine stop)" : "removed")}.");
     }
 
+    /// <summary>Sets the driver's exhaust-brake request for the hybrid's combustion engine.</summary>
+    public void SetEngineBrakeActive(bool active) {
+        _exhaustBrakeRequested = active;
+        _engine.ExhaustBrakeRequested = active;
+    }
+
     /// <summary>HV power on/off request (key). Power-off makes the HV state machine leave READY.</summary>
     public void SetPowerRequested(bool on) {
         _powerOnRequested = on;
@@ -824,7 +831,7 @@ public sealed class HybridPowertrain {
         _appliedGeneratorTorqueNm = Mathf.Max(0f, -_supervisor.GeneratorTorqueNm);
         LimitGeneratorToShaftSupply();
 
-        ApplyWheelDrive(wheelPathEngaged, totalRatio);
+        ApplyWheelDrive(wheelPathEngaged, totalRatio, dt);
 
         if (System.Environment.GetEnvironmentVariable("BUSDRIVER_HYBRID_DEBUG") == "1"
             && (++_debugFrame % 20) == 0) {
@@ -1028,6 +1035,7 @@ public sealed class HybridPowertrain {
             EnginePresent = true,
             EngineStartRequest = engineStartRequest,
             EngineStopRequest = engineStopRequest,
+            ExhaustBrakeRequested = _exhaustBrakeRequested,
             MotorTorqueNm = motorTorque,
             AmbientTemperatureC = _ambientTempC,
             ParkingBrakeEngaged = ParkingBrakeEngaged(vehicle),
@@ -1121,7 +1129,7 @@ public sealed class HybridPowertrain {
         _lastWheelTorqueTotal = _wheelTorqueSlewedNm;
         for (int i = 0; i < _drivenAxles.Count; i++) {
             float share = _axleBias[i] / _totalBias;
-            _drivenAxles[i].Distribute(_wheelTorqueSlewedNm * share);
+            _drivenAxles[i].Distribute(_wheelTorqueSlewedNm * share, _lastAmtDt);
         }
     }
 
@@ -1535,7 +1543,7 @@ public sealed class HybridPowertrain {
     /// <summary>Forward speed cached for the regen fade / gating (set in BeginStep).</summary>
     private float _forwardSpeed;
 
-    private void ApplyWheelDrive(bool pathEngaged, float totalRatio) {
+    private void ApplyWheelDrive(bool pathEngaged, float totalRatio, float dt) {
         if (!pathEngaged || Mathf.Abs(totalRatio) < 1e-4f) {
             _lastWheelTorqueTotal = 0f;
             return;
@@ -1563,7 +1571,7 @@ public sealed class HybridPowertrain {
 
         for (int i = 0; i < _drivenAxles.Count; i++) {
             float share = _axleBias[i] / _totalBias;
-            _drivenAxles[i].Distribute(wheelTorqueTotal * share);
+            _drivenAxles[i].Distribute(wheelTorqueTotal * share, dt);
         }
     }
 
@@ -1622,9 +1630,11 @@ public sealed class HybridPowertrain {
             return 1f;
         }
         float actual = 0f;
-        for (int i = 0; i < wheels.Count; i++) {
-            if (i < _drivenWheelMask.Count && _drivenWheelMask[i]) {
-                actual += Mathf.Abs(wheels[i].MotorTorque);
+        for (int i = 0; i < _drivenAxleIndices.Count; i++) {
+            int leftIdx = _drivenAxleIndices[i] * 2;
+            int rightIdx = leftIdx + 1;
+            if (leftIdx >= 0 && rightIdx < wheels.Count) {
+                actual += Mathf.Abs(wheels[leftIdx].MotorTorque + wheels[rightIdx].MotorTorque);
             }
         }
         return Mathf.Clamp(actual / deliveredWheelTorque, 0f, 1f);

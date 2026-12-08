@@ -77,14 +77,25 @@ public static class VehicleLoader {
         AlignWheels(vehicle, axles);
         AttachWheelVisuals(vehicle, data.fwheelModel, data.rwheelModel, axles);
 
+        float[] referenceAxleLoads = VehiclePresetBuilder.EstimateAxleLoads(preset);
+        Node3D visualBody = vehicle.GetNodeOrNull<Node3D>("VisualBody");
+        Aabb? visualBounds = visualBody != null
+            && VehicleWheelVisualBuilder.TryComputeMeshAabbInRootSpace(visualBody, out Aabb bounds)
+            ? bounds
+            : null;
         if (preset.AutoCenterOfMass) {
             VehicleLoadLog.Section("Center of mass");
-            Node3D visualBody = vehicle.GetNodeOrNull<Node3D>("VisualBody");
-            if (!VehicleCenterOfMassEstimator.TryApply(vehicle, visualBody, preset)) {
+            if (!VehicleCenterOfMassEstimator.TryApply(vehicle, visualBounds, preset)) {
                 VehicleLoadLog.Warn(
                     $"Keeping preset CoM ({preset.CenterOfMass.X:F3}, {preset.CenterOfMass.Y:F3}, {preset.CenterOfMass.Z:F3})");
             }
         }
+        Vector3 halfExtents = preset.BodyColliderExtents;
+        vehicle.ApplyChassisInertia(visualBounds ?? new Aabb(preset.BodyColliderOffset - halfExtents, halfExtents * 2f));
+
+        // Re-calibrate suspension spring/load ratings after actual wheel alignment & CoM estimation,
+        // then push the updated WheelPreset values into each runtime WheelController.
+        RecalibrateSuspensionAfterLoad(vehicle, preset, referenceAxleLoads);
 
         VehicleSpawnHelper.PlaceAtRest(vehicle, groundY);
         vehicle.CameraProfile = VehicleCameraProfile.FromSii(data);
@@ -386,20 +397,31 @@ public static class VehicleLoader {
                 VehicleLoadLog.Warn("PMC has no collision blocks; keeping preset collider.");
                 return;
             }
-            PmcFile.PmcBlock block = pmc.Collisions[0];
-            VehicleCoordinateFix.MapBoxToVehicle(
-                block.Center, block.Size, block.Rotation,
-                out Vector3 center, out Vector3 size, out Vector3 rotationDegrees);
-
-            VehicleLoadLog.Info(
-                $"PMC box[0]: model center=({block.Center.x:F2},{block.Center.y:F2},{block.Center.z:F2}) " +
-                $"scale=({block.Size.x:F2},{block.Size.y:F2},{block.Size.z:F2})");
-            VehicleLoadLog.Info(
-                $"PMC box[0]: vehicle center=({center.X:F2},{center.Y:F2},{center.Z:F2}) " +
-                $"size=({size.X:F2},{size.Y:F2},{size.Z:F2})");
-            var shape = new BoxShape3D { Size = size };
-            vehicle.ApplyBodyCollider(shape, center, rotationDegrees);
-            VehicleLoadLog.Info("PMC collider applied to BodyCollider.");
+            var boxes = new System.Collections.Generic.List<(BoxShape3D Shape, Vector3 Position, Vector3 RotationRadians)>(pmc.Collisions.Length);
+            for (int i = 0; i < pmc.Collisions.Length; i++) {
+                PmcFile.PmcBlock block = pmc.Collisions[i];
+                VehicleCoordinateFix.MapBoxToVehicle(
+                    block.Center, block.Size, block.Rotation,
+                    out Vector3 center, out Vector3 size, out Vector3 rotationRadians);
+                if (size.X <= 1e-3f || size.Y <= 1e-3f || size.Z <= 1e-3f) {
+                    continue;
+                }
+                if (i == 0) {
+                    VehicleLoadLog.Info(
+                        $"PMC box[0]: model center=({block.Center.x:F2},{block.Center.y:F2},{block.Center.z:F2}) " +
+                        $"scale=({block.Size.x:F2},{block.Size.y:F2},{block.Size.z:F2})");
+                    VehicleLoadLog.Info(
+                        $"PMC box[0]: vehicle center=({center.X:F2},{center.Y:F2},{center.Z:F2}) " +
+                        $"size=({size.X:F2},{size.Y:F2},{size.Z:F2})");
+                }
+                boxes.Add((new BoxShape3D { Size = size }, center, rotationRadians));
+            }
+            if (boxes.Count == 0) {
+                VehicleLoadLog.Warn("PMC collision boxes had zero volume; keeping preset collider.");
+                return;
+            }
+            vehicle.ApplyBodyColliders(boxes);
+            VehicleLoadLog.Info($"PMC collider applied ({boxes.Count} box(es)).");
         } catch (Exception e) {
             VehicleLoadLog.Warn($"PMC collider failed ({pmcPath}): {e.Message}");
             VehicleLoadLog.Warn("Using preset BodyColliderExtents instead.");
@@ -430,6 +452,27 @@ public static class VehicleLoader {
             VehicleLoadLog.Info(
                 $"    WheelController {wheels[i * 2].Name}=({wheels[i * 2].Position.X:F3},{wheels[i * 2].Position.Y:F3},{wheels[i * 2].Position.Z:F3}) " +
                 $"{wheels[i * 2 + 1].Name}=({wheels[i * 2 + 1].Position.X:F3},{wheels[i * 2 + 1].Position.Y:F3},{wheels[i * 2 + 1].Position.Z:F3})");
+        }
+    }
+
+    static void RecalibrateSuspensionAfterLoad(VehicleController vehicle, VehiclePreset preset, float[] referenceAxleLoads) {
+        if (vehicle == null || preset == null) {
+            return;
+        }
+        var axles = vehicle.Axles;
+        for (int i = 0; i < axles.Count && i < preset.Axles.Count; i++) {
+            Vector3 leftPos = axles[i].Left.Position;
+            Vector3 rightPos = axles[i].Right.Position;
+            preset.Axles[i].PositionZ = 0.5f * (leftPos.Z + rightPos.Z);
+            preset.Axles[i].MountHeight = 0.5f * (leftPos.Y + rightPos.Y);
+            float track = Mathf.Abs(leftPos.X - rightPos.X);
+            if (track > 0.2f) {
+                preset.Axles[i].TrackWidth = track;
+            }
+        }
+        VehiclePresetBuilder.ScaleSuspensionForMass(preset, referenceAxleLoads);
+        foreach (WheelController wheel in vehicle.GetWheels()) {
+            wheel.ApplyPreset();
         }
     }
 

@@ -47,10 +47,14 @@ public sealed class Spring {
     public ExtensionState State;
 
     public float EvaluateForceFactor(float compression) {
+        float c = Mathf.Clamp(compression, 0f, 1f);
         if (ForceCurve != null) {
-            return ForceCurve.Sample(compression);
+            return ForceCurve.Sample(c);
         }
-        // Smoothstep: softer at the start of travel, full rate near bump-stop.
-        return compression * compression * (3f - 2f * compression);
+        // Strictly convex progressive spring + bump-stop:
+        // f(0)=0, f(0.35)=0.359 (matches RestCompression), f'(c) = 0.85 + c rises monotonically
+        // from 0.85 at droop to 1.35 at mid-travel and 1.85 at full bump-stop (never flattening
+        // to zero near bump-stop like smoothstep).
+        return 0.85f * c + 0.50f * c * c;
     }
 }

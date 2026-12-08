@@ -228,8 +228,9 @@ public static class VehiclePresetBuilder {
         if (preset == null || !float.IsFinite(extraMassKg) || Mathf.Abs(extraMassKg) < 1e-4f) {
             return;
         }
+        float[] referenceLoads = EstimateAxleLoads(preset);
         preset.Mass = Mathf.Max(preset.Mass + extraMassKg, 1f);
-        ScaleSuspensionForMass(preset);
+        ScaleSuspensionForMass(preset, referenceLoads);
     }
 
     /// <summary>
@@ -262,55 +263,126 @@ public static class VehiclePresetBuilder {
     }
 
     /// <summary>
-    /// 按质量与轴荷布局抬高每轮弹簧容量：牵引车默认值假设多轮分担，而两轴客车约 60% 重量在后轴。
+    /// 按质量与轴荷布局标定每轮弹簧与载荷容量（支持 2 轴及 3+ 轴按质心杠杆分配），并同步轮胎名义载荷。
     /// </summary>
-    static void ScaleSuspensionForMass(VehiclePreset preset) {
+    public static void ScaleSuspensionForMass(VehiclePreset preset) => ScaleSuspensionForMass(preset, null);
+
+    internal static void ScaleSuspensionForMass(VehiclePreset preset, float[]? referenceAxleLoads) {
         if (preset?.Axles == null || preset.Axles.Count == 0 || preset.Mass <= 0f) {
             return;
         }
 
-        const float gravity = 9.81f;
         const float springHeadroom = 2.6f;
         const float loadRatingHeadroom = 2.0f;
-        float totalWeight = preset.Mass * gravity;
+        float[] axleLoads = EstimateAxleLoads(preset);
+        float averageWheelLoad = preset.Mass * 9.81f / (axleLoads.Length * 2f);
+        // Keep a usable spring on an axle with zero estimated static load so it can take load in motion.
+        const float minLoadFraction = 0.1f;
+        float referenceLoadFloor = 0f;
+        if (referenceAxleLoads is { Length: > 0 }) {
+            foreach (float load in referenceAxleLoads) {
+                referenceLoadFloor += load;
+            }
+            referenceLoadFloor *= 0.5f * minLoadFraction / referenceAxleLoads.Length;
+        }
 
         for (int i = 0; i < preset.Axles.Count; i++) {
-            AxlePreset axle = preset.Axles[i];
-            if (axle.Wheel == null) {
+            WheelPreset? wheel = preset.Axles[i].Wheel;
+            if (wheel == null) {
                 continue;
             }
 
-            float axleWeight = EstimateAxleWeight(preset, i, totalWeight);
-            float perWheel = axleWeight * 0.5f;
-            axle.Wheel.SpringMaxForce = Mathf.Max(axle.Wheel.SpringMaxForce, perWheel * springHeadroom);
-            axle.Wheel.LoadRating = Mathf.Max(axle.Wheel.LoadRating, perWheel * loadRatingHeadroom);
+            float wheelLoad = Mathf.Max(axleLoads[i] * 0.5f, averageWheelLoad * minLoadFraction);
+            float referenceLoad = referenceAxleLoads is { Length: > 0 }
+                ? Mathf.Max(0.5f * referenceAxleLoads[Mathf.Min(i, referenceAxleLoads.Length - 1)], referenceLoadFloor)
+                : wheelLoad;
+            float loadScale = referenceLoad > 0f ? wheelLoad / referenceLoad : 1f;
+            // Seed the original preset with enough capacity, then keep its tuning relative to
+            // the actual per-wheel load when the mass or the axle geometry changes.
+            float springForce = referenceAxleLoads == null
+                ? Mathf.Max(wheel.SpringMaxForce, wheelLoad * springHeadroom)
+                : wheel.SpringMaxForce * loadScale;
+            float loadRating = referenceAxleLoads == null
+                ? Mathf.Max(wheel.LoadRating, wheelLoad * loadRatingHeadroom)
+                : wheel.LoadRating * loadScale;
+            // At the same travel, the spring-rate ratio is the ratio of the two force scales.
+            // Critical damping is proportional to sqrt(sprung mass × spring rate).
+            if (wheel.SpringMaxForce > 0f) {
+                float damperScale = Mathf.Sqrt(loadScale * (springForce / wheel.SpringMaxForce));
+                wheel.DamperBumpSlow *= damperScale;
+                wheel.DamperBumpFast *= damperScale;
+                wheel.DamperReboundSlow *= damperScale;
+                wheel.DamperReboundFast *= damperScale;
+            }
+            wheel.SpringMaxForce = springForce;
+            wheel.LoadRating = loadRating;
+        }
+
+        if (preset.TireModel != null) {
+            preset.TireModel.NominalLoad = averageWheelLoad;
         }
     }
 
-    static float EstimateAxleWeight(VehiclePreset preset, int axleIndex, float totalWeight) {
-        int count = preset.Axles.Count;
-        if (count <= 1) {
-            return totalWeight;
+    internal static float[] EstimateAxleLoads(VehiclePreset preset) {
+        int count = preset.Axles?.Count ?? 0;
+        if (count == 0) {
+            return System.Array.Empty<float>();
         }
 
-        if (count == 2) {
-            float zCom = preset.CenterOfMass.Z;
-            float z0 = preset.Axles[0].PositionZ;
-            float z1 = preset.Axles[1].PositionZ;
-            float zFront = z0 > z1 ? z0 : z1;
-            float zRear = z0 > z1 ? z1 : z0;
-            float span = zFront - zRear;
-            if (span < 0.1f) {
-                return totalWeight * 0.5f;
+        var loads = new float[count];
+        var active = new bool[count];
+        double minZ = double.PositiveInfinity;
+        double maxZ = double.NegativeInfinity;
+        for (int i = 0; i < count; i++) {
+            double z = preset.Axles[i].PositionZ;
+            minZ = System.Math.Min(minZ, z);
+            maxZ = System.Math.Max(maxZ, z);
+            active[i] = true;
+        }
+
+        // Outside the support span no nonnegative static solution exists. Use the nearest support.
+        double center = System.Math.Clamp(preset.CenterOfMass.Z, minZ, maxZ);
+        double totalWeight = Mathf.Max(preset.Mass, 0f) * 9.81;
+        int remaining = count;
+        // Minimum-norm equilibrium on the supported axles. Axles whose solution would pull down
+        // on the road are removed, then both equilibrium constraints are solved again.
+        while (true) {
+            double mean = 0d;
+            for (int i = 0; i < count; i++) {
+                if (active[i]) {
+                    mean += preset.Axles[i].PositionZ;
+                }
             }
+            mean /= remaining;
 
-            float rearWeight = totalWeight * (zFront - zCom) / span;
-            float frontWeight = totalWeight - rearWeight;
-            bool isFrontAxle = preset.Axles[axleIndex].PositionZ >= (zFront + zRear) * 0.5f;
-            return isFrontAxle ? frontWeight : rearWeight;
+            double variance = 0d;
+            for (int i = 0; i < count; i++) {
+                if (active[i]) {
+                    double offset = preset.Axles[i].PositionZ - mean;
+                    variance += offset * offset;
+                }
+            }
+            double slope = variance > 1e-12 ? (center - mean) / variance : 0d;
+            double equalShare = 1d / remaining;
+            int removed = 0;
+            for (int i = 0; i < count; i++) {
+                if (!active[i]) {
+                    continue;
+                }
+                double share = equalShare + slope * (preset.Axles[i].PositionZ - mean);
+                if (share < 0d) {
+                    active[i] = false;
+                    loads[i] = 0f;
+                    removed++;
+                } else {
+                    loads[i] = (float)(share * totalWeight);
+                }
+            }
+            if (removed == 0) {
+                return loads;
+            }
+            remaining -= removed;
         }
-
-        return totalWeight / count;
     }
 
     static void ApplyAxleGeometry(VehiclePreset preset, AxleGeometry[] axles) {

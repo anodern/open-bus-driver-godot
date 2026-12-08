@@ -24,26 +24,46 @@ public sealed class VehicleAxle {
     public float AverageAngularVelocity => 0.5f * (Left.AngularVelocity + Right.AngularVelocity);
 
     /// <summary>
-    /// Applies an anti-roll bar force: transfers load between left and right based on the
-    /// difference in suspension compression to resist body roll.
+    /// Applies an anti-roll bar force: transfers vertical load between left and right wheels based
+    /// on the spring compression difference (in metres) to resist body roll, and updates each
+    /// grounded wheel's <see cref="WheelController.Load"/> so tyre load sensitivity reflects the
+    /// roll-stiffness balance in the same step.
     ///
     /// <para>In a right turn the body rolls to the outside (left), so the left spring compresses
-    /// (shorter length) and the bar must push the compressed side UP and the extended side DOWN.
-    /// The sign here was inverted historically, which amplified roll instead of resisting it.</para>
+    /// (shorter length) and the bar pushes the compressed side UP (+load on its tyre) and the
+    /// extended side DOWN (-load on its tyre).</para>
     /// </summary>
     public void ApplyAntiRollBar(RigidBody3D body) {
-        if (Preset.AntiRollBarForce <= 0f || !Left.IsGrounded || !Right.IsGrounded) {
+        if (Preset.AntiRollBarForce <= 0f || (!Left.IsGrounded && !Right.IsGrounded)) {
             return;
         }
-        float travel = Mathf.Max(Left.Radius, 1e-3f);
-        // Use spring length difference as a proxy for compression difference.
-        // diff > 0 means the right spring is longer (right side extended, left compressed).
-        float diff = (Right.SpringLength - Left.SpringLength) / travel;
-        float force = Mathf.Clamp(diff, -1f, 1f) * Preset.AntiRollBarForce;
+        // True spring length difference in metres (matches AxlePreset.AntiRollBarForce in N/m).
+        float maxTravel = Mathf.Max(
+            Mathf.Max(Left.Preset?.SuspensionTravel ?? 0.3f, Right.Preset?.SuspensionTravel ?? 0.3f),
+            0.05f);
+        // diff > 0 means the right spring is longer (right extended, left compressed).
+        float diff = Mathf.Clamp(Right.SpringLength - Left.SpringLength, -maxTravel, maxTravel);
+        float force = diff * Preset.AntiRollBarForce;
 
+        WheelController compressed = force >= 0f ? Left : Right;
+        WheelController extended = force >= 0f ? Right : Left;
+        (float push, float unload) = ResolveBarLoads(Mathf.Abs(force), compressed.Load, extended.Load);
         Vector3 up = Left.GlobalTransform.Basis.Y.Normalized();
-        // Compressed side (shorter spring) gets an upward force, extended side a downward one.
-        body.ApplyForce(up * force, Left.GlobalPosition - body.GlobalPosition);
-        body.ApplyForce(up * -force, Right.GlobalPosition - body.GlobalPosition);
+        if (push > 0f) {
+            body.ApplyForce(up * push, compressed.GlobalPosition - body.GlobalPosition);
+            compressed.ApplyAntiRollBarLoadDelta(push);
+        }
+        if (unload > 0f) {
+            body.ApplyForce(-up * unload, extended.GlobalPosition - body.GlobalPosition);
+            extended.ApplyAntiRollBarLoadDelta(-unload);
+        }
+    }
+
+    internal static (float Push, float Unload) ResolveBarLoads(float requested, float compressedLoad, float extendedLoad) {
+        // Transfer the supported part as a force pair. As the extended side unloads, the unsupported
+        // portion contributes half force through the compressed side, all the way down to zero load.
+        float transfer = Mathf.Min(requested, Mathf.Min(compressedLoad, extendedLoad));
+        float droop = Mathf.Min(requested - transfer, compressedLoad - transfer) * 0.5f;
+        return (transfer + droop, transfer);
     }
 }

@@ -159,8 +159,10 @@ public sealed class SteeringController {
         }
 
         float divisor = Mathf.Max(_preset.SteerAutoCenterDivisor, 1f);
-        float t = Mathf.Clamp(speed / divisor * 60f * dt, 0f, 1f);
-        _currentSteer = Mathf.Lerp(_currentSteer, 0f, t);
+        // Tick-rate independent exponential decay matching the 60 Hz speed/divisor rate.
+        float rate = speed / divisor * 60f;
+        float alpha = 1f - Mathf.Exp(-rate * dt);
+        _currentSteer = Mathf.Lerp(_currentSteer, 0f, alpha);
     }
 
     private static float MoveExpToward(float current, float target, float rate, float dt) {
@@ -177,7 +179,7 @@ public sealed class SteeringController {
         float maxAngle = _preset.MaxSteerAngle * speedFactor;
         float baseAngle = _currentSteer * maxAngle;
 
-        float wheelbase = EstimateWheelbase(axles);
+        float wheelbase = EstimateWheelbase(axles, out float fixedAxleZ, out bool hasFixedAxle);
 
         foreach (VehicleAxle axle in axles) {
             if (!axle.Preset.IsSteering) {
@@ -189,18 +191,24 @@ public sealed class SteeringController {
             float angle = baseAngle * axle.Preset.SteerCoefficient;
             if (_preset.UseAckermann && Mathf.Abs(angle) > 0.01f) {
                 float track = Mathf.Max(axle.Preset.TrackWidth, 0.1f);
+                // Measure each steering axle's distance to the fixed axle line so multi-axle
+                // coaches with rear counter-steering tag axles get their true Ackermann geometry.
+                float effectiveSpan = hasFixedAxle
+                    ? Mathf.Max(Mathf.Abs(axle.Preset.PositionZ - fixedAxleZ), 0.5f)
+                    : wheelbase;
                 float rad = Mathf.DegToRad(Mathf.Abs(angle));
                 float tanA = Mathf.Tan(rad);
-                float inner = Mathf.RadToDeg(Mathf.Atan(wheelbase * tanA / (wheelbase - 0.5f * track * tanA)));
-                float outer = Mathf.RadToDeg(Mathf.Atan(wheelbase * tanA / (wheelbase + 0.5f * track * tanA)));
+                // Guard the inner denominator against going <= 0 at extreme steer angles.
+                float innerDenom = Mathf.Max(effectiveSpan - 0.5f * track * tanA, 0.05f);
+                float inner = Mathf.RadToDeg(Mathf.Atan2(effectiveSpan * tanA, innerDenom));
+                float outer = Mathf.RadToDeg(Mathf.Atan2(effectiveSpan * tanA, effectiveSpan + 0.5f * track * tanA));
                 float sign = Mathf.Sign(angle);
 
-                // The inner wheel of the turn must take the larger angle. Physical side: +X is the
-                // vehicle's LEFT (right-handed frame, +Z forward / -X right), so a left turn
-                // (angle < 0) has its inner wheel on +X and a right turn has it on -X. The wheel node
-                // *names* are not a reliable side indicator (code-built presets put "_L" at -X,
-                // while PMG-aligned loaded vehicles put it at +X), so the actual mount X is used.
-                float innerSideX = angle > 0f ? -1f : 1f;
+                // The inner wheel of the turn must take the larger angle. Use baseAngle (overall
+                // turn direction), NOT the axle's signed angle, so a rear counter-steering tag axle
+                // (SteerCoefficient < 0) still assigns the larger angle to the true inside wheel.
+                // Physical side: +X is vehicle LEFT, -X is vehicle RIGHT.
+                float innerSideX = baseAngle > 0f ? -1f : 1f;
                 bool leftWheelIsInner = axle.Left.Position.X * innerSideX > 0f;
                 if (leftWheelIsInner) {
                     axle.Left.SteerAngle = sign * inner;
@@ -224,7 +232,7 @@ public sealed class SteeringController {
     private void UpdateSelfAligningTorque(List<VehicleAxle> axles, float speedMagnitude) {
         float lateralForce = 0f;
         foreach (VehicleAxle axle in axles) {
-            if (!axle.Preset.IsSteering) {
+            if (!IsFrontSteerAxle(axle)) {
                 continue;
             }
             lateralForce += axle.Left.LateralForce + axle.Right.LateralForce;
@@ -237,23 +245,40 @@ public sealed class SteeringController {
         _selfAligningTorque = Mathf.Clamp(baseTorque + centring, -60f, 60f);
     }
 
-    private static float EstimateWheelbase(List<VehicleAxle> axles) {
-        float steerZ = 0f;
-        int steerCount = 0;
-        float drivenZ = 0f;
-        int drivenCount = 0;
+    /// <summary>
+    /// True for primary front steering axles (positive steer coefficient), excluding rear
+    /// counter-steering tag axles (<c>SteerCoefficient &lt; 0</c>).
+    /// </summary>
+    private static bool IsFrontSteerAxle(VehicleAxle axle) =>
+        axle.Preset.IsSteering && axle.Preset.SteerCoefficient > 0f;
+
+    private static float EstimateWheelbase(List<VehicleAxle> axles, out float fixedAxleZ, out bool hasFixedAxle) {
+        float frontSteerZ = 0f;
+        int frontSteerCount = 0;
+        float fixedZ = 0f;
+        int fixedCount = 0;
+        float minZ = float.PositiveInfinity;
+        float maxZ = float.NegativeInfinity;
         foreach (VehicleAxle axle in axles) {
-            if (axle.Preset.IsSteering) {
-                steerZ += axle.Preset.PositionZ;
-                steerCount++;
-            } else {
-                drivenZ += axle.Preset.PositionZ;
-                drivenCount++;
+            minZ = Mathf.Min(minZ, axle.Preset.PositionZ);
+            maxZ = Mathf.Max(maxZ, axle.Preset.PositionZ);
+            if (IsFrontSteerAxle(axle)) {
+                frontSteerZ += axle.Preset.PositionZ;
+                frontSteerCount++;
+            } else if (!axle.Preset.IsSteering) {
+                fixedZ += axle.Preset.PositionZ;
+                fixedCount++;
             }
         }
 
-        if (steerCount > 0 && drivenCount > 0) {
-            return Mathf.Max(Mathf.Abs(steerZ / steerCount - drivenZ / drivenCount), 0.5f);
+        hasFixedAxle = fixedCount > 0;
+        fixedAxleZ = hasFixedAxle ? fixedZ / fixedCount : (float.IsInfinity(minZ) ? 0f : minZ);
+
+        if (frontSteerCount > 0 && fixedCount > 0) {
+            return Mathf.Max(Mathf.Abs(frontSteerZ / frontSteerCount - fixedAxleZ), 0.5f);
+        }
+        if (axles.Count >= 2 && float.IsFinite(minZ) && float.IsFinite(maxZ)) {
+            return Mathf.Max(maxZ - minZ, 0.5f);
         }
         return 3.6f;
     }

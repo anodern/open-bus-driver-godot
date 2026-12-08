@@ -2578,6 +2578,11 @@ public partial class ElectrifiedPowertrainTestScene : Node3D {
         result.Actual("audio_attached", audioAttached);
         result.Actual("motor_layer_capable", motorLayerCapable);
         result.Actual("base", baseMessage);
+        Vector3 inertia = loaded.Inertia;
+        result.Actual("explicit_chassis_inertia", inertia.IsFinite() && inertia.X > 0f && inertia.Y > 0f && inertia.Z > 0f);
+        if (!inertia.IsFinite() || inertia.X <= 0f || inertia.Y <= 0f || inertia.Z <= 0f) {
+            result.Fail($"the loaded chassis did not receive explicit inertia ({inertia})");
+        }
 
         if (!audioAttached) {
             result.Fail($"the loader did not attach a VehicleAudioController to the BEV (sii=\"{sii}\")");

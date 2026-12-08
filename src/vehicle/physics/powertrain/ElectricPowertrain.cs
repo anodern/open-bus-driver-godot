@@ -544,7 +544,7 @@ public sealed class ElectricPowertrain {
         _nextStepIndex = request.StepIndex + 1;
         DrainDriveProgramTransitions();
         StepTransmissionModel(vehicle, dt, drivenAxleOmega);
-        ApplyDriveTorque();
+        ApplyDriveTorque(dt);
     }
 
     /// <summary>
@@ -876,7 +876,7 @@ public sealed class ElectricPowertrain {
         _selector = selector;
     }
 
-    private void ApplyDriveTorque() {
+    private void ApplyDriveTorque(float dt) {
         _appliedDriveMotorTorqueNm = 0f;
         if (_proposal == null || !_proposal.DrivePermitted) {
             return;
@@ -907,7 +907,7 @@ public sealed class ElectricPowertrain {
             }
             for (int i = 0; i < _drivenAxles.Count; i++) {
                 float share = _axleBias[i] / _totalBias;
-                _drivenAxles[i].Distribute(axleTorqueTotal * share);
+                _drivenAxles[i].Distribute(axleTorqueTotal * share, dt);
             }
             return;
         }
@@ -916,7 +916,7 @@ public sealed class ElectricPowertrain {
         float legacyAxleTorqueTotal = motorTorque * ReductionRatio() * DrivelineDriveEfficiency();
         for (int i = 0; i < _drivenAxles.Count; i++) {
             float share = _axleBias[i] / _totalBias;
-            _drivenAxles[i].Distribute(legacyAxleTorqueTotal * share);
+            _drivenAxles[i].Distribute(legacyAxleTorqueTotal * share, dt);
         }
     }
 
@@ -988,10 +988,13 @@ public sealed class ElectricPowertrain {
         if (deliveredAxleTorque <= 1e-3f) {
             return 1f;
         }
+        // MotorTorque excludes wheel-to-wheel differential coupling, even after a one-wheel cut.
         float actual = 0f;
-        for (int i = 0; i < wheels.Count; i++) {
-            if (i < _drivenWheelMask.Count && _drivenWheelMask[i]) {
-                actual += Mathf.Abs(wheels[i].MotorTorque);
+        for (int i = 0; i < _drivenAxleIndices.Count; i++) {
+            int leftIdx = _drivenAxleIndices[i] * 2;
+            int rightIdx = leftIdx + 1;
+            if (leftIdx >= 0 && rightIdx < wheels.Count) {
+                actual += Mathf.Abs(wheels[leftIdx].MotorTorque + wheels[rightIdx].MotorTorque);
             }
         }
         return Mathf.Clamp(actual / deliveredAxleTorque, 0f, 1f);

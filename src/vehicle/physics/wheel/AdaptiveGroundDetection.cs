@@ -25,6 +25,7 @@ public sealed class AdaptiveGroundDetection : IGroundDetection {
 
     private readonly SphereShape3D _sphere = new();
     private readonly PhysicsShapeQueryParameters3D _shapeParams = new();
+    private readonly PhysicsRayQueryParameters3D _rayParams = new();
 
     public bool WheelCast(
         PhysicsDirectSpaceState3D space,
@@ -101,8 +102,12 @@ public sealed class AdaptiveGroundDetection : IGroundDetection {
         }
         float stepAngle = 180f / (zSteps - 1);
 
-        Basis steerBasis = new(up, Mathf.DegToRad(steerAngleDeg));
-        Vector3 forwardOffsetBase = forward * radius;
+        // Negate steer angle to match WheelController.GetSteeredBasis (+Z forward, -X right).
+        Basis steerBasis = new(up, -Mathf.DegToRad(steerAngleDeg));
+        // Keep swept spheres inside the tire's cylindrical envelope so wide dual tires do not
+        // protrude past ±radius fore/aft and report prematurely raised contacts.
+        float sampleRadius = useRay ? radius : Mathf.Max(radius - castRadius, 0f);
+        Vector3 bottomOffsetBase = -up * sampleRadius;
 
         float nearestPotential = float.PositiveInfinity;
         bool any = false;
@@ -114,13 +119,18 @@ public sealed class AdaptiveGroundDetection : IGroundDetection {
 
         for (int z = 0; z < zSteps; z++) {
             float angle = -90f + stepAngle * z;
+            // Rotate bottom vector (-up) around local +X across [-90°, +90°]:
+            // covers the entire lower semicircle from front (+Z) through bottom (-Y) to rear (-Z).
             Basis xRot = new(right, Mathf.DegToRad(angle));
-            Vector3 offset = steerBasis * (xRot * forwardOffsetBase);
+            Vector3 rotated = xRot * bottomOffsetBase;
+            // Shift only along the tire's fore-aft axis so every cast starts safely at `origin`.
+            float foreAft = rotated.Dot(forward);
+            Vector3 offset = steerBasis * (forward * foreAft);
             Vector3 castOrigin = origin + offset;
 
             WheelHit sample = default;
             bool hasHit = useRay
-                ? RaySweep(space, castOrigin, direction, distance + radius, collisionMask, exclude, ref sample)
+                ? RaySweep(space, castOrigin, direction, distance, collisionMask, exclude, ref sample)
                 : SphereSweep(space, _sphere, castOrigin, direction, distance, collisionMask, exclude, ref sample);
 
             if (!hasHit) {
@@ -192,7 +202,7 @@ public sealed class AdaptiveGroundDetection : IGroundDetection {
         return true;
     }
 
-    private static bool RaySweep(
+    private bool RaySweep(
         PhysicsDirectSpaceState3D space,
         Vector3 origin,
         Vector3 direction,
@@ -200,11 +210,14 @@ public sealed class AdaptiveGroundDetection : IGroundDetection {
         uint collisionMask,
         Godot.Collections.Array<Rid> exclude,
         ref WheelHit hit) {
-        var query = PhysicsRayQueryParameters3D.Create(origin, origin + direction * distance, collisionMask, exclude);
-        query.CollideWithBodies = true;
-        query.CollideWithAreas = false;
+        _rayParams.From = origin;
+        _rayParams.To = origin + direction * distance;
+        _rayParams.CollisionMask = collisionMask;
+        _rayParams.Exclude = exclude;
+        _rayParams.CollideWithBodies = true;
+        _rayParams.CollideWithAreas = false;
 
-        Godot.Collections.Dictionary result = space.IntersectRay(query);
+        Godot.Collections.Dictionary result = space.IntersectRay(_rayParams);
         if (result == null || result.Count == 0) {
             return false;
         }

@@ -27,10 +27,10 @@ public static class VehiclePresetFactory {
         SuspensionTravel = 0.35f,
         // ~2.2x static load per steer wheel (8000 kg / 2 axles share).
         SpringMaxForce = 48000f,
-        DamperBumpSlow = 14000f,
-        DamperBumpFast = 22000f,
-        DamperReboundSlow = 16000f,
-        DamperReboundFast = 24000f,
+        DamperBumpSlow = 18000f,
+        DamperBumpFast = 14000f,
+        DamperReboundSlow = 20000f,
+        DamperReboundFast = 16000f,
         LoadRating = 50000f,
         RollingResistanceTorque = 70f,
     };
@@ -41,10 +41,10 @@ public static class VehiclePresetFactory {
         Mass = 140f,
         SuspensionTravel = 0.32f,
         SpringMaxForce = 40000f,
-        DamperBumpSlow = 22000f,
-        DamperBumpFast = 32000f,
-        DamperReboundSlow = 26000f,
-        DamperReboundFast = 34000f,
+        DamperBumpSlow = 26000f,
+        DamperBumpFast = 20000f,
+        DamperReboundSlow = 30000f,
+        DamperReboundFast = 23000f,
         LoadRating = 90000f,
         RollingResistanceTorque = 95f,
     };
@@ -55,10 +55,10 @@ public static class VehiclePresetFactory {
         Mass = 120f,
         SuspensionTravel = 0.36f,
         SpringMaxForce = 55000f,
-        DamperBumpSlow = 20000f,
-        DamperBumpFast = 30000f,
-        DamperReboundSlow = 24000f,
-        DamperReboundFast = 32000f,
+        DamperBumpSlow = 24000f,
+        DamperBumpFast = 18000f,
+        DamperReboundSlow = 28000f,
+        DamperReboundFast = 21000f,
         LoadRating = 85000f,
         RollingResistanceTorque = 95f,
     };
@@ -160,10 +160,10 @@ public static class VehiclePresetFactory {
         Mass = 110f,
         SuspensionTravel = 0.34f,
         SpringMaxForce = 100000f,
-        DamperBumpSlow = 24000f,
-        DamperBumpFast = 34000f,
-        DamperReboundSlow = 28000f,
-        DamperReboundFast = 36000f,
+        DamperBumpSlow = 28000f,
+        DamperBumpFast = 22000f,
+        DamperReboundSlow = 32000f,
+        DamperReboundFast = 24000f,
         LoadRating = 95000f,
         RollingResistanceTorque = 85f,
     };
@@ -228,7 +228,7 @@ public static class VehiclePresetFactory {
             BrakeCoefficient = 0.85f,
             // A bus rolls visibly (but must not tip at 0.5–0.6 g): stiffer bars keep the body roll
             // under ~8° at the limit while the tyre load transfer still limits lateral grip.
-            AntiRollBarForce = 22000f,
+            AntiRollBarForce = 42000f,
         });
         preset.Axles.Add(new AxlePreset {
             Name = "Rear",
@@ -242,7 +242,7 @@ public static class VehiclePresetFactory {
             Differential = DifferentialType.Open,
             BrakeCoefficient = 1f,
             HandbrakeCoefficient = 1f,
-            AntiRollBarForce = 20000f,
+            AntiRollBarForce = 38000f,
         });
 
         return preset;

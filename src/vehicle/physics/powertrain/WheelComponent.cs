@@ -17,8 +17,9 @@ public sealed class WheelComponent : PowertrainComponent {
     /// <summary>Live angular velocity of the linked wheel, rad/s.</summary>
     public float WheelAngularVelocity => Wheel.AngularVelocity;
 
-    /// <summary>Routes drive torque to the wheel for this step.</summary>
-    public void ApplyMotorTorque(float torque) {
+    /// <summary>Routes source and internal coupling torques independently for this step.</summary>
+    public void ApplyMotorTorque(float torque, float couplingTorque = 0f) {
         Wheel.MotorTorque = torque;
+        Wheel.DifferentialTorque = couplingTorque;
     }
 }
