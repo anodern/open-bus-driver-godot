@@ -19,6 +19,13 @@ public struct SiiPlacement {
 }
 
 public static class SiiPlacementText {
+    /// <summary>Origin position with an identity rotation; used as the default for absent fields.</summary>
+    public static SiiPlacement Identity => new() {
+        Position = new Vec3(0f, 0f, 0f),
+        Rotation = new Vec4(0f, 0f, 0f, 1f),
+        HasRotation = true,
+    };
+
     public static bool TryParse(string raw, out SiiPlacement placement) {
         placement = default;
         if (string.IsNullOrWhiteSpace(raw)) {

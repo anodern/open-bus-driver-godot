@@ -55,6 +55,9 @@ public partial class MainMenuScreen : UiScreen {
 
     const string BackgroundMaterial = "/material/ui/intro/background.mat";
 
+    /// <summary>Scrim alpha: the live 3D background needs to show through the menu page.</summary>
+    static float MenuBackdropOpacity() => UiRoot.Instance?.MenuBackground != null ? 0.45f : 1f;
+
     const int DesignMarginX = 64;
     const int DesignMarginY = 42;
     const int MenuPanelWidth = 420;
@@ -82,7 +85,8 @@ public partial class MainMenuScreen : UiScreen {
         base.BuildUi();
         Name = "MainMenuScreen";
 
-        UiChrome.AddBackdrop(this, Textures, BackgroundMaterial, artworkOpacity: 0.34f);
+        UiChrome.AddBackdrop(this, Textures, BackgroundMaterial, artworkOpacity: 0.34f,
+            opacity: MenuBackdropOpacity());
 
         var margin = new MarginContainer {
             Name = "PageMargin",
@@ -426,3 +430,4 @@ public partial class MainMenuScreen : UiScreen {
     /// <summary>Text used by the About overlay.</summary>
     internal static string CreditsBody() => BuildCreditsText(shortForm: false);
 }
+

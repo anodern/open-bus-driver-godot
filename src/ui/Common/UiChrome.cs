@@ -37,17 +37,22 @@ public static class UiChrome {
     /// quiet depth instead of flat solid fill.
     /// </summary>
     public static void AddBackdrop(Control parent, UiTextureCache? textures = null, string? artworkMaterial = null,
-        float artworkOpacity = 0.24f) {
+        float artworkOpacity = 0.24f, float opacity = 1f) {
+        float backdropAlpha = Mathf.Clamp(opacity, 0f, 1f);
         var baseRect = new ColorRect {
             Name = "Backdrop",
-            Color = UiPalette.SurfaceBase,
+            Color = ScaleAlpha(UiPalette.SurfaceBase, backdropAlpha),
             MouseFilter = Control.MouseFilterEnum.Ignore,
         };
         baseRect.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
         parent.AddChild(baseRect);
 
         var radial = new Gradient {
-            Colors = [UiPalette.SurfaceBackdropGlow, UiPalette.FromArgb(0xFF0E131A), UiPalette.SurfaceBase],
+            Colors = [
+                ScaleAlpha(UiPalette.SurfaceBackdropGlow, backdropAlpha),
+                ScaleAlpha(UiPalette.FromArgb(0xFF0E131A), backdropAlpha),
+                ScaleAlpha(UiPalette.SurfaceBase, backdropAlpha),
+            ],
             Offsets = [0f, 0.55f, 1f],
         };
         var glow = new TextureRect {
@@ -75,7 +80,7 @@ public static class UiChrome {
                     Texture = art,
                     ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
                     StretchMode = TextureRect.StretchModeEnum.KeepAspectCovered,
-                    Modulate = new Color(1f, 1f, 1f, artworkOpacity),
+                    Modulate = new Color(1f, 1f, 1f, artworkOpacity * backdropAlpha),
                     MouseFilter = Control.MouseFilterEnum.Ignore,
                 };
                 artRect.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
@@ -84,9 +89,9 @@ public static class UiChrome {
                 // Left-to-right readability scrim over artwork.
                 var scrimGrad = new Gradient {
                     Colors = [
-                        UiPalette.WithAlpha(UiPalette.SurfaceBase, 0.94f),
-                        UiPalette.WithAlpha(UiPalette.SurfaceBase, 0.68f),
-                        UiPalette.WithAlpha(UiPalette.SurfaceBase, 0.28f),
+                        ScaleAlpha(UiPalette.SurfaceBase, 0.94f * backdropAlpha),
+                        ScaleAlpha(UiPalette.SurfaceBase, 0.68f * backdropAlpha),
+                        ScaleAlpha(UiPalette.SurfaceBase, 0.28f * backdropAlpha),
                     ],
                     Offsets = [0f, 0.42f, 1f],
                 };
@@ -107,6 +112,10 @@ public static class UiChrome {
                 parent.AddChild(scrim);
             }
         }
+    }
+
+    static Color ScaleAlpha(Color color, float alpha) {
+        return new Color(color.R, color.G, color.B, color.A * Mathf.Clamp(alpha, 0f, 1f));
     }
 
     // ---------------------------------------------------------------- panels
@@ -656,3 +665,4 @@ public static class UiChrome {
         return box;
     }
 }
+

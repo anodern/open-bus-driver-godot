@@ -1,5 +1,6 @@
 using System;
 using BusDriver.Audio;
+using BusDriver.Menu;
 using BusDriver.UI.Classic;
 using Godot;
 
@@ -31,6 +32,8 @@ public partial class UiRoot : Control {
     readonly UiMetrics _metrics = new();
 
     ColorRect? _backdrop;
+    MenuBackgroundView? _menuBackground;
+    bool _menuBackgroundStarted;
     Control? _screenLayer;
     Control? _introLayer;
     ClassicIntroSequenceView? _introSequence;
@@ -56,6 +59,9 @@ public partial class UiRoot : Control {
 
     /// <summary>Container the router mounts screens into.</summary>
     public Control? ScreenLayer => _screenLayer;
+
+    /// <summary>Live 3D menu background, when this UiRoot runs as the real main scene.</summary>
+    public MenuBackgroundView? MenuBackground => _menuBackground;
 
     /// <summary>
     /// The original startup sequence (<c>/ui/intro.sii</c>) while it plays, or <c>null</c> once it
@@ -119,6 +125,8 @@ public partial class UiRoot : Control {
                            (UiStyle.IsClassic
                                ? new ClassicUiScreen()
                                : UiScreenRegistry.CreateInitialScreen());
+        GD.Print($"[ui] initial screen: {initial.GetType().Name} " +
+                 $"(style={(UiStyle.IsClassic ? UiStyle.Classic : UiStyle.Modern)})");
         _router.Show(initial);
         _readyDone = true;
 
@@ -281,15 +289,62 @@ public partial class UiRoot : Control {
         if (!_l10nListenerAdded && !_l10nListenerAttempted) {
             TryAddLocaleListener();
         }
+        TryStartMenuBackground();
+    }
+
+    /// <summary>
+    /// Starts the 3D background loop once the map/catalog finished loading and the startup intro
+    /// released the screen (the original also loads ui.mbd behind the intro).
+    /// </summary>
+    void TryStartMenuBackground() {
+        if (_menuBackgroundStarted || _menuBackground == null || IsIntroActive) {
+            return;
+        }
+        if (!_menuBackground.ReadyTask.IsCompleted) {
+            return;
+        }
+        _menuBackgroundStarted = true;
+        _menuBackground.StartDirector(ResolveMenuBackgroundSeed());
+    }
+
+    static uint ResolveMenuBackgroundSeed() {
+        string env = (OS.GetEnvironment("BUSDRIVER_MENU_BG_SEED") ?? string.Empty).Trim();
+        if (uint.TryParse(env, out uint seed)) {
+            return seed;
+        }
+        return (uint)(Godot.Time.GetTicksUsec() & 0xFFFFFFFFUL);
+    }
+
+    /// <summary>
+    /// The 3D background is on for the real main scene; dev previews/smoke keep it off so their
+    /// screenshots and layout checks stay deterministic. <c>BUSDRIVER_MENU_BG=1/0</c> overrides.
+    /// </summary>
+    bool ShouldShowMenuBackground() {
+        string env = (OS.GetEnvironment("BUSDRIVER_MENU_BG") ?? string.Empty).Trim();
+        if (env == "0") {
+            return false;
+        }
+        if (env == "1") {
+            return true;
+        }
+        return IsRealMainUiScene();
     }
 
     // ---------------------------------------------------------------- layers
 
     void BuildLayers() {
+        if (ShouldShowMenuBackground()) {
+            _menuBackground = new MenuBackgroundView { Name = MenuBackgroundView.NodeName };
+            AddChild(_menuBackground);
+            _menuBackground.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+            _menuBackground.SetFadeAlpha(1f);
+        }
+
         _backdrop = new ColorRect {
             Name = "Backdrop",
             Color = UiPalette.Backdrop,
             MouseFilter = MouseFilterEnum.Ignore,
+            Visible = _menuBackground == null,
         };
         _backdrop.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
         AddChild(_backdrop);
@@ -370,3 +425,4 @@ public partial class UiRoot : Control {
         _router?.NotifyLocaleChanged();
     }
 }
+

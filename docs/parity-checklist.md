@@ -221,6 +221,7 @@
 | M4-16 | 结算 → 高分榜 | ☑ | `ResultOverlay`（`ShowFor`、保存走 `SubmitPlayerName`）+ `HighScoreOverlay`（`FormatRows` 高亮行、`BUSDRIVER_SAVE_DIR`）；`UiResultPreview PASS (85 checks)`、`UiHighScorePreview PASS (44 checks)` | M4 完成（2026-11-11） |
 | M4-17 | 返回主菜单无泄漏/崩溃 | ☑ | `ResultOverlay.MainMenuRequested` → `ChangeToMainMenu()`（`SceneChangeOverride` seam 断言）；`UiResultPreview PASS (85 checks)`；主场景 headless exit 0 | M4 完成（2026-11-11）；真实完整驾车→返回主菜单留 M5 手动 QA |
 | M4-18 | UI 布局保留原版信息架构 | ☑ | 原版屏幕→移植实现映射：`main_menu.sii`→`MainMenuScreen`（开始/设置/退出/关于+制作人员）、`intro.sii`→`IntroScreen`（背景/brand/fader 跳过）、`mission_selection.sii`→`MissionSelectScreen`（任务卡/等级/排名/时限/车辆/地图，12/页分页）、`ghud.sii`→`GameHudView`（Route/NextStop/Parking/Schedule/Passengers/Doors/Score/Message 八行信息架构）、`options*.sii`→`OptionsScreen`（显示/音频/语言/操控四页）、`loading`→`LoadingScreen`、`pointer/scroll/tooltip` 由 Godot 焦点/滚动替代、`ui_map`→`RouteMapOverlay`、结算/高分榜→`ResultOverlay`/`HighScoreOverlay`；原版 3D portal/UiMap 贴图与 LED 位图字体未移植（记为偏差）。证据：M1–M4 各预览自检 + 截图矩阵（`recon/ui-notes/out/`） | M5 完成（2026-11-11） |
+| M4-19 | 主菜单 3D 背景（ui.mbd + 录像 demo + 机位循环） | ☑ | `MenuBackgroundView`（SubViewport 自有 World3D）全量加载 `/map/ui.mbd`；`MenuSceneDirector` 随机场景/车 → 30 Hz 录像速度积分 → 剩余≤`fade_out` 淡出换场；作者机位 `3u²−2u³` lerp/slerp、`use_follow_camera` 用**对应车辆自己的** `camera_behind` 视角（近/远机位按速度插值）；车头朝向 = 录像速度方向（原版前向 −Z 已做 Y-π 换算）；`EnvironmentLighting` 用场景 `sun_idx/sky_idx`。证据：`--menu-bg-tests` 150、`MenuBackgroundTest` 56、`MenuBackgroundUiTest` 8、`UiSmokeTest` 112 不回归；截图 `recon/menu-bg/m5-menu.png`、`fix-follow.png` | AI 交通按决策未做（原版菜单有）；车灯为近似灯面 |
 
 ### 4.3 音频
 
@@ -385,3 +386,6 @@
 | 2026-10-20 | 新增 **M6 — 原版工具与持久化**（调试控制台 / 地图编辑器 / 任务结果存档 / 设置持久化，共 16 项，对应 Phase 7）；状态快照总数 119→135；原版证据见 `roadmap.md` §2.6 |
 | 2026-10-21 | 按实际表格校正汇总：M2 为 **13/26**，合计 **14/135**；补充已实现/自动回归/原版对照的证据口径。复跑核心 smoke、动力学 8/8、车辆功能 40/40（S6 时 53/53）与地图范围流加载自检；未新增勾选，退出资源诊断待查。 |
 | 2026-10-21 | **反馈修复**：A/D 转向方向（`-SteerAngle`，T4 负 yaw 验证）、车门 PMA 开关动画（骨骼表 + 不自播放 + 保持末帧，S6 13 项）、调试模式车门无联锁（S7 9 项）；车辆功能回归默认 40 项、含 S6 53 项；M3 任务数据层 `src/core/game/` + `MissionDataTests` 103 项落地。 |
+
+
+

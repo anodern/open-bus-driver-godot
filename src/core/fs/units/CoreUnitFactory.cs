@@ -23,6 +23,10 @@ namespace BusDriver.Core.fs.units {
                 // Ambient AI traffic car descriptors (/vehicle/ai/*/!desc.sii); parsed by the traffic
                 // asset library (see TrafficAssetLibrary). Read-only data, no Godot dependency.
                 "traffic_model" => new TrafficModelUnit(),
+                // Main-menu background data (engine-independent; parsed by src/core/menu).
+                "menu_scene_data" => new MenuSceneData(),
+                "driver_recorder" => new DriverRecorder(),
+                "driver_recorder_entry" => new DriverRecorderEntry(),
                 _ => new UnknownClassUnit(className),
             };
         }

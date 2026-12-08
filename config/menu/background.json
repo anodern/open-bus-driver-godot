@@ -1,0 +1,11 @@
+{
+  "follow_camera": {
+    "offset": [0.0, 3.8, -9.0],
+    "look_ahead": 2.0,
+    "damping": 3.0
+  },
+  "render": {
+    "scale": 1.0
+  },
+  "scene_lighting": true
+}

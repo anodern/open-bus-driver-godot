@@ -235,6 +235,10 @@ internal static class Program {
             return SiiParserTests.Run();
         }
 
+        if (args.Length > 0 && args[0] == "--menu-bg-tests") {
+            return MenuBackgroundTests.Run();
+        }
+
         if (args.Length > 0 && args[0] == "--vvvf-drive-tests") {
             return VvvfDriveTests.Run();
         }

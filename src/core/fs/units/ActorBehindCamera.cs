@@ -14,6 +14,12 @@ public class ActorBehindCamera : Unit {
     public string interpolationSpeed;
     public string speedRange;
 
+    /// <summary>Parsed <c>interpolation_speed</c> (0 when absent/unparsable).</summary>
+    public float InterpolationSpeedValue;
+
+    /// <summary>Parsed <c>speed_range</c> in m/s (0 when absent/unparsable).</summary>
+    public float SpeedRangeValue;
+
     public SiiPlacement? ClosePlacement;
     public SiiPlacement? FarPlacement;
     public Vector3 DirectionClose = Vector3.Back;
@@ -44,6 +50,15 @@ public class ActorBehindCamera : Unit {
 
         interpolationSpeed = ReadKey("interpolation_speed", "interpolationSpeed");
         speedRange = ReadKey("speed_range", "speedRange");
+        InterpolationSpeedValue = ParseFloat(interpolationSpeed);
+        SpeedRangeValue = ParseFloat(speedRange);
+    }
+
+    static float ParseFloat(string raw) {
+        return float.TryParse(raw, System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out float value) && float.IsFinite(value)
+            ? value
+            : 0f;
     }
 
     string ReadKey(string snake, string camel) {
@@ -54,3 +69,4 @@ public class ActorBehindCamera : Unit {
         return rawData.HasKey(camel) ? rawData[camel] : string.Empty;
     }
 }
+
