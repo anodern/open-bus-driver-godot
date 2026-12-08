@@ -228,7 +228,7 @@ namespace BusDriver.UI.Classic {
 
                 // Terrain-only road items have no paved surface; the original navigator keeps
                 // them off the map instead of drawing a phantom street.
-                if (!road.HasPavement) {
+                if (!road.HasPavement || !road.ShowInUiMap) {
                     continue;
                 }
 

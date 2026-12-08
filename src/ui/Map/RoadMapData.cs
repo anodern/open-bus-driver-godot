@@ -15,6 +15,12 @@ public sealed class RoadPolyline {
 
     /// <summary>False for terrain-only road items with no road.def surface material.</summary>
     public bool HasPavement = true;
+
+    /// <summary>
+    /// Original road dialog's "Show in ui map" (inverted flag: checked clears the bit). When the
+    /// box is unchecked the road must not appear on the minimap.
+    /// </summary>
+    public bool ShowInUiMap = true;
 }
 
 /// <summary>One prefab connector polygon (parking lot, junction, yard) and its origin flags.</summary>
@@ -110,6 +116,8 @@ public sealed class RoadMapData {
                         Flag = road.flag,
                         HasPavement = !GameFlags.GetFlag(road.flag, (uint)MbdFile.Road.Flag.Terrain) &&
                             !string.IsNullOrEmpty(RoadDefLoader.GetRoadMaterialPath(road.matNum)),
+                        ShowInUiMap = !GameFlags.GetFlag(road.flag,
+                            (uint)MbdFile.Road.Flag.ShowInUiMap),
                     });
                     break;
                 }
