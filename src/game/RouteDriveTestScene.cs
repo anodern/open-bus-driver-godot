@@ -279,6 +279,14 @@ public partial class RouteDriveTestScene : Node3D, IVehicleConsoleHost, IWorldCo
         _manager.RouteBusStopPassengerModels = passengerModels;
         _manager.ServedBusStopIds = _servedStopIds;
 
+        // Mission models are route-scoped too: the map stores every mission's props side by side, so
+        // spawn only the ones listed for this mission. The map editor, free-roam map and debug scenes
+        // never set the filter and keep showing the whole map.
+        var missionModels = MissionModelFilter.ForRoute(_route);
+        _manager.RouteMissionModels = missionModels;
+        GD.Print($"RouteDriveTest: mission models limited to '{_route.MissionId}' " +
+                 $"({string.Join(",", missionModels.Tokens.Select(Token.GetString))})");
+
         AddChild(_manager);
         _manager.UpdateStreaming(spawnPosition);
         LoadingProgressHub.Report(LoadingProgressHub.Stage.Map, 0.3f);
@@ -1609,6 +1617,114 @@ public partial class RouteDriveTestScene : Node3D, IVehicleConsoleHost, IWorldCo
         return 0;
     }
 
+    // Mission models are route-scoped map props: the map carries every mission's models, and the world
+    // loader must spawn only the records whose mission list names this route. The map editor, free-roam
+    // map and debug scenes leave WorldChunkManager.RouteMissionModels unset and keep every model.
+    int CheckMissionModels() {
+        if (_manager == null || _manager.Map == null) {
+            GD.PushError("RouteDriveTest self-test mission models: world manager/map not loaded");
+            return 1;
+        }
+
+        MissionModelFilter? filter = _manager.RouteMissionModels;
+        if (filter == null || filter.IsEmpty) {
+            GD.PushError("RouteDriveTest self-test mission models: route mission-model filter is not installed");
+            return 1;
+        }
+
+        Node3D? mapRoot = GetNodeOrNull<Node3D>("MapRoot");
+        if (mapRoot == null) {
+            GD.PushError("RouteDriveTest self-test mission models: MapRoot missing");
+            return 1;
+        }
+
+        MbdFile map = _manager.Map;
+        int expectedInLoadedChunks = 0;
+        foreach (Node child in mapRoot.GetChildren()) {
+            if (child is not WorldChunk chunk) {
+                continue;
+            }
+
+            foreach (uint originIndex in chunk.OriginIndices) {
+                if (originIndex < map.originCount &&
+                    map.origins[originIndex] is MbdFile.MissionModel missionModel &&
+                    filter.IsVisible(missionModel)) {
+                    expectedInLoadedChunks++;
+                }
+            }
+        }
+
+        int spawned = 0;
+        int foreign = 0;
+        foreach (Node node in WalkMissionModelNodes(mapRoot)) {
+            spawned++;
+            string name = node.Name.ToString();
+            if (!TryParseMissionModelNodeName(name, out uint originIndex)) {
+                GD.PushError($"RouteDriveTest self-test mission models: cannot parse spawned node '{name}'");
+                foreign++;
+                continue;
+            }
+
+            if (originIndex >= map.originCount ||
+                map.origins[originIndex] is not MbdFile.MissionModel record ||
+                !filter.IsVisible(record)) {
+                string missions = originIndex < map.originCount && map.origins[originIndex] is MbdFile.MissionModel other
+                    ? string.Join(",", (other.missionName ?? []).Select(t => Token.GetString(t)))
+                    : "(unreadable origin)";
+                GD.PushError($"RouteDriveTest self-test mission models: origin {originIndex} spawned for " +
+                             $"mission '{_route.MissionId}' but lists [{missions}]");
+                foreign++;
+            }
+        }
+
+        if (foreign != 0) {
+            return 1;
+        }
+
+        // Every allowed model in a loaded chunk is a visible prop: it must have been spawned, and no
+        // model outside the route list may exist. A nearby route with no mission models would make both
+        // counts zero, which is fine (the foreign scan above still proves nothing leaked in).
+        if (spawned != expectedInLoadedChunks) {
+            GD.PushError($"RouteDriveTest self-test mission models: spawned {spawned} != " +
+                         $"{expectedInLoadedChunks} allowed mission model(s) in loaded chunks");
+            return 1;
+        }
+
+        GD.Print($"RouteDriveTest self-test mission models: spawned {spawned} model(s) for " +
+                 $"'{_route.MissionId}', 0 foreign model(s), filter tokens={filter.Tokens.Count}");
+        return 0;
+    }
+
+    static IEnumerable<Node> WalkMissionModelNodes(Node root) {
+        foreach (Node child in root.GetChildren()) {
+            if (child.Name.ToString().StartsWith("mission_model_", StringComparison.Ordinal)) {
+                yield return child;
+                continue;
+            }
+
+            foreach (Node nested in WalkMissionModelNodes(child)) {
+                yield return nested;
+            }
+        }
+    }
+
+    static bool TryParseMissionModelNodeName(string name, out uint originIndex) {
+        originIndex = 0;
+        const string prefix = "mission_model_";
+        if (!name.StartsWith(prefix, StringComparison.Ordinal)) {
+            return false;
+        }
+
+        string rest = name[prefix.Length..];
+        int separator = rest.IndexOf('_');
+        if (separator <= 0) {
+            return false;
+        }
+
+        return uint.TryParse(rest[..separator], NumberStyles.Integer, CultureInfo.InvariantCulture,
+            out originIndex);
+    }
+
     int CheckNoDuplicateStopVisuals() {
         Node? routeStops = GetNodeOrNull("RouteStops");
         if (routeStops == null) {
@@ -2228,6 +2344,7 @@ public partial class RouteDriveTestScene : Node3D, IVehicleConsoleHost, IWorldCo
         failures += CheckSpawnPose();
         failures += CheckNoDuplicateStopVisuals();
         failures += CheckQuestPoints();
+        failures += CheckMissionModels();
         failures += await CheckSpawnStabilityAsync();
         failures += await CheckTrafficAsync();
 

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using BusDriver.Core.fs;
+using BusDriver.Core.Game;
 using Godot;
 
 namespace BusDriver.World;
@@ -45,6 +46,14 @@ public partial class WorldChunkManager : Node {
     /// chunk is re-streamed. The scene keeps the same set instance alive and updates it on departure.
     /// </summary>
     public IReadOnlySet<uint>? ServedBusStopIds { get; set; }
+
+    /// <summary>
+    /// Mission-model filter of the active route. Null (map editor, free-roam map and debug scenes)
+    /// spawns every <see cref="MbdFile.MissionModel"/>; when set before the first streaming pass, only
+    /// mission models whose mission list contains the route are generated. Filtering happens at load
+    /// time, so re-streamed chunks apply the same rule.
+    /// </summary>
+    public MissionModelFilter? RouteMissionModels { get; set; }
 
     /// <summary>
     /// When false the per-frame camera-driven streaming pass is paused; a scene can still preload a
@@ -269,6 +278,15 @@ public partial class WorldChunkManager : Node {
             }
 
             if (!ShouldSpawn(origin.nodeType)) {
+                continue;
+            }
+
+            // Route scenes limit mission models to the active mission before spawning. An empty filter
+            // (no resolvable mission token) falls back to spawning everything, as in the editor/free-roam.
+            if (origin is MbdFile.MissionModel missionModel &&
+                RouteMissionModels is { IsEmpty: false } missionFilter &&
+                !missionFilter.IsVisible(missionModel)) {
+                chunk.TrackSpawned(originIndex);
                 continue;
             }
 

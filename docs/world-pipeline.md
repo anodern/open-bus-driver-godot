@@ -204,6 +204,16 @@ places origins that reference entries marked `false`, and the original renders t
 path (or an out-of-range index) makes an origin unbuildable; `--origin-info <index>|all-models`
 reports the mapping.
 
+### Mission models
+
+`MissionModel` (`0x10`) records are route-scoped props: `missionName[]` holds base-38 mission
+tokens (e.g. `schoolbus2`) and a record may belong to several missions. `RouteDriveTest` installs
+`MissionModelFilter.ForRoute(route)` on `WorldChunkManager.RouteMissionModels` before the first
+streaming pass, so only records whose mission list names the active route spawn; the rule also
+applies to chunks re-streamed later. The map editor, `MapDriveTest` (free roam) and the debug
+scenes leave the filter unset and keep spawning every mission model. `--origin-info
+mission-models` dumps the records with their decoded mission lists.
+
 ## Buildings
 
 Building origins use `building.def` plus PMD/PMG group names. Continuous

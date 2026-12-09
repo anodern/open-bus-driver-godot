@@ -41,6 +41,8 @@ internal static class MissionDataTests {
         Checked("airport1 assembly (real data)", RealAirport1);
         Checked("prison routes assembly (real data)", RealPrisonRoutes);
         Checked("bus stop plate variants (real data)", RealBusStopPlates);
+        Checked("mission model route filter (real data)", RealMissionModelFilter);
+        Checked("mission model filter names (synthetic)", SyntheticMissionModelFilter);
         Checked("synthetic positive route", SyntheticPositive);
         Checked("synthetic: missing timetable = no countdown", SyntheticNoTimetable);
         Checked("synthetic: data_table count mismatch", NegativeDataTableCountMismatch);
@@ -353,6 +355,111 @@ internal static class MissionDataTests {
         Check("invisible route start has no inactive plate",
             routeStart != null && routeStart.ResolvePlatePmdPath(active: false) == "",
             routeStart?.ResolvePlatePmdPath(active: false));
+    }
+
+    // ---------------------------------------------------------------- real data: mission models
+
+    /// <summary>
+    /// bus1 stores mission props for every mission side by side (927 mission_model origins for 42
+    /// missions). The route filter must select exactly the records whose mission list names the route,
+    /// so RouteDriveTest can spawn only its own props while the editor/free-roam scenes keep all of them.
+    /// </summary>
+    static void RealMissionModelFilter() {
+        var map = new MbdFile("/map/bus1.mbd");
+        RouteDefinition route = RouteAssembler.LoadRoute("schoolbus2");
+        var filter = MissionModelFilter.ForRoute(route);
+        ulong schoolbus2 = Token.StringToToken("schoolbus2");
+
+        Check("schoolbus2 route filter resolves one token",
+            !filter.IsEmpty && filter.Tokens.Count == 1 && filter.Tokens.Contains(schoolbus2),
+            $"tokens={filter.Tokens.Count}, id='{route.MissionId}', unit='{route.MissionUnitName}'");
+
+        int total = 0;
+        int visible = 0;
+        int hidden = 0;
+        int emptyLists = 0;
+        bool selectionMatchesTokenList = true;
+        for (uint i = 0; i < map.originCount; i++) {
+            if (map.origins[i] is not MbdFile.MissionModel missionModel) {
+                continue;
+            }
+
+            total++;
+            ulong[] names = missionModel.missionName ?? [];
+            if (names.Length == 0) {
+                emptyLists++;
+            }
+
+            bool listsRoute = names.Contains(schoolbus2);
+            bool allowed = filter.IsVisible(missionModel);
+            selectionMatchesTokenList &= allowed == listsRoute;
+            if (allowed) {
+                visible++;
+            } else {
+                hidden++;
+            }
+        }
+
+        Check("bus1 has mission models", total > 0, $"{total}");
+        Check("every mission model lists a mission", emptyLists == 0, $"empty={emptyLists}");
+        Check("schoolbus2 has visible mission models", visible > 0, $"{visible}");
+        Check("schoolbus2 filter hides other missions' models", hidden > 0, $"{hidden}");
+        Check("filter selection equals the record's mission tokens",
+            selectionMatchesTokenList,
+            "a model was shown/hidden against its missionName[] list");
+
+        RouteDefinition prison = RouteAssembler.LoadRoute("prison1");
+        var prisonFilter = MissionModelFilter.ForRoute(prison);
+        ulong prison1 = Token.StringToToken("prison1");
+        Check("prison1 route filter resolves its mission token",
+            !prisonFilter.IsEmpty && prisonFilter.Tokens.Contains(prison1),
+            $"id='{prison.MissionId}', unit='{prison.MissionUnitName}'");
+
+        int prisonTotal = 0;
+        int prisonVisible = 0;
+        for (uint i = 0; i < map.originCount; i++) {
+            if (map.origins[i] is not MbdFile.MissionModel missionModel) {
+                continue;
+            }
+
+            prisonTotal++;
+            if (prisonFilter.IsVisible(missionModel)) {
+                prisonVisible++;
+            }
+        }
+
+        Check("prison1 selects a subset of the map's mission models",
+            prisonVisible > 0 && prisonVisible < prisonTotal,
+            $"{prisonVisible} of {prisonTotal}");
+    }
+
+    // ---------------------------------------------------------------- synthetic: mission model filter
+
+    static void SyntheticMissionModelFilter() {
+        Check("mission token from id",
+            MissionModelFilter.TryToken("schoolbus2", out ulong fromId) &&
+            fromId == Token.StringToToken("schoolbus2"));
+        Check("mission token from unit name",
+            MissionModelFilter.TryToken("mission.SCHOOLBUS2", out ulong fromUnit) && fromUnit == fromId);
+        Check("mission token from path",
+            MissionModelFilter.TryToken("def/mission/schoolbus2.sii", out ulong fromPath) &&
+            fromPath == fromId);
+        Check("invalid mission name is rejected", !MissionModelFilter.TryToken("no-dash", out _));
+        Check("blank mission name is rejected", !MissionModelFilter.TryToken("  ", out _));
+
+        var model = new MbdFile.MissionModel(0) {
+            missionName = [fromId, Token.StringToToken("long1")],
+        };
+        var matching = new MissionModelFilter(["schoolbus2"]);
+        var other = new MissionModelFilter(["long2"]);
+        var empty = new MissionModelFilter([]);
+        Check("synthetic model visible for its mission", matching.IsVisible(model));
+        Check("synthetic model hidden for another mission", !other.IsVisible(model));
+        Check("empty filter is empty and hides every model",
+            empty.IsEmpty && !empty.IsVisible(model));
+        Check("mission model without missions is hidden by a non-empty filter",
+            !matching.IsVisible(new MbdFile.MissionModel(0)));
+        Check("null filter rejects null model", !matching.IsVisible(null!));
     }
 
     // ---------------------------------------------------------------- synthetic positive

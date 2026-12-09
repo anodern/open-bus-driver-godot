@@ -18,6 +18,26 @@ internal static class OriginInfoProbe {
         var mbd = new MbdFile("/map/bus1.mbd");
         Console.WriteLine($"origins={mbd.originCount} nodes={mbd.nodeCount}");
 
+        if (args.Length > 1 && args[1] == "mission-models") {
+            int count = 0;
+            for (uint i = 0; i < mbd.originCount; i++) {
+                if (mbd.origins[i] is not MbdFile.MissionModel mission) {
+                    continue;
+                }
+
+                count++;
+                string names = mission.missionName == null || mission.missionName.Length == 0
+                    ? "(none)"
+                    : string.Join(",", mission.missionName.Select(t => $"{Token.GetString(t)}[{t}]"));
+                var node = mission.nodeIndex < mbd.nodeCount ? mbd.nodes[mission.nodeIndex] : null;
+                Console.WriteLine($"{i,5} modelNum={mission.modelNum,3} mat={mission.matNum,2} " +
+                                  $"node={mission.nodeIndex,5} pos={Fmt(node?.position)} names={names}");
+            }
+
+            Console.WriteLine($"mission models: {count}");
+            return 0;
+        }
+
         if (args.Length > 1 && args[1] == "all-models") {
             for (uint i = 0; i < mbd.originCount; i++) {
                 if (mbd.origins[i] is not MbdFile.Model model) {
