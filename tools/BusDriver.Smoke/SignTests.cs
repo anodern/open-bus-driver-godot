@@ -32,6 +32,7 @@ internal static class SignTests {
         TestOverlaySlots();
         TestRoadSideRows(mbd);
         TestSignDataRoundTrip();
+        TestSignBasisComposition();
 
         Console.WriteLine(_failed == 0 ? "SignTests PASS" : $"SignTests FAIL ({_failed})");
         return _failed == 0 ? 0 : 1;
@@ -89,19 +90,39 @@ internal static class SignTests {
             foreach (var sign in road.signs) {
                 var frame = SignPlacement.ResolveSignFrame(mbd, road, sign);
                 float yaw = SignPlacement.ResolveSignYaw(mbd, road, sign);
-                var rotation = SignPlacement.ResolveSignRotationDegrees(mbd, road, sign);
+                var orientation = SignPlacement.ResolveSignOrientation(mbd, road, sign);
                 Check(float.IsFinite(frame.Position.x) && float.IsFinite(frame.Position.y) &&
                       float.IsFinite(frame.Position.z) && float.IsFinite(yaw) &&
-                      float.IsFinite(rotation.x) && float.IsFinite(rotation.y),
+                      float.IsFinite(orientation.PitchDegrees) && float.IsFinite(orientation.BaseYawDegrees),
                     $"non-finite placement on road sign {sign.signNum}");
-                Check(MathF.Abs(rotation.y - yaw) < 1e-3f, "rotation yaw must equal ResolveSignYaw");
+                Check(MathF.Abs(orientation.BaseYawDegrees + orientation.YawOffsetDegrees - yaw) < 1e-3f,
+                    "orientation yaw must equal ResolveSignYaw");
                 if (SignPlacement.FlattenForward(sign.flag)) {
-                    Check(rotation.x == 0f, "flat signs must not get a pitch");
+                    Check(orientation.PitchDegrees == 0f, "flat signs must not get a pitch");
+                } else {
+                    CheckPlaneAligned(mbd, road, sign);
                 }
                 checkedSigns++;
             }
         }
         Check(checkedSigns == 890, $"placed signs = {checkedSigns}, expected 890");
+
+        // Ground arrows whose record rotation turns them around (~180 degrees) must still lie in the
+        // road plane: a flat XZ model that pitches the wrong way buries one end in a sloped road.
+        int reversedArrows = 0;
+        foreach (var origin in mbd.origins) {
+            if (origin is not MbdFile.Road road || road.signs == null) {
+                continue;
+            }
+            foreach (var sign in road.signs) {
+                if (SignPlacement.FlattenForward(sign.flag) || MathF.Abs(sign.rotation) < 90f) {
+                    continue;
+                }
+                CheckPlaneAligned(mbd, road, sign);
+                reversedArrows++;
+            }
+        }
+        Check(reversedArrows > 0, "no reversed slope signs found for the plane regression");
 
         // Origin 18: single 3-board gantry, centred on the carriageway.
         var road18 = mbd.origins[18] as MbdFile.Road;
@@ -146,6 +167,57 @@ internal static class SignTests {
             Check(MathF.Abs(MathF.IEEERemainder(yaw - expectedYaw, 360f)) < 1e-3f,
                 "sign yaw must follow the facing rule");
         }
+    }
+
+    /// <summary>
+    /// A slope-following sign keeps its local XZ plane parallel to the road surface: both the lateral
+    /// axis and the board face must be perpendicular to the road plane normal. This fails when the
+    /// record's own yaw is added to the facing yaw instead of being applied before the slope pitch
+    /// (a flat arrow turned by ~180 degrees then tilts into the road).
+    /// </summary>
+    static void CheckPlaneAligned(MbdFile mbd, MbdFile.Road road, MbdFile.SignData sign) {
+        var frame = SignPlacement.ResolveSignFrame(mbd, road, sign);
+        var orientation = SignPlacement.ResolveSignOrientation(mbd, road, sign);
+        var basis = SignPlacement.ResolveSignBasis(orientation);
+        Vec3 normal = Normalize(Cross(frame.Right, frame.Forward));
+        string label = $"sign{sign.signNum} rotation={sign.rotation:F1} posCoef={sign.posCoef:F3}";
+        Check(MathF.Abs(Dot(basis.Forward, normal)) < 1e-3f, $"{label}: board face must lie in the road plane");
+        Check(MathF.Abs(Dot(basis.Right, normal)) < 1e-3f, $"{label}: lateral axis must lie in the road plane");
+    }
+
+    /// <summary>
+    /// Direct check of the orientation composition: the record rotation turns the model around its own
+    /// up axis before the slope pitch, so a decal rotated by 180 degrees is pitched in the opposite
+    /// direction of the unrotated model and stays flush with a sloped road.
+    /// </summary>
+    static void TestSignBasisComposition() {
+        const float pitch = 5f;
+        const float d2r = MathF.PI / 180f;
+        var turned = SignPlacement.ResolveSignBasis(new SignPlacement.SignOrientation(pitch, 0f, 180f));
+        Check(MathF.Abs(turned.Forward.y - MathF.Sin(pitch * d2r)) < 1e-4f,
+            "180-degree record rotation must flip the pitch");
+        Check(MathF.Abs(turned.Forward.z + MathF.Cos(pitch * d2r)) < 1e-4f,
+            "180-degree record rotation must reverse the horizontal heading");
+        Check(MathF.Abs(turned.Forward.x) < 1e-4f, "turned-around arrow must stay on the road axis");
+
+        var straight = SignPlacement.ResolveSignBasis(new SignPlacement.SignOrientation(pitch, 0f, 0f));
+        Check(MathF.Abs(straight.Forward.y + MathF.Sin(pitch * d2r)) < 1e-4f,
+            "unrotated model must pitch down along +Z for a positive slope pitch");
+        Check(MathF.Abs(straight.Right.y) < 1e-4f, "road-plane alignment must keep the lateral axis horizontal");
+    }
+
+    static Vec3 Cross(Vec3 a, Vec3 b) =>
+        new(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+
+    static float Dot(Vec3 a, Vec3 b) => a.x * b.x + a.y * b.y + a.z * b.z;
+
+    static Vec3 Normalize(Vec3 value) {
+        float lengthSquared = Dot(value, value);
+        if (lengthSquared < 1e-12f) {
+            return new Vec3(0f, 1f, 0f);
+        }
+        float inverse = 1f / MathF.Sqrt(lengthSquared);
+        return new Vec3(value.x * inverse, value.y * inverse, value.z * inverse);
     }
 
     static void TestOverlaySlots() {

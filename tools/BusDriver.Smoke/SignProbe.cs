@@ -85,12 +85,17 @@ internal static class SignProbe {
             return 0;
         }
 
+        if (mode == "slope") {
+            DumpSlopeSigns(mbd);
+            return 0;
+        }
+
         if (mode == "stats") {
             DumpStats(mbd);
             return 0;
         }
 
-        Console.WriteLine("usage: --sign-probe [stats|all|models|anomalies|<originIndex>|pmd <path>]");
+        Console.WriteLine("usage: --sign-probe [stats|all|models|anomalies|place|overlay|roadsides|furniture|tangents|slope|<originIndex>|pmd <path>]");
         return 2;
     }
 
@@ -559,6 +564,61 @@ internal static class SignProbe {
             }
         }
         Console.WriteLine($"furniture roads={roads} items={items}");
+    }
+
+    /// <summary>
+    /// Slope-following instances (flag 0x01000000): reports the road grade, the record rotation and how
+    /// far the model's board face is out of the road plane. A nonzero tilt on a turned-around arrow
+    /// (record rotation ~180 degrees) means the record rotation was composed after the pitch.
+    /// </summary>
+    static void DumpSlopeSigns(MbdFile mbd) {
+        int count = 0;
+        for (uint i = 0; i < mbd.originCount; i++) {
+            if (mbd.origins[i] is not MbdFile.Road road || road.signs == null) {
+                continue;
+            }
+            foreach (var sign in road.signs) {
+                var entry = SignDefLoader.GetSign(sign.signNum);
+                bool groundArrow = entry?.ModelPath != null
+                    && entry.ModelPath.Contains("city_arrows", StringComparison.OrdinalIgnoreCase);
+                if (SignPlacement.FlattenForward(sign.flag) && !groundArrow) {
+                    continue;
+                }
+                // Use the true road plane even for flattened instances, so the report shows how far a
+                // slope-dropping sign is out of plane instead of comparing it with a horizontal frame.
+                var frame = SignPlacement.ResolveFrame(
+                    mbd, road, sign.posCoef, sign.offset, sign.height, flattenForward: false);
+                var orientation = SignPlacement.ResolveSignOrientation(mbd, road, sign);
+                var basis = SignPlacement.ResolveSignBasis(orientation);
+                float horizontal = MathF.Sqrt(frame.Forward.x * frame.Forward.x + frame.Forward.z * frame.Forward.z);
+                float slope = MathF.Atan2(frame.Forward.y, horizontal) * (180f / MathF.PI);
+                Vec3 normal = Normalize(Cross(frame.Right, frame.Forward));
+                float faceTilt = MathF.Asin(Math.Clamp(Dot(basis.Forward, normal), -1f, 1f)) * (180f / MathF.PI);
+                count++;
+                if (!groundArrow && MathF.Abs(slope) < 0.25f && MathF.Abs(sign.rotation) < 1f) {
+                    continue;
+                }
+                Console.WriteLine($"origin={i,5} sign{sign.signNum,2} flatten={SignPlacement.FlattenForward(sign.flag)} " +
+                                  $"slope={slope,6:F2}deg rot={sign.rotation,7:F1} " +
+                                  $"pitch={orientation.PitchDegrees,6:F2} faceTilt={faceTilt,7:F3}deg " +
+                                  $"pos=({frame.Position.x:F2},{frame.Position.y:F2},{frame.Position.z:F2})");
+            }
+        }
+        Console.WriteLine($"slope signs={count}");
+    }
+
+    static Vec3 Cross(Vec3 a, Vec3 b) =>
+        new(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+
+    static float Dot(Vec3 a, Vec3 b) => a.x * b.x + a.y * b.y + a.z * b.z;
+
+    static Vec3 Normalize(Vec3 value) {
+        float lengthSquared = Dot(value, value);
+        if (lengthSquared < 1e-12f) {
+            return new Vec3(0f, 1f, 0f);
+        }
+        float inverse = 1f / MathF.Sqrt(lengthSquared);
+        return new Vec3(value.x * inverse, value.y * inverse, value.z * inverse);
     }
 
     static void DumpStats(MbdFile mbd) {

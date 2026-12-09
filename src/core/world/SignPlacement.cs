@@ -141,6 +141,45 @@ public static class SignPlacement {
     }
 
     /// <summary>
+    /// Orientation parts of a sign instance, composed the way the original does:
+    /// <c>RotY(BaseYaw) * RotX(Pitch) * RotY(YawOffset)</c>.
+    ///
+    /// <para>The record's own <c>rotation</c> is applied around the model's local up axis <b>before</b>
+    /// the road slope pitch (it is not simply added to the facing yaw). This matters for flat road
+    /// decals whose record rotation turns them around by ~180 degrees: the pitch has to follow the
+    /// rotated heading, otherwise the decal tilts against the slope and one end sinks into the road.</para>
+    /// </summary>
+    public readonly struct SignOrientation {
+        /// <summary>Pitch around the model's lateral axis in degrees (0 when the road slope is dropped).</summary>
+        public readonly float PitchDegrees;
+
+        /// <summary>Yaw that faces the model's board (local +Z) along the unsigned road-side direction.</summary>
+        public readonly float BaseYawDegrees;
+
+        /// <summary>Extra yaw around the model's local up axis from the record's <c>rotation</c> field.</summary>
+        public readonly float YawOffsetDegrees;
+
+        public SignOrientation(float pitchDegrees, float baseYawDegrees, float yawOffsetDegrees) {
+            PitchDegrees = pitchDegrees;
+            BaseYawDegrees = baseYawDegrees;
+            YawOffsetDegrees = yawOffsetDegrees;
+        }
+    }
+
+    /// <summary>World-space model basis of a sign instance: matrix columns for local +X, +Y and +Z.</summary>
+    public readonly struct SignBasis {
+        public readonly Vec3 Right;
+        public readonly Vec3 Up;
+        public readonly Vec3 Forward;
+
+        public SignBasis(Vec3 right, Vec3 up, Vec3 forward) {
+            Right = right;
+            Up = up;
+            Forward = forward;
+        }
+    }
+
+    /// <summary>
     /// Yaw of a sign instance in degrees: facing direction yaw plus the record's own rotation.
     /// The model's board face is its local +Z axis.
     /// </summary>
@@ -151,10 +190,10 @@ public static class SignPlacement {
         YawDegrees(FacingForward(mbd, road, sign.PosCoef, sign.Offset, FlattenForward(sign.Flag))) + sign.Rotation;
 
     /// <summary>
-    /// Final model rotation as Godot's default YXZ Euler (degrees): X = pitch (only for instances that
-    /// keep the road slope), Y = facing yaw + record rotation, Z = 0.
+    /// Evaluates the orientation of a sign instance. The pitch only follows the road slope when the
+    /// record keeps the tangent's vertical component (flag bit <c>0x01000000</c>).
     /// </summary>
-    public static Vec3 ResolveSignRotationDegrees(
+    public static SignOrientation ResolveSignOrientation(
         MbdFile mbd,
         MbdFile.Road road,
         float posCoef,
@@ -166,21 +205,45 @@ public static class SignPlacement {
         Vec3 facing = offset > 0f
             ? new Vec3(-frame.Forward.x, -frame.Forward.y, -frame.Forward.z)
             : frame.Forward;
-        float yaw = YawDegrees(facing) + rotation;
         float pitch = 0f;
         if (!flatten) {
-            // The model's -Z axis is the "forward" used for the slope; +Z is the board face.
-            float forwardY = Math.Clamp(-facing.y, -1f, 1f);
-            pitch = MathF.Asin(forwardY) * (180f / MathF.PI);
+            // The board face is local +Z; its vertical component has to follow the facing direction.
+            pitch = MathF.Asin(Math.Clamp(-facing.y, -1f, 1f)) * (180f / MathF.PI);
         }
-        return new Vec3(pitch, yaw, 0f);
+        return new SignOrientation(pitch, YawDegrees(facing), rotation);
     }
 
-    public static Vec3 ResolveSignRotationDegrees(MbdFile mbd, MbdFile.Road road, MbdFile.SignData sign) =>
-        ResolveSignRotationDegrees(mbd, road, sign.posCoef, sign.offset, sign.flag, sign.rotation);
+    public static SignOrientation ResolveSignOrientation(MbdFile mbd, MbdFile.Road road, MbdFile.SignData sign) =>
+        ResolveSignOrientation(mbd, road, sign.posCoef, sign.offset, sign.flag, sign.rotation);
 
-    public static Vec3 ResolveSignRotationDegrees(MbdFile mbd, MbdFile.Road road, in SignInstance sign) =>
-        ResolveSignRotationDegrees(mbd, road, sign.PosCoef, sign.Offset, sign.Flag, sign.Rotation);
+    public static SignOrientation ResolveSignOrientation(MbdFile mbd, MbdFile.Road road, in SignInstance sign) =>
+        ResolveSignOrientation(mbd, road, sign.PosCoef, sign.Offset, sign.Flag, sign.Rotation);
+
+    /// <summary>
+    /// Builds the world-space model basis for an orientation. The composition order is
+    /// <c>RotY(BaseYaw) * RotX(Pitch) * RotY(YawOffset)</c>; because the local up axis is rotated
+    /// first, the model's XZ plane stays coplanar with the road surface for any record rotation.
+    /// </summary>
+    public static SignBasis ResolveSignBasis(in SignOrientation orientation) {
+        const float degreesToRadians = MathF.PI / 180f;
+        float cp = MathF.Cos(orientation.PitchDegrees * degreesToRadians);
+        float sp = MathF.Sin(orientation.PitchDegrees * degreesToRadians);
+        float cb = MathF.Cos(orientation.BaseYawDegrees * degreesToRadians);
+        float sb = MathF.Sin(orientation.BaseYawDegrees * degreesToRadians);
+        float cr = MathF.Cos(orientation.YawOffsetDegrees * degreesToRadians);
+        float sr = MathF.Sin(orientation.YawOffsetDegrees * degreesToRadians);
+
+        Vec3 Rotate(Vec3 local) {
+            // Local up-axis rotation from the record.
+            var yawed = new Vec3(local.x * cr + local.z * sr, local.y, -local.x * sr + local.z * cr);
+            // Slope pitch around the lateral axis.
+            var pitched = new Vec3(yawed.x, yawed.y * cp - yawed.z * sp, yawed.y * sp + yawed.z * cp);
+            // Base yaw that faces the model along the road side.
+            return new Vec3(pitched.x * cb + pitched.z * sb, pitched.y, -pitched.x * sb + pitched.z * cb);
+        }
+
+        return new SignBasis(Rotate(new Vec3(1f, 0f, 0f)), Rotate(new Vec3(0f, 1f, 0f)), Rotate(new Vec3(0f, 0f, 1f)));
+    }
 
     static Vec3 CubicBezier(Vec3 p0, Vec3 p1, Vec3 c1, Vec3 c2, float t) {
         float u = 1f - t;

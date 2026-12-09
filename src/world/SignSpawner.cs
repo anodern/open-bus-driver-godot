@@ -172,12 +172,13 @@ public static class SignSpawner {
         }
 
         var frame = SignPlacement.ResolveSignFrame(mbd, road, instance);
-        Vec3 rotation = SignPlacement.ResolveSignRotationDegrees(mbd, road, instance);
+        var orientation = SignPlacement.ResolveSignOrientation(mbd, road, instance);
+        var basis = SignPlacement.ResolveSignBasis(orientation);
         var world = new Transform3D(
-            Basis.FromEuler(new Vector3(
-                Mathf.DegToRad(rotation.x),
-                Mathf.DegToRad(rotation.y),
-                0f)),
+            new Basis(
+                FsVec.ToGodot(basis.Right),
+                FsVec.ToGodot(basis.Up),
+                FsVec.ToGodot(basis.Forward)),
             FsVec.ToGodot(frame.Position));
 
         var localTransform = parentTransform.AffineInverse() * world;
@@ -228,7 +229,7 @@ public static class SignSpawner {
         if (Trace) {
             GD.Print($"[sign]  {nodeName} sign{instance.SignNum} {entry.ModelPath} " +
                      $"pos=({frame.Position.x:F2},{frame.Position.y:F2},{frame.Position.z:F2}) " +
-                     $"rot=({rotation.x:F2},{rotation.y:F2}) " +
+                     $"rot=({orientation.PitchDegrees:F2},{orientation.BaseYawDegrees + orientation.YawOffsetDegrees:F2}) " +
                      $"offset={instance.Offset:F2} posCoef={instance.PosCoef:F3} " +
                      $"overlays={overlays} colliders={colliders} decal={decal} " +
                      $"fall={entry.Fall} body={dynamicBody} sleep={dynamicBody && SleepOnSpawn}");

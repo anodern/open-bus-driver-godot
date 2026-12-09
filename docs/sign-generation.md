@@ -126,18 +126,28 @@ pos    = P(t) + right * offset + (0, height, 0)
 > 覆盖文件里的 tangent 字段）；移植版直接使用记录中的 `road.tangent`（两者对平缓弯道
 > 基本一致，误差只影响 `posCoef` 的沿线位置，不影响横向/朝向）。
 
-朝向（**板面 = 模型局部 +Z**）：
+朝向（**板面 = 模型局部 +Z**；`RotX/RotY` 为绕模型局部轴的旋转）：
 
 ```
-forward = offset > 0 ? T : -T              // 模型 -Z 轴对准 forward
-yaw     = atan2(-forward.x, -forward.z)    // 板面 +Z 即朝 -forward
-pitch   = flag & 0x01000000 ? asin(forward.y) : 0
-rotation = (pitch, yaw + record.rotation, 0)   // Godot 默认 YXZ Euler
+forward = offset > 0 ? -T : T              // 板面 +Z 对准本侧来车方向
+baseYaw = atan2(forward.x, forward.z)
+pitch   = flag & 0x01000000 ? asin(-forward.y) : 0
+basis   = RotY(baseYaw) * RotX(pitch) * RotY(record.rotation)
 ```
 
 即 `offset > 0`（行进方向右侧）的牌面朝 `-T`、`offset <= 0`（左侧/中线）的牌面朝 `+T`：
-每块牌都正对**本侧车道**的来车方向。`record.rotation` 是在此基础上绕世界 Y 轴的附加角度
-（度，左乘到最终四元数上）。
+每块牌都正对**本侧车道**的来车方向。
+
+> **记录 rotation 的作用次序（2026-12-09 修正）**：`record.rotation` 是绕**模型局部**上轴
+> 的附加 yaw，在坡度 pitch **之前**应用（上式右侧的 `RotY(record.rotation)`）；不能简单加到
+> `baseYaw` 上（即 `RotY(baseYaw + rotation) * RotX(pitch)`）。两者的区别只在同时满足
+> 「保留坡度（flag 0x01000000）」且 `rotation` 非 0 时出现：贴地箭头/地贴的记录 rotation
+> 常常接近 ±180°（用于翻到对向车道），此时旧的合成顺序会让箭头沿道路坡度**反向**倾斜，
+> 12 m 长的箭头尖端最多可沉入路面约 1 m（实测 origin 187 的 `city_arrows_straight_m`：
+> 坡度 4.6°、rotation −167°，旧垂直分量 −0.080 而正确值 +0.078）。`RotY(rot)` 在局部
+> 坐标系先转，再 pitch，可保证模型 XZ 平面始终与路面共面。实现见
+> `SignPlacement.ResolveSignOrientation` / `ResolveSignBasis`；`--sign-probe slope` 会打印
+> 每个保留坡度实例的坡度、pitch 与板面偏离路面的角度（正确值 0°）。
 
 > 实现：`src/core/world/SignPlacement.cs`（引擎无关，无头探针可直接用）。
 > 注意曲线控制点用**节点方向**（3D 单位向量）；`flag & 0x01000000` 未置位时
@@ -323,11 +333,12 @@ origin 索引播种，保证每次加载布局一致）。bus1 实测 **16 条�
 ## 10. 调试与回归
 
 ```powershell
-# 数据统计/逐条 dump/模型 & overlay 结构/放置结果/异常记录/路侧行/随机街具
+# 数据统计/逐条 dump/模型 & overlay 结构/放置结果/坡度朝向/异常记录/路侧行/随机街具
 dotnet run --project tools/BusDriver.Smoke -- --sign-probe stats
 dotnet run --project tools/BusDriver.Smoke -- --sign-probe 18
 dotnet run --project tools/BusDriver.Smoke -- --sign-probe overlay
 dotnet run --project tools/BusDriver.Smoke -- --sign-probe place
+dotnet run --project tools/BusDriver.Smoke -- --sign-probe slope
 dotnet run --project tools/BusDriver.Smoke -- --sign-probe roadsides
 dotnet run --project tools/BusDriver.Smoke -- --sign-probe furniture
 

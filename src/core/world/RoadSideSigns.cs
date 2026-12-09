@@ -21,7 +21,7 @@ public struct SignInstance {
     /// <summary>Vertical offset in metres.</summary>
     public float Height;
 
-    /// <summary>Extra rotation around the up axis in degrees.</summary>
+    /// <summary>Extra rotation around the model's local up axis in degrees (applied before the slope pitch).</summary>
     public float Rotation;
 
     /// <summary>Per-board / facing flags (see <see cref="MbdFile.SignData.Flag"/>).</summary>
