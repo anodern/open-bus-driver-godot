@@ -692,7 +692,7 @@ public static class BuildingSpawner {
 
         if (collAcc.VertexCount >= 3 && collAcc.IndexCount >= 3) {
             var collMesh = collAcc.BuildArrayMesh();
-            root.AddChild(RoadCollisionBuilder.CreateStaticBody(collMesh, WorldPhysicsLayers.Terrain, name + "_col"));
+            root.AddChild(RoadCollisionBuilder.CreateStaticBody(collMesh, WorldPhysicsLayers.StaticProp, name + "_col"));
         }
 
         return root;

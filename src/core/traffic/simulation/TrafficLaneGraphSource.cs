@@ -49,6 +49,7 @@ public sealed class TrafficLaneGraphSource : ITrafficGraphSource {
             info.SourceOrigin = lane.SourceOrigin;
             info.SourcePddNode = lane.SourcePddNode;
             info.JunctionId = lane.JunctionId >= 0 ? lane.JunctionId : -1;
+            info.SignalPortId = lane.SignalPortId >= 0 ? lane.SignalPortId : -1;
             _lanes[i] = info;
 
             int sampleStart = lane.FirstSample;

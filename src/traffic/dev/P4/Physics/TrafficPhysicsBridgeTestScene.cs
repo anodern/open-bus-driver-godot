@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading.Tasks;
 using BusDriver.Core;
 using BusDriver.Core.traffic.simulation;
+using BusDriver.Vehicle;
 using BusDriver.World;
 using Godot;
 
@@ -105,6 +106,10 @@ public partial class TrafficPhysicsBridgeTestScene : Node3D {
         await TestT9_TwoLatchesAsync();
         await TestT10_LatchedWreckDeceleratesAsync();
         await TestT11_ExitPhysicsOwnedAsync();
+        await TestT12_ReenterPhysicsOwnedAsync();
+        await TestT13_StaticPropLatchAndCeilingProbeAsync();
+        await TestT14_SubstepInterpolationAsync();
+        await TestT15_PreImpactTrafficContactAsync();
 
         int rb = CountDescendants<RigidBody3D>(this);
         Check("world", "no-rigid-bodies-left", rb == 0, $"RigidBody3D descendants at end = {rb}");
@@ -894,6 +899,292 @@ public partial class TrafficPhysicsBridgeTestScene : Node3D {
         pool.QueueFree();
 
         await CloseAsync(bridge);
+    }
+
+    // ================================================================== T12
+
+    /// <summary>
+    /// T12 恢复中止止损（<see cref="TrafficPhysicsBridge.TryReenterPhysicsOwned"/>）：恢复机动前壳被
+    /// <c>ExitPhysicsOwned</c> 切到零重力运动学；若机动被挡中止而只清轨迹，壳会以最后一条 2 m/s 机动
+    /// 指令永久悬浮。切回接管必须恢复默认积分器/重力/事故车摩擦/可休眠、把线/角速度清零，并让壳重新
+    /// 受重力下落——这正是 Director.AbortRecovery 现在调用的 API。
+    /// </summary>
+    private async Task TestT12_ReenterPhysicsOwnedAsync() {
+        TrafficPhysicsBridge bridge = NewBridge("Bridge_T12");
+        Vector3 size = _info!.CollisionShellSize;
+        Vector3 center = _info.HasCollisionShell ? _info.CollisionShellCenter : Vector3.Zero;
+        float bodyY = 0.02f - (center.Y - size.Y * 0.5f);
+        Vector3 start = new(0f, bodyY, 0f);
+        TrafficPhysicsShell? shell = bridge.SpawnShell(12, 1, _info!, new TrafficPoseSnapshot(
+            start, Quaternion.Identity, Vector3.Zero, Vector3.Zero));
+        Check("T12", "shell-spawned", shell != null, shell == null ? "SpawnShell returned null" : "id=12 gen=1");
+        if (shell == null) {
+            await CloseAsync(bridge);
+            return;
+        }
+
+        float shellTopY = start.Y + center.Y + size.Y * 0.5f;
+        RigidBody3D press = CreatePlayer(
+            new Vector3(start.X, shellTopY + PlayerSize.Y * 0.5f - 0.03f, start.Z),
+            Vector3.Zero, gravity: 0f);
+        int waited = 0;
+        while (!shell.PhysicsOwned && waited < 60) {
+            bridge.TryApplyPoseCommand(12, 1, new TrafficPoseSnapshot(
+                start, Quaternion.Identity, Vector3.Zero, Vector3.Zero));
+            await NextFrame();
+            waited++;
+        }
+        await NextFrame();
+        press.QueueFree();
+        await NextFrame();
+        Check("T12", "latched", shell.PhysicsOwned,
+            $"owned={shell.PhysicsOwned} latchFrame={shell.LatchFrame} waited={waited}");
+        if (!shell.PhysicsOwned) {
+            await CloseAsync(bridge, press);
+            return;
+        }
+
+        // 退出接管 = 恢复机动开始（零重力 + 位姿命令生效）。把壳抬到地面上方，便于观察回落。
+        bool exited = bridge.TryExitPhysicsOwned(12, 1);
+        Vector3 lifted = new(0f, bodyY + 0.6f, 4f);
+        bool commanded = bridge.TryApplyPoseCommand(12, 1, new TrafficPoseSnapshot(
+            lifted, Quaternion.Identity, Vector3.Zero, Vector3.Zero));
+        await NextFrame();
+        await NextFrame();
+        Check("T12", "kinematic-lifted-before-reenter",
+            exited && commanded && !shell.PhysicsOwned && Mathf.Abs(shell.GlobalPosition.Y - lifted.Y) < 0.05f,
+            $"exited={exited} commanded={commanded} owned={shell.PhysicsOwned} " +
+            $"y={shell.GlobalPosition.Y:F3} expected={lifted.Y:F3}");
+
+        Check("T12", "wrong-generation-reenter-rejected",
+            !bridge.TryReenterPhysicsOwned(12, 999) && !shell.PhysicsOwned,
+            $"owned={shell.PhysicsOwned} reentries={bridge.RecoveryReenterCount}");
+        int reenterBefore = bridge.RecoveryReenterCount;
+        bool reentered = bridge.TryReenterPhysicsOwned(12, 1);
+        Check("T12", "reenter-counted",
+            reentered && shell.PhysicsOwned && bridge.RecoveryReenterCount == reenterBefore + 1
+            && shell.PhysOwnedReentries == 1,
+            $"reentered={reentered} owned={shell.PhysicsOwned} bridge={bridge.RecoveryReenterCount} " +
+            $"shell={shell.PhysOwnedReentries}");
+        float friction = shell.PhysicsMaterialOverride?.Friction ?? -1f;
+        Check("T12", "reenter-restores-gravity-takeover",
+            !shell.CustomIntegrator && Mathf.IsEqualApprox(shell.GravityScale, 1f) && shell.CanSleep
+            && Mathf.Abs(friction - TrafficPhysicsBridge.OwnedContactFriction) < 1e-3f,
+            $"customIntegrator={shell.CustomIntegrator} gravity={shell.GravityScale:F2} " +
+            $"canSleep={shell.CanSleep} friction={friction:F2} (expect {TrafficPhysicsBridge.OwnedContactFriction:F2})");
+        Check("T12", "reenter-zeroes-velocities",
+            shell.LinearVelocity.Length() < 1e-3f && shell.AngularVelocity.Length() < 1e-3f,
+            $"linear={shell.LinearVelocity.Length():F4} angular={shell.AngularVelocity.Length():F4}");
+        Check("T12", "reenter-twice-rejected",
+            !bridge.TryReenterPhysicsOwned(12, 1) && bridge.RecoveryReenterCount == reenterBefore + 1,
+            $"owned={shell.PhysicsOwned} reentries={bridge.RecoveryReenterCount}");
+
+        // 重力必须真的恢复：抬到 +0.6 m 的壳应在 ~40 帧内落回地面，且不会保留 2 m/s 水平"雕像"速度。
+        float fallStartY = shell.GlobalPosition.Y;
+        Vector3 fallStartXz = shell.GlobalPosition;
+        for (int i = 0; i < 40; i++) {
+            await NextFrame();
+        }
+        float fallen = fallStartY - shell.GlobalPosition.Y;
+        float horizontal = new Vector2(shell.GlobalPosition.X - fallStartXz.X,
+            shell.GlobalPosition.Z - fallStartXz.Z).Length();
+        Check("T12", "gravity-falls-after-reenter", fallen > 0.2f,
+            $"startY={fallStartY:F3} endY={shell.GlobalPosition.Y:F3} fallen={fallen:F3} m");
+        Check("T12", "no-residual-manoeuvre-velocity", horizontal < 0.2f,
+            $"horizontalDrift={horizontal:F3} m over 40 frames (2 m/s statue would be >1 m)");
+
+        await CloseAsync(bridge);
+    }
+
+    // ================================================================== T13 / T14
+
+    /// <summary>
+    /// T13 StaticProp layer split: buildings/shelters/signs live on <see cref="WorldPhysicsLayers.StaticProp"/>,
+    /// so a shell touching one latches physics takeover (they are not "ground"), while the wreck ground probe
+    /// (Road|Terrain only) under a bus-stop roof still hits the road, not the roof.
+    /// </summary>
+    private async Task TestT13_StaticPropLatchAndCeilingProbeAsync() {
+        TrafficPhysicsBridge bridge = NewBridge("Bridge_T13");
+        Check("T13", "ground-layers-pure",
+            TrafficPhysicsBridge.KinematicGroundContactLayers ==
+                (WorldPhysicsLayers.Road | WorldPhysicsLayers.Terrain)
+            && TrafficPhysicsBridge.SpawnGroundProbeLayers ==
+                (WorldPhysicsLayers.Road | WorldPhysicsLayers.Terrain)
+            && (WorldPhysicsLayers.StaticProp & TrafficPhysicsBridge.KinematicGroundContactLayers) == 0,
+            $"kinematicGround={TrafficPhysicsBridge.KinematicGroundContactLayers} " +
+            $"spawnProbe={TrafficPhysicsBridge.SpawnGroundProbeLayers} staticProp={WorldPhysicsLayers.StaticProp}");
+        Vector3 size = _info!.CollisionShellSize;
+        Vector3 center = _info.HasCollisionShell ? _info.CollisionShellCenter : Vector3.Zero;
+        float bodyY = 0.02f - (center.Y - size.Y * 0.5f);
+        Vector3 start = new(0f, bodyY, 0f);
+
+        var wall = new StaticBody3D {
+            Name = "StaticPropWall",
+            CollisionLayer = WorldPhysicsLayers.StaticProp,
+            CollisionMask = 0,
+        };
+        wall.AddChild(new CollisionShape3D { Shape = new BoxShape3D { Size = new Vector3(6f, 3f, 1f) } });
+        AddChild(wall);
+        wall.GlobalPosition = new Vector3(0f, bodyY + 1.5f, 3f);
+
+        TrafficPhysicsShell? shell = bridge.SpawnShell(13, 1, _info!, new TrafficPoseSnapshot(
+            start, Quaternion.Identity, Vector3.Zero, Vector3.Zero));
+        Check("T13", "shell-spawned", shell != null, shell == null ? "SpawnShell returned null" : "id=13");
+        if (shell == null) {
+            wall.QueueFree();
+            await CloseAsync(bridge);
+            return;
+        }
+
+        int waited = 0;
+        while (!shell.PhysicsOwned && waited < 180) {
+            Vector3 target = new(0f, bodyY, Mathf.Min(2.2f, waited * 0.04f));
+            bridge.TryApplyPoseCommand(13, 1, new TrafficPoseSnapshot(
+                target, Quaternion.Identity, new Vector3(0f, 0f, 3f), Vector3.Zero, Dt));
+            await NextFrame();
+            waited++;
+        }
+        await NextFrame();
+        Check("T13", "static-prop-latches", shell.PhysicsOwned,
+            $"owned={shell.PhysicsOwned} frame={shell.LatchFrame} waited={waited} contacts={shell.FirstContactCount}");
+        Check("T13", "static-prop-counts-as-blocker", shell.OwnedBlockedFrames >= 1,
+            $"ownedBlockedFrames={shell.OwnedBlockedFrames} lastBlockedFrame={shell.LastOwnedBlockedFrame}");
+
+        // A bus-stop-style roof on StaticProp above the road: ground probe must pass through it.
+        var roof = new StaticBody3D {
+            Name = "StaticPropShelterRoof",
+            CollisionLayer = WorldPhysicsLayers.StaticProp,
+            CollisionMask = 0,
+        };
+        roof.AddChild(new CollisionShape3D { Shape = new BoxShape3D { Size = new Vector3(8f, 0.25f, 8f) } });
+        AddChild(roof);
+        roof.GlobalPosition = new Vector3(30f, 3f, 0f);
+        bool hasGround = bridge.TryProbeWreckGround(new Vector3(30f, 1f, 0f), out float groundY);
+        Check("T13", "ceiling-probe-hits-road-not-roof",
+            hasGround && groundY < 0.3f,
+            $"hasGround={hasGround} groundY={groundY:F3} (roof at y=3; StaticProp must be ignored by Road|Terrain probe)");
+
+        wall.QueueFree();
+        roof.QueueFree();
+        await CloseAsync(bridge);
+    }
+
+    /// <summary>
+    /// T14 30 Hz command → 60 Hz physics substep: the shell interpolates from the previous target to the
+    /// new one instead of snapping to the target on the first physics step, and it writes the Director's
+    /// shortest-quaternion angular velocity. A second command continues from the reached target (no
+    /// saw-tooth pull-back to an older substep t0).
+    /// </summary>
+    private async Task TestT14_SubstepInterpolationAsync() {
+        TrafficPhysicsBridge bridge = NewBridge("Bridge_T14");
+        Vector3 size = _info!.CollisionShellSize;
+        Vector3 center = _info.HasCollisionShell ? _info.CollisionShellCenter : Vector3.Zero;
+        float bodyY = 0.02f - (center.Y - size.Y * 0.5f);
+        Vector3 start = new(0f, bodyY, 0f);
+        TrafficPhysicsShell? shell = bridge.SpawnShell(14, 1, _info!, new TrafficPoseSnapshot(
+            start, Quaternion.Identity, Vector3.Zero, Vector3.Zero));
+        Check("T14", "shell-spawned", shell != null, shell == null ? "SpawnShell returned null" : "id=14");
+        if (shell == null) {
+            await CloseAsync(bridge);
+            return;
+        }
+
+        const float step = 1f / 30f;
+        bridge.TryApplyPoseCommand(14, 1, new TrafficPoseSnapshot(
+            start + new Vector3(0f, 0f, 1f), Quaternion.Identity, new Vector3(0f, 0f, 30f), Vector3.Zero, step));
+        await NextFrame();
+        float firstHalfZ = shell.GlobalPosition.Z;
+        await NextFrame();
+        float firstEndZ = shell.GlobalPosition.Z;
+        Check("T14", "substep-midway", firstHalfZ > 0.2f && firstHalfZ < 0.8f,
+            $"after one 1/60 step z={firstHalfZ:F3} (target 1.0; a direct write would be 1.0)");
+        Check("T14", "substep-reaches-target", Mathf.Abs(firstEndZ - 1f) < 0.05f,
+            $"after two steps z={firstEndZ:F3} (target 1.0)");
+
+        bridge.TryApplyPoseCommand(14, 1, new TrafficPoseSnapshot(
+            start + new Vector3(0f, 0f, 2f), Quaternion.Identity, new Vector3(0f, 0f, 30f), Vector3.Zero, step));
+        await NextFrame();
+        float secondHalfZ = shell.GlobalPosition.Z;
+        Check("T14", "substep-no-pullback", secondHalfZ > firstEndZ + 0.2f && secondHalfZ < 1.8f,
+            $"after next one 1/60 step z={secondHalfZ:F3} (expected ~1.5, not 1.0/2.0)");
+
+        Quaternion turn = new(Vector3.Up, Mathf.Pi * 0.5f);
+        Vector3 turnAngular = Vector3.Up * (Mathf.Pi * 0.5f / step);
+        bridge.TryApplyPoseCommand(14, 1, new TrafficPoseSnapshot(
+            start + new Vector3(0f, 0f, 2f), turn, Vector3.Zero, turnAngular, step));
+        await NextFrame();
+        float yaw = shell.GlobalBasis.GetEuler().Y;
+        float angularSpeed = shell.LastWrittenAngularVelocity.Length();
+        Check("T14", "substep-rotation-halfway", Mathf.Abs(yaw) > 0.2f && Mathf.Abs(yaw) < 1.3f,
+            $"yaw={yaw:F3} rad after one 1/60 step (target pi/2=1.571; direct write would be 1.571)");
+        Check("T14", "angular-velocity-written", angularSpeed > 20f && angularSpeed < 70f,
+            $"|angular|={angularSpeed:F2} rad/s (90° over 1/30 s ≈ 47.1)");
+
+        await CloseAsync(bridge);
+    }
+
+    /// <summary>
+    /// T15 0x0C source: a fully inelastic head-on collision ends with both bodies at the same velocity
+    /// (post-contact Δv ≈ 0), so scoring must use the pre-impact relative speed / contact impulse reported
+    /// from <c>VehicleController._IntegrateForces</c>. This test drives a traffic-layer body into a player
+    /// body and asserts that callback carries a real speed and a real impulse.
+    /// </summary>
+    private async Task TestT15_PreImpactTrafficContactAsync() {
+        var probe = new VehicleController {
+            Name = "ScoreProbe",
+            Mass = PlayerMass,
+            AutoBuild = false,
+            CollisionLayer = WorldPhysicsLayers.Vehicle,
+            CollisionMask = WorldPhysicsLayers.Traffic,
+            ContactMonitor = true,
+            MaxContactsReported = 4,
+            ContinuousCd = true,
+            GravityScale = 0f,
+        };
+        probe.AddChild(new CollisionShape3D { Shape = new BoxShape3D { Size = PlayerSize } });
+        AddChild(probe);
+        probe.GlobalPosition = new Vector3(20f, 1.5f, 0f);
+
+        int events = 0;
+        float preImpact = 0f;
+        float impulse = 0f;
+        probe.TrafficContactDetected += (_, relativeSpeed, normalImpulse) => {
+            events++;
+            preImpact = Mathf.Max(preImpact, relativeSpeed);
+            impulse = Mathf.Max(impulse, normalImpulse);
+        };
+
+        var incoming = new RigidBody3D {
+            Name = "IncomingTrafficBody",
+            Mass = 1500f,
+            CollisionLayer = WorldPhysicsLayers.Traffic,
+            CollisionMask = WorldPhysicsLayers.Vehicle,
+            GravityScale = 0f,
+            CanSleep = false,
+            ContinuousCd = true,
+            ContactMonitor = true,
+            MaxContactsReported = 4,
+            LinearVelocity = new Vector3(0f, 0f, -12f),
+        };
+        incoming.AddChild(new CollisionShape3D { Shape = new BoxShape3D { Size = new Vector3(1.9f, 1.5f, 4.6f) } });
+        AddChild(incoming);
+        incoming.GlobalPosition = new Vector3(20f, 1.5f, 12f);
+
+        for (int i = 0; i < 60; i++) {
+            await NextFrame();
+        }
+        float effective = Mathf.Max(preImpact, impulse / Mathf.Max(1f, probe.Mass));
+        Check("T15", "pre-impact-contact-event", events >= 1,
+            $"events={events} preImpact={preImpact:F2} m/s impulse={impulse:F1} N*s " +
+            "(contacts are reported from _IntegrateForces before the substep writes)");
+        Check("T15", "contact-impulse-real", impulse > 1000f, $"impulse={impulse:F1} N*s");
+        Check("T15", "0x0c-threshold-passed", effective >= 0.5f,
+            $"effective={effective:F2} m/s from max(preImpact={preImpact:F2}, impulse/mass={impulse / probe.Mass:F2}) " +
+            "(RouteSession.MinCollisionImpactSpeedMs=0.1; post-contact shared Δv alone would be ~0)");
+
+        incoming.QueueFree();
+        probe.QueueFree();
+        await NextFrame();
     }
 
     // ================================================================== helpers

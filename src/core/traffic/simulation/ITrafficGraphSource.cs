@@ -26,10 +26,15 @@ public struct SourceLane {
     public int SourceOrigin;
     public int SourcePddNode;
     /// <summary>
-    /// Junction the lane belongs to (-1 for ordinary road lanes). For connector lanes this is the
-    /// PDD node id; the P2 arbiter uses it as the whole-junction mutex key.
+    /// Physical junction the lane belongs to (-1 for ordinary road lanes). Every connector of one prefab
+    /// placement shares it; the arbiter grants/conflicts at this level.
     /// </summary>
     public int JunctionId;
+    /// <summary>
+    /// Signal port the lane departs from (-1 when the lane is not a signalised entry connector). Dense per
+    /// (prefab placement, PDD port node); traffic lights are looked up by this id.
+    /// </summary>
+    public int SignalPortId;
 }
 
 /// <summary>

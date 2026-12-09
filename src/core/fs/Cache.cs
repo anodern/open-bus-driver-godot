@@ -59,8 +59,14 @@ public static class Cache {
     public static int GetPddCount() {
         return _pdd.Length;
     }
-    public static PddFile GetPdd(uint i) {
-        return _pdd[i];
+
+    /// <summary>
+    /// Prefab definition by index, or null when the index is outside the table or the slot is empty.
+    /// <c>prefab.def</c> can leave holes (`prefabN=""`), so callers must null-check (the traffic graph
+    /// baker used to dereference it unconditionally).
+    /// </summary>
+    public static PddFile? GetPdd(uint i) {
+        return i < _pdd.Length ? _pdd[i] : null;
     }
 }
 }

@@ -86,6 +86,11 @@ public partial class TrafficPhysicsShell : RigidBody3D {
 
     private TrafficPoseSnapshot _targetPose;
     private bool _hasTarget;
+    // 30 Hz 模拟目标在 60/120 Hz 物理步内的平滑子步：上一目标 → 本目标。
+    private Vector3 _prevTargetPosition;
+    private Quaternion _prevTargetRotation = Quaternion.Identity;
+    private float _substepElapsed;
+    private float _targetDuration = 1f / 60f;
 
     // ------------------------------------------------------------------ setup
 
@@ -109,7 +114,7 @@ public partial class TrafficPhysicsShell : RigidBody3D {
         Inertia = TrafficPhysicsBridge.BoxInertia(massKg, shellSize);
         CollisionLayer = WorldPhysicsLayers.Traffic;
         CollisionMask = WorldPhysicsLayers.Road | WorldPhysicsLayers.Terrain
-                        | WorldPhysicsLayers.Traffic | WorldPhysicsLayers.Vehicle;
+                        | WorldPhysicsLayers.Traffic | WorldPhysicsLayers.Vehicle | WorldPhysicsLayers.StaticProp;
         Freeze = false;
         FreezeMode = FreezeModeEnum.Static;
         CanSleep = false;
@@ -141,6 +146,10 @@ public partial class TrafficPhysicsShell : RigidBody3D {
 
         _targetPose = initialPose;
         _hasTarget = true;
+        _prevTargetPosition = initialPose.Position;
+        _prevTargetRotation = initialPose.Rotation;
+        _substepElapsed = 0f;
+        _targetDuration = initialPose.StepDuration > 1e-4f ? initialPose.StepDuration : 1f / 60f;
     }
 
     public override void _Ready() {
@@ -166,8 +175,20 @@ public partial class TrafficPhysicsShell : RigidBody3D {
             RejectedCommands++;
             return false;
         }
+        if (_hasTarget) {
+            // New interval: start exactly at the previous target. Never rewind to the *older* substep t0
+            // (that produced the visible 30 Hz/60 Hz saw-tooth), and never overwrite the first contact
+            // impulse: this method only records a target, `_IntegrateForces` still latches before writing.
+            _prevTargetPosition = _targetPose.Position;
+            _prevTargetRotation = _targetPose.Rotation;
+        } else {
+            _prevTargetPosition = pose.Position;
+            _prevTargetRotation = pose.Rotation;
+        }
         _targetPose = pose;
         _hasTarget = true;
+        _substepElapsed = 0f;
+        _targetDuration = pose.StepDuration > 1e-4f ? pose.StepDuration : 1f / 60f;
         AppliedCommands++;
         return true;
     }
@@ -240,11 +261,31 @@ public partial class TrafficPhysicsShell : RigidBody3D {
         }
 
         // 车道运动学：位姿 + 速度都由目标快照决定（P0 证明 IF 内写入作用于紧随其后的 Jolt 步）。
-        var targetTransform = new Transform3D(new Basis(_targetPose.Rotation), _targetPose.Position);
-        state.Transform = targetTransform;
+        // 30 Hz 目标在 60/120 Hz 物理步内按“上一目标 → 本目标”子步插值；角速度用 Director 计算好的
+        // 最短四元数差/步长，绝不隔步回拉。首次接触已在上面 return（不写位姿/速度，保留首次冲量）。
+        _substepElapsed += (float)state.Step;
+        float duration = MathF.Max(_targetDuration, 1e-4f);
+        float t = TrafficMathClamp01(_substepElapsed / duration);
+        if (t >= 1f) {
+            state.Transform = new Transform3D(new Basis(_targetPose.Rotation), _targetPose.Position);
+        } else {
+            Vector3 position = _prevTargetPosition.Lerp(_targetPose.Position, t);
+            Quaternion rotation = _prevTargetRotation.Slerp(_targetPose.Rotation, t);
+            state.Transform = new Transform3D(new Basis(rotation), position);
+        }
         state.LinearVelocity = _targetPose.LinearVelocity;
         state.AngularVelocity = _targetPose.AngularVelocity;
+        LastWrittenAngularVelocity = _targetPose.AngularVelocity;
     }
+
+    /// <summary>
+    /// Last angular velocity written into the body state by <c>_IntegrateForces</c> (world, rad/s).
+    /// Jolt may zero the readable body angular velocity after a custom-integrator step, so tests and
+    /// diagnostics use this recorded value to verify the 30 Hz→60 Hz substep contract.
+    /// </summary>
+    public Vector3 LastWrittenAngularVelocity { get; private set; }
+
+    private static float TrafficMathClamp01(float value) => value < 0f ? 0f : (value > 1f ? 1f : value);
 
     /// <summary>
     /// 车道运动学阶段忽略"纯地面"接触：AI 车壳本来就贴着路面，若把地面接触当接管信号，
@@ -343,6 +384,40 @@ public partial class TrafficPhysicsShell : RigidBody3D {
 
     /// <summary>切回车道运动学的次数（诊断/测试）。</summary>
     public int PhysOwnedExits { get; private set; }
+
+    /// <summary>
+    /// 恢复失败/中止：把"已退出物理接管、正在被运动学机动驱动"的壳切回<b>重力接管</b>。
+    ///
+    /// <para>为什么需要它：恢复机动前必须 <see cref="ExitPhysicsOwned"/>（否则位姿命令被拒），
+    /// 但机动被挡/中止后如果只清状态而不切回，壳会停在 <c>CustomIntegrator=true</c> 的零重力车道控制
+    /// 态、速度还是最后一条 2 m/s 机动指令——形成"零重力 2 m/s 雕像"永久死锁，既不会掉也不会停。</para>
+    ///
+    /// <para>切回后 <c>PhysicsOwned=true</c>、<c>CustomIntegrator=false</c>、重力 1、可休眠、恢复事故车
+    /// 摩擦，并把线/角速度清零；壳从当前位置开始正常下落/停稳，下一次恢复会重新走
+    /// <see cref="ExitPhysicsOwned"/> 或最终 45 s 兜底回收。</para>
+    /// </summary>
+    public void ReenterPhysicsOwnedFromRecovery() {
+        PhysicsOwned = true;
+        PendingIncident = null;
+        _hasTarget = false;
+        CustomIntegrator = false;
+        GravityScale = 1f;
+        PhysicsMaterialOverride = new PhysicsMaterial {
+            Friction = TrafficPhysicsBridge.OwnedContactFriction,
+            Bounce = 0f,
+        };
+        CanSleep = true;
+        Sleeping = false;
+        LinearVelocity = Vector3.Zero;
+        AngularVelocity = Vector3.Zero;
+        PhysOwnedReentries++;
+        GD.Print($"[TrafficPhysics] shell#{ShellId} {VehicleName} re-enter physics takeover @f=" +
+                 $"{Engine.GetPhysicsFrames()} after recovery abort (custom_integrator=false, gravity=1, " +
+                 "velocities zeroed)");
+    }
+
+    /// <summary>从恢复机动切回物理接管的次数（诊断/测试）。</summary>
+    public int PhysOwnedReentries { get; private set; }
 
     /// <summary>桥接层因代次过期拒绝一条命令（诊断计数）。</summary>
     internal void NotifyRejected() {

@@ -15,12 +15,18 @@ public enum TrafficShellPhase {
     Recycled = 2,
 }
 
-/// <summary>逐 tick 下发给壳的目标位姿快照（车道运动学阶段使用，物理接管后失效）。</summary>
+/// <summary>
+/// 逐 tick 下发给壳的目标位姿快照（车道运动学阶段使用，物理接管后失效）。
+/// <para><see cref="StepDuration"/> 是产生该目标的模拟步长（秒）：壳在 60/120 Hz 物理步里按
+/// “上一目标 → 本目标”的区间平滑子步插值，消除 30 Hz 目标与 60 Hz 物理步之间的隔步回拉锯齿。
+/// 0 表示未提供（测试直接构造快照时），此时壳直写目标位姿。</para>
+/// </summary>
 public readonly record struct TrafficPoseSnapshot(
     Vector3 Position,
     Quaternion Rotation,
     Vector3 LinearVelocity,
-    Vector3 AngularVelocity) {
+    Vector3 AngularVelocity,
+    float StepDuration = 0f) {
     public Transform3D ToTransform() => new(new Basis(Rotation), Position);
 
     public static TrafficPoseSnapshot FromTransform(Transform3D transform, Vector3 linearVelocity = default,
@@ -82,9 +88,8 @@ public sealed partial class TrafficPhysicsBridge : Node3D {
     public const uint KinematicGroundContactLayers = WorldPhysicsLayers.Road | WorldPhysicsLayers.Terrain;
 
     /// <summary>
-    /// 出生位姿落地探测使用的层。只认路面/地形：建筑碰撞也在 <see cref="WorldPhysicsLayers.Terrain"/> 层
-    /// （`BuildingSpawner.cs:846`），所以落地高度探测无法只靠层排除建筑——出生前用
-    /// <see cref="IsSpawnPoseClear"/> 做盒形状查询另行过滤。
+    /// 出生位姿落地探测使用的层。只认路面/地形；建筑/公交站/路牌已迁到 <see cref="WorldPhysicsLayers.StaticProp"/>，
+    /// 不再与地形同层，因此顶棚下的地面探测不会命中顶棚。
     /// </summary>
     public const uint SpawnGroundProbeLayers = WorldPhysicsLayers.Road | WorldPhysicsLayers.Terrain;
 
@@ -476,7 +481,8 @@ public sealed partial class TrafficPhysicsBridge : Node3D {
             Shape = new BoxShape3D { Size = size },
             Transform = new Transform3D(basis, pose.Position + basis * center),
             CollisionMask = WorldPhysicsLayers.Road | WorldPhysicsLayers.Terrain
-                            | WorldPhysicsLayers.Vehicle | WorldPhysicsLayers.Traffic,
+                            | WorldPhysicsLayers.Vehicle | WorldPhysicsLayers.Traffic
+                            | WorldPhysicsLayers.StaticProp,
             CollideWithAreas = false,
         };
         Godot.Collections.Array<Godot.Collections.Dictionary> hits = space.IntersectShape(query, 8);
@@ -523,6 +529,9 @@ public sealed partial class TrafficPhysicsBridge : Node3D {
         if (layer == WorldPhysicsLayers.Traffic) {
             return "traffic";
         }
+        if (layer == WorldPhysicsLayers.StaticProp) {
+            return "static-prop(building-or-prop)";
+        }
         return "other";
     }
 
@@ -534,14 +543,22 @@ public sealed partial class TrafficPhysicsBridge : Node3D {
     /// 事故车的壳盒（PMC 车体、不含轮子）落地后刚体原点沉到路面下方一个轮腔，渲染层按探测到的地面
     /// 把模型连续抬回轮平面。探测失败（悬空/飞出地图）返回 false，调用方保持壳体位姿不变。</para>
     /// </summary>
-    public bool TryProbeWreckGround(Vector3 shellOrigin, out float groundY) {
+    public bool TryProbeWreckGround(Vector3 shellOrigin, out float groundY) =>
+        TryProbeWreckGround(shellOrigin, WreckGroundProbeUpMeters, WreckGroundProbeDownMeters, out groundY);
+
+    /// <summary>
+    /// Same probe with explicit vertical extents. The recovery manoeuvre samples at the interpolated
+    /// trajectory Y (e.g. 76 m on bus1) and probes <c>fallback + up</c> / <c>down</c> so a wreck that is
+    /// still settling above/below the lane plane still finds the road instead of falling back to y=0.
+    /// </summary>
+    public bool TryProbeWreckGround(Vector3 shellOrigin, float upMeters, float downMeters, out float groundY) {
         groundY = 0f;
         PhysicsDirectSpaceState3D? space = GetWorld3D()?.DirectSpaceState;
         if (space is null) {
             return false;
         }
-        if (!TryRaycastDown(space, shellOrigin + Vector3.Up * WreckGroundProbeUpMeters,
-                WreckGroundProbeDownMeters, out Vector3 point)) {
+        if (!TryRaycastDown(space, shellOrigin + Vector3.Up * Mathf.Max(0f, upMeters),
+                Mathf.Max(0.1f, downMeters), out Vector3 point)) {
             return false;
         }
         groundY = point.Y;
@@ -579,6 +596,26 @@ public sealed partial class TrafficPhysicsBridge : Node3D {
     }
 
     /// <summary>
+    /// 止损反向：恢复机动被挡/被中止后，把壳从"零重力运动学"切回重力接管并清零速度
+    /// （<see cref="TrafficPhysicsShell.ReenterPhysicsOwnedFromRecovery"/>）。只接受同一 generation、
+    /// 且当前确实未处于物理接管的壳（其它情况返回 false，调用方无需处理）。
+    /// </summary>
+    public bool TryReenterPhysicsOwned(int id, int generation) {
+        if (!_shells.TryGetValue(id, out TrafficPhysicsShell? shell) || !IsInstanceValid(shell)) {
+            return false;
+        }
+        if (shell.Generation != generation || shell.PhysicsOwned) {
+            return false;
+        }
+        shell.ReenterPhysicsOwnedFromRecovery();
+        RecoveryReenterCount++;
+        return true;
+    }
+
+    /// <summary>恢复中止后切回物理接管的次数（诊断/测试）。</summary>
+    public int RecoveryReenterCount { get; private set; }
+
+    /// <summary>
     /// 恢复机动路径检查：该位姿是否会让壳盒撞上建筑/车辆/其它交通壳。
     ///
     /// <para>与 <see cref="IsSpawnPoseClear"/> 的区别：壳盒沿 +Y 抬高
@@ -602,7 +639,8 @@ public sealed partial class TrafficPhysicsBridge : Node3D {
             Transform = new Transform3D(basis,
                 pose.Position + basis * center + Vector3.Up * RecoveryClearanceLiftMeters),
             CollisionMask = WorldPhysicsLayers.Road | WorldPhysicsLayers.Terrain
-                            | WorldPhysicsLayers.Vehicle | WorldPhysicsLayers.Traffic,
+                            | WorldPhysicsLayers.Vehicle | WorldPhysicsLayers.Traffic
+                            | WorldPhysicsLayers.StaticProp,
             CollideWithAreas = false,
         };
         if (ownShellId >= 0 && _shells.TryGetValue(ownShellId, out TrafficPhysicsShell? own) &&
@@ -634,6 +672,7 @@ public sealed partial class TrafficPhysicsBridge : Node3D {
                 colliderName.StartsWith("terrain_", StringComparison.Ordinal)) {
                 continue;
             }
+            // StaticProp is always a blocker (buildings, shelters, signs) — never "ground".
             if (blocking > 0) {
                 builder.Append(", ");
             }

@@ -47,7 +47,8 @@ public sealed class TrafficLaneGraphBuilder {
         int sourcePddNode = -1,
         float stopLineS = -1f,
         uint lookId = Lane.NoLook,
-        sbyte lateralSide = 0) {
+        sbyte lateralSide = 0,
+        int signalPortId = -1) {
         if (samples.Length < 2) {
             throw new ArgumentException("a lane needs at least 2 samples", nameof(samples));
         }
@@ -113,6 +114,7 @@ public sealed class TrafficLaneGraphBuilder {
             StopLineS = stopLineS,
             MaxAbsCurvature = maxAbsCurvature,
             JunctionId = junctionId,
+            SignalPortId = signalPortId,
             LookId = lookId,
             LateralSide = lateralSide,
         });
@@ -167,6 +169,28 @@ public sealed class TrafficLaneGraphBuilder {
         ValidateLane(lane);
         Lane current = _lanes[lane];
         current.JunctionId = junctionId;
+        _lanes[lane] = current;
+    }
+
+    /// <summary>Replaces the signal port key of a lane (entry connectors are patched after port attachment).</summary>
+    public void SetSignalPortId(int lane, int signalPortId) {
+        ValidateLane(lane);
+        Lane current = _lanes[lane];
+        current.SignalPortId = signalPortId;
+        _lanes[lane] = current;
+    }
+
+    /// <summary>
+    /// Replaces the speed limit of a lane. Connectors are built before their neighbouring roads, so their
+    /// inherited limit is patched here after the road lanes exist.
+    /// </summary>
+    public void SetSpeedLimit(int lane, float speedLimit) {
+        ValidateLane(lane);
+        if (!(speedLimit >= 0f) || !float.IsFinite(speedLimit)) {
+            return;
+        }
+        Lane current = _lanes[lane];
+        current.SpeedLimit = speedLimit;
         _lanes[lane] = current;
     }
 

@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using BusDriver.ConsoleHosts;
 using BusDriver.Core.Vehicle.Powertrain;
@@ -28,6 +29,18 @@ public partial class VehicleController : RigidBody3D {
 
     /// <summary>Auto-spawn wheel controllers and a box collider from the preset on ready.</summary>
     [Export] public bool AutoBuild = true;
+
+    /// <summary>
+    /// Raised when this body contacts a collider on <see cref="WorldPhysicsLayers.Traffic"/> during
+    /// <c>_IntegrateForces</c>. Arguments: collider node, pre-impact relative speed (m/s), contact impulse
+    /// magnitude (N·s, the maximum across that body's manifold this frame). Scoring listens to this instead
+    /// of <c>BodyEntered</c>: a fully inelastic head-on collision leaves both bodies at the same velocity
+    /// afterwards, so the old post-contact Δv was ~0 and the −100 event was missed. The speed uses the
+    /// cached pre-step velocity because contact impulses are already solved when this callback runs.
+    /// </summary>
+    public event Action<Node, float, float>? TrafficContactDetected;
+
+    private readonly Dictionary<Rid, int> _lastTrafficContactFrame = new();
 
     /// <summary>Optional packed scene used as the visual mesh for each wheel.</summary>
     [Export] public PackedScene WheelVisualScene;
@@ -311,6 +324,12 @@ public partial class VehicleController : RigidBody3D {
     private float _prevForwardSpeed;
     private float _smoothedLongAccel;
     private Vector3 _prevLinVel;
+    /// <summary>
+    /// Velocity leaving the previous physics step, i.e. the velocity entering this one. Contact impulses
+    /// visible in <see cref="_IntegrateForces"/> are already solved, so the body's live velocity is
+    /// post-impact; this cached value is what the impact actually happened at.
+    /// </summary>
+    private Vector3 _preStepLinearVelocity;
 
     public override void _Ready() {
         if (Preset == null) {
@@ -474,7 +493,7 @@ public partial class VehicleController : RigidBody3D {
         // Traffic is a separate layer (16) so AI collision shells never collide with each other through
         // the Vehicle layer (or with the player's own trailer); the player must still see them.
         CollisionMask = WorldPhysicsLayers.Road | WorldPhysicsLayers.Terrain | WorldPhysicsLayers.Trigger
-                        | WorldPhysicsLayers.Traffic;
+                        | WorldPhysicsLayers.Traffic | WorldPhysicsLayers.StaticProp;
         CenterOfMassMode = CenterOfMassModeEnum.Custom;
         CenterOfMass = Preset.CenterOfMass;
         CanSleep = false;
@@ -590,8 +609,61 @@ public partial class VehicleController : RigidBody3D {
         _wheels.Add(right);
     }
 
-    public override void _PhysicsProcess(double delta) {
-        float dt = (float)delta;
+    public override void _IntegrateForces(PhysicsDirectBodyState3D state) {
+        int contacts = state.GetContactCount();
+        if (contacts <= 0) {
+            return;
+        }
+        int frame = (int)Engine.GetPhysicsFrames();
+        // Contacts are grouped per collider RID: a manifold can report several points, and the first one
+        // may carry zero normal impulse even when a later point carries the real hit. Aggregate the whole
+        // manifold before the per-collider throttle is written, otherwise the later points are skipped.
+        for (int i = 0; i < contacts; i++) {
+            if (state.GetContactColliderObject(i) is not CollisionObject3D collider ||
+                (collider.CollisionLayer & WorldPhysicsLayers.Traffic) == 0) {
+                continue;
+            }
+            Rid rid = collider.GetRid();
+            if (_lastTrafficContactFrame.TryGetValue(rid, out int lastFrame) && frame - lastFrame < 30) {
+                continue;
+            }
+            // Only process the first occurrence of this RID, aggregating every contact point of the body.
+            bool firstPoint = true;
+            for (int j = 0; j < i; j++) {
+                if (state.GetContactColliderObject(j) is CollisionObject3D earlier && earlier.GetRid() == rid) {
+                    firstPoint = false;
+                    break;
+                }
+            }
+            if (!firstPoint) {
+                continue;
+            }
+
+            float maxImpulse = 0f;
+            for (int j = i; j < contacts; j++) {
+                if (state.GetContactColliderObject(j) is not CollisionObject3D point || point.GetRid() != rid) {
+                    continue;
+                }
+                float impulse = state.GetContactImpulse(j).Length();
+                if (impulse > maxImpulse) {
+                    maxImpulse = impulse;
+                }
+            }
+            _lastTrafficContactFrame[rid] = frame;
+
+            // Relative velocity at the *pre-impact* state: the player body's measured entry velocity minus
+            // the other body's live (already decelerated) velocity. Reporting the maximum manifold impulse
+            // keeps the scoring threshold comparable across one- and multi-point contacts.
+            Vector3 relativeVelocity = _preStepLinearVelocity;
+            if (collider is RigidBody3D other) {
+                relativeVelocity -= other.LinearVelocity;
+            }
+            float preImpactSpeed = relativeVelocity.Length();
+            TrafficContactDetected?.Invoke(collider, preImpactSpeed, maxImpulse);
+        }
+    }
+
+    public override void _PhysicsProcess(double delta) {        float dt = (float)delta;
         if (dt < 1e-6f) {
             return;
         }
@@ -621,6 +693,9 @@ public partial class VehicleController : RigidBody3D {
             return;
         }
         Vector3 linVel = bodyState.LinearVelocity;
+        // This is the velocity the next physics step starts from. Collision impulses land before the
+        // following _IntegrateForces, so keep it for the pre-impact relative-speed report.
+        _preStepLinearVelocity = linVel;
         Vector3 angVel = bodyState.AngularVelocity;
         // center_of_mass is an offset from the body origin in global axes — not a world position.
         Vector3 com = bodyState.Transform.Origin + bodyState.Transform.Basis * bodyState.CenterOfMassLocal;
@@ -962,6 +1037,7 @@ public partial class VehicleController : RigidBody3D {
         Rotation = new Vector3(0f, Rotation.Y, 0f);
         Sleeping = false;
         _prevLinVel = Vector3.Zero;
+        _preStepLinearVelocity = Vector3.Zero;
         _prevForwardSpeed = 0f;
         _smoothedLongAccel = 0f;
         ForwardSpeed = 0f;

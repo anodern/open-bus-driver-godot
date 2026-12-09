@@ -20,6 +20,7 @@ public sealed class ObstacleProjector {
     private int[] _intervalLane = Array.Empty<int>();
     private float[] _intervalFront = Array.Empty<float>();
     private float[] _intervalTail = Array.Empty<float>();
+    private float[] _intervalSpeed = Array.Empty<float>();
     private int _intervalCount;
 
     public int IntervalCount => _intervalCount;
@@ -44,6 +45,7 @@ public sealed class ObstacleProjector {
         _intervalLane = new int[256];
         _intervalFront = new float[256];
         _intervalTail = new float[256];
+        _intervalSpeed = new float[256];
     }
 
     public void Collect(in TrafficTickInput input, float dt) {
@@ -93,52 +95,71 @@ public sealed class ObstacleProjector {
             obstacle.Center.z + extentZ,
             _candidateLanes);
 
-        float diagExtent = MathF.Sqrt(halfLength * halfLength + halfWidth * halfWidth);
         bool projectedAny = false;
+        Vec3 predictedCenter = TrafficVec.Add(obstacle.Center,
+            TrafficVec.Mul(obstacle.Velocity, predictionTime));
         for (int i = 0; i < laneCount; i++) {
             int lane = _candidateLanes[i];
             if (!_lanes.LaneUsable[lane]) {
                 continue;
             }
-            if (!_lanes.TryProject(lane, obstacle.Center, out float s, out float lateral, out float distance)) {
-                continue;
-            }
-            float laneHalfWidth = _lanes.LaneWidth[lane] * 0.5f;
-            float lateralExtent = MathF.Abs(TrafficVec.Dot(right, TrafficVec.RightFromForward(GetLaneForward(lane, s), TrafficVec.WorldUp))) * halfWidth
-                                  + MathF.Abs(TrafficVec.Dot(forward, TrafficVec.RightFromForward(GetLaneForward(lane, s), TrafficVec.WorldUp))) * halfLength;
-            if (MathF.Abs(lateral) > laneHalfWidth + lateralExtent + padding) {
-                continue;
-            }
-            // Along-lane extent of the OBB footprint plus the predicted sweep in the driving direction.
-            Vec3 laneForward = GetLaneForward(lane, s);
-            float alongExtent = MathF.Abs(TrafficVec.Dot(forward, laneForward)) * halfLength
-                                + MathF.Abs(TrafficVec.Dot(right, laneForward)) * halfWidth;
-            // Reject lanes that only look close laterally: the projection clamps to the lane ends, so a
-            // body parked past the end of this lane (e.g. in the next segment) would otherwise be
-            // attributed to this lane. Only bodies whose footprint actually reaches the lane count.
-            if (_lanes.TryGetFrame(lane, s, out Vec3 projectedPoint, out _)) {
-                float overshoot = TrafficVec.Dot(TrafficVec.Sub(obstacle.Center, projectedPoint), laneForward);
+            float laneLength = _lanes.LaneLength[lane];
+            float intervalFront = float.NegativeInfinity;
+            float intervalTail = float.PositiveInfinity;
+            float intervalSpeed = 0f;
+            // Narrow phase at the current pose and at the predicted pose (lateral cut-in prediction).
+            for (int phase = 0; phase < 2; phase++) {
+                Vec3 center = phase == 0 ? obstacle.Center : predictedCenter;
+                if (!_lanes.TryProject(lane, center, out float s, out float lateral, out _)) {
+                    continue;
+                }
+                if (!_lanes.TryGetFrame(lane, s, out Vec3 projectedPoint, out Vec3 laneForward)) {
+                    continue;
+                }
+                // Vertical isolation: an overpass body must not brake the lane underneath (and vice versa).
+                float verticalTolerance = MathF.Max(obstacle.HalfHeight, 0.5f) + 2.2f;
+                if (MathF.Abs(center.y - (projectedPoint.y + 1.0f)) > verticalTolerance) {
+                    continue;
+                }
+                float laneHalfWidth = _lanes.LaneWidth[lane] * 0.5f;
+                Vec3 laneRight = TrafficVec.RightFromForward(laneForward, TrafficVec.WorldUp);
+                float lateralExtent = MathF.Abs(TrafficVec.Dot(right, laneRight)) * halfWidth
+                                      + MathF.Abs(TrafficVec.Dot(forward, laneRight)) * halfLength;
+                if (MathF.Abs(lateral) > laneHalfWidth + lateralExtent + padding) {
+                    continue;
+                }
+                // Along-lane extent of the OBB footprint plus the predicted sweep in the driving direction.
+                float alongExtent = MathF.Abs(TrafficVec.Dot(forward, laneForward)) * halfLength
+                                    + MathF.Abs(TrafficVec.Dot(right, laneForward)) * halfWidth;
+                // Reject lanes that only look close laterally: the projection clamps to the lane ends, so a
+                // body parked past the end of this lane (e.g. in the next segment) would otherwise be
+                // attributed to this lane. Only bodies whose footprint actually reaches the lane count.
+                float overshoot = TrafficVec.Dot(TrafficVec.Sub(center, projectedPoint), laneForward);
                 if (MathF.Abs(overshoot) > alongExtent + padding) {
                     continue;
                 }
+                float velocityAlong = TrafficVec.Dot(obstacle.Velocity, laneForward);
+                float forwardSweep = phase == 0 ? Math.Max(0f, velocityAlong) * predictionTime : 0f;
+                float backwardSweep = phase == 0 ? Math.Max(0f, -velocityAlong) * predictionTime : 0f;
+                float front = s + alongExtent + forwardSweep;
+                float tail = s - alongExtent - backwardSweep;
+                if (front <= 0f || tail >= laneLength) {
+                    continue;
+                }
+                front = MathF.Min(front, laneLength);
+                tail = MathF.Max(tail, 0f);
+                if (front <= tail) {
+                    continue;
+                }
+                intervalFront = MathF.Max(intervalFront, front);
+                intervalTail = MathF.Min(intervalTail, tail);
+                intervalSpeed = MathF.Max(intervalSpeed, MathF.Max(0f, velocityAlong));
             }
-            float velocityAlong = TrafficVec.Dot(obstacle.Velocity, laneForward);
-            float forwardSweep = Math.Max(0f, velocityAlong) * predictionTime;
-            float intervalFront = s + alongExtent + forwardSweep;
-            float intervalTail = s - alongExtent - diagExtent * 0f;
-            float laneLength = _lanes.LaneLength[lane];
-            if (intervalFront <= 0f || intervalTail >= laneLength) {
+            if (float.IsNegativeInfinity(intervalFront) || float.IsPositiveInfinity(intervalTail)) {
                 continue;
             }
-            if (intervalFront > laneLength) {
-                intervalFront = laneLength;
-            }
-            if (intervalTail < 0f) {
-                intervalTail = 0f;
-            }
-            AddInterval(lane, intervalFront, intervalTail);
+            AddInterval(lane, intervalFront, intervalTail, intervalSpeed);
             projectedAny = true;
-            _ = distance;
         }
         if (projectedAny) {
             ProjectedObstacleCount++;
@@ -149,16 +170,18 @@ public sealed class ObstacleProjector {
         return _lanes.TryGetFrame(lane, s, out _, out Vec3 forward) ? forward : new Vec3(0f, 0f, 1f);
     }
 
-    private void AddInterval(int lane, float front, float tail) {
+    private void AddInterval(int lane, float front, float tail, float speed) {
         if (_intervalCount >= _intervalLane.Length) {
             int size = _intervalLane.Length * 2;
             Array.Resize(ref _intervalLane, size);
             Array.Resize(ref _intervalFront, size);
             Array.Resize(ref _intervalTail, size);
+            Array.Resize(ref _intervalSpeed, size);
         }
         _intervalLane[_intervalCount] = lane;
         _intervalFront[_intervalCount] = front;
         _intervalTail[_intervalCount] = tail;
+        _intervalSpeed[_intervalCount] = speed;
         _intervalCount++;
     }
 
@@ -170,7 +193,8 @@ public sealed class ObstacleProjector {
 
     public void EmitInto(LaneOccupancy occupancy) {
         for (int i = 0; i < _intervalCount; i++) {
-            occupancy.EmitInterval(_intervalLane[i], _intervalFront[i], _intervalTail[i], 0f, OccupancyKind.Obstacle, -1 - i);
+            occupancy.EmitInterval(_intervalLane[i], _intervalFront[i], _intervalTail[i], _intervalSpeed[i],
+                OccupancyKind.Obstacle, -1 - i);
         }
     }
 }

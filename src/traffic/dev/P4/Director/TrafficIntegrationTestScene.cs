@@ -239,6 +239,17 @@ public partial class TrafficIntegrationTestScene : Node3D {
         Check(_director.PhysicsBridge!.ActiveShellCount > 0,
             $"physics shells active ({_director.PhysicsBridge.ActiveShellCount} shells for " +
             $"{_director.VehicleCount} cars)");
+        // Stop issuing new lane poses for a few frames so the substep-interpolated shell and the
+        // interpolated render pose converge on the same last target; only then is the world-space shell
+        // box vs rendered AABB comparison free of the 30 Hz/60 Hz temporal offset. Extrapolation is turned
+        // off for the settle window (alpha clamps to 1 instead of running past the target).
+        float savedExtrapolation = _director.RenderPool!.MaxExtrapolationSeconds;
+        _director.RenderPool.MaxExtrapolationSeconds = 0f;
+        _director.SetProcess(false);
+        await WaitFramesAsync(15, () => false, "settle shell/visual alignment", quiet: true);
+        CheckShellVisualAlignment("spawn");
+        _director.RenderPool.MaxExtrapolationSeconds = savedExtrapolation;
+        _director.SetProcess(true);
 
         int target = -1;
         float targetDistance = float.MaxValue;
@@ -270,6 +281,8 @@ public partial class TrafficIntegrationTestScene : Node3D {
         if (target >= 0) {
             await RunTakeoverAsync(target);
             await RunRecoveryAsync(target);
+            await RunRolloverGiveUpAsync(target);
+            await RunRecoveryAbortAsync(target);
         }
 
         // ---------------------------------------------------------------- 5) 收尾
@@ -427,6 +440,13 @@ public partial class TrafficIntegrationTestScene : Node3D {
         }
         await WaitFramesAsync(10, () => false, "takeover probe removed", quiet: true);
 
+        // Isolate the recovery scenario: keeping neighbours lets the lateral shove knock a second car into
+        // an incident, which then physically blocks the target's manoeuvre (a realistic pile-up, but not
+        // what this scenario asserts). Spawn is restored when the scenario ends.
+        _director.SpawnEnabled = false;
+        _director.DespawnVehiclesExcept(target);
+        await WaitFramesAsync(120, () => _director.VehicleCount <= 1, "recovery scene isolated", quiet: true);
+
         // 残骸先被路面摩擦停稳（生产恢复门槛要求近静止；这里只等，不改状态）。
         int settledFrames = 0;
         for (int i = 0; i < 600 && settledFrames < 30; i++) {
@@ -524,21 +544,36 @@ public partial class TrafficIntegrationTestScene : Node3D {
                  $"completed={_director.RecoveryCompletedTotal} active={_director.ActiveRecoveryCount} " +
                  $"incident={_director.IncidentCarCount})");
 
-        int completedBefore = _director.RecoveryCompletedTotal;
         int maneuverBefore = _director.RecoveryManeuverSegments;
+        int completedBefore = _director.RecoveryCompletedTotal;
         int maxActive = 0;
         int waitedFrames = 0;
+        float minRecoveryVisualY = float.PositiveInfinity;
+        bool targetRejoined = false;
         while (waitedFrames < 1800) {
             maxActive = Math.Max(maxActive, _director.ActiveRecoveryCount);
-            if (_director.RecoveryCompletedTotal > completedBefore
-                || _director.RecoveryGiveUpRecycles > 0) {
+            // A rejoin is only proven when the car still exists, is no longer an incident and the
+            // recovery-complete counter advanced. Just "not incident" also covers a give-up recycle.
+            bool infoOk = _director.TryGetCarInfo(target, out _, out bool targetIncident, out _);
+            if (infoOk && !targetIncident && _director.RecoveryCompletedTotal > completedBefore) {
+                targetRejoined = true;
+                break;
+            }
+            if (_director.ActiveRecoveryCount > 0
+                && _director.RenderPool?.GetVisualTransform(target) is { } recoveryVisual) {
+                minRecoveryVisualY = Mathf.Min(minRecoveryVisualY, recoveryVisual.Origin.Y);
+            }
+            if (_director.RecoveryGiveUpRecycles > 0) {
                 break;
             }
             await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
             PumpChunks();
             waitedFrames++;
         }
-        bool completed = _director.RecoveryCompletedTotal > completedBefore;
+        bool completed = targetRejoined;
+        Check(targetRejoined && _director.RecoveryCompletedTotal > completedBefore,
+            $"recovery-complete counter advanced for the target " +
+            $"(completed {completedBefore}->{_director.RecoveryCompletedTotal})");
         Check(completed, $"wreck recovered and rejoined the simulation " +
                          $"(planned={_director.RecoveryPlannedTotal} " +
                          $"planFailures={_director.RecoveryPlanFailures} " +
@@ -547,7 +582,15 @@ public partial class TrafficIntegrationTestScene : Node3D {
                          $"giveUp={_director.RecoveryGiveUpRecycles} maxActive={maxActive} " +
                          $"incidentCars={_director.IncidentCarCount} frames={waitedFrames})");
         if (!completed) {
+            _director.SpawnEnabled = true;
             return;
+        }
+        // 高海拔恢复：bus1 道路在 ~76 m，旧规划器把采样点 y 写成 0，恢复会把残骸整段瞬移到地下。
+        // 机动期间视觉 Y 必须始终留在锚点路面高程附近（合成图锚点 y=0，不做该断言）。
+        if (!_useSynthetic && _anchor.Y > 20f && maxActive > 0 && float.IsFinite(minRecoveryVisualY)) {
+            Check(minRecoveryVisualY > _anchor.Y - 20f,
+                $"recovery manoeuvre stays at road altitude (minVisualY={minRecoveryVisualY:F2} " +
+                $"anchorY={_anchor.Y:F2}, no y=0 teleport)");
         }
         Check(_director.RecoveryManeuverSegments > maneuverBefore,
             $"off-lane wreck was driven back with a planned manoeuvre " +
@@ -574,6 +617,305 @@ public partial class TrafficIntegrationTestScene : Node3D {
             return moved > 0.5f;
         }, "rejoined car drives again");
         Check(moved > 0.5f, $"rejoined car moves again (moved={moved:F2} m in ≤240 frames)");
+        _director.SpawnEnabled = true;
+    }
+
+    // ------------------------------------------------------------------ recovery hardening scenarios
+
+    /// <summary>挑一辆当前有物理壳、未事故、且不是 <paramref name="exclude"/> 的车（近玩家优先）。</summary>
+    private async Task<int> PickShellTargetAsync(int exclude = -1) {
+        TrafficPhysicsBridge bridge = _director.PhysicsBridge!;
+        var ids = new List<int>();
+        int best = -1;
+        float bestDistance = float.MaxValue;
+        for (int attempt = 0; attempt < 180 && best < 0; attempt++) {
+            if (bridge.ActiveShellCount <= 0) {
+                await WaitFramesAsync(10, () => false, "waiting for a shell", quiet: true);
+                continue;
+            }
+            _director.FillLiveCarIds(ids);
+            for (int i = 0; i < ids.Count; i++) {
+                int id = ids[i];
+                if (id == exclude || bridge.GetShellBody(id) is null) {
+                    continue;
+                }
+                _director.TryGetCarInfo(id, out _, out bool incident, out _);
+                if (incident) {
+                    continue;
+                }
+                if (!_director.TryGetCarPose(id, out Vector3 position, out _)) {
+                    continue;
+                }
+                float distance = XzDistance(position, _player.GlobalPosition);
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    best = id;
+                }
+            }
+            if (best < 0) {
+                await WaitFramesAsync(10, () => false, "waiting for a car with a shell", quiet: true);
+            }
+        }
+        return best;
+    }
+
+    /// <summary>用下落探针把这辆车撞成 Incident（与 RunTakeoverAsync 相同的真实接触路径）。</summary>
+    private async Task<bool> KnockIncidentAsync(int target) {
+        TrafficPhysicsBridge bridge = _director.PhysicsBridge!;
+        if (bridge.GetShellBody(target) is not { } shell) {
+            return false;
+        }
+        int takeoverBefore = _director.TakeoverTotal;
+        _probe = new RigidBody3D {
+            Name = "ScenarioProbe",
+            Mass = 1500f,
+            CanSleep = false,
+            ContactMonitor = true,
+            MaxContactsReported = 8,
+            ContinuousCd = true,
+            CollisionLayer = WorldPhysicsLayers.Vehicle,
+            CollisionMask = WorldPhysicsLayers.Traffic,
+        };
+        _probe.AddChild(new CollisionShape3D {
+            Name = "ScenarioProbeShape",
+            Shape = new BoxShape3D { Size = new Vector3(2f, 1f, 2f) },
+        });
+        AddChild(_probe);
+        _probe.GlobalPosition = shell.GlobalPosition + Vector3.Up * Mathf.Max(1.2f, shell.ShellHalfExtents.Y * 2f + 0.8f);
+        _probe.LinearVelocity = new Vector3(0f, -12f, 0f);
+        await WaitFramesAsync(600, () => _director.TakeoverTotal > takeoverBefore, "scenario takeover");
+        bool latched = _director.TakeoverTotal > takeoverBefore;
+        if (_probe is not null && IsInstanceValid(_probe)) {
+            _probe.QueueFree();
+            _probe = null;
+        }
+        await WaitFramesAsync(10, () => false, "scenario probe removed", quiet: true);
+        return latched;
+    }
+
+    /// <summary>等壳停稳（线速度/角速度低于恢复门槛），最多 <paramref name="maxFrames"/> 帧。</summary>
+    private async Task<int> SettleShellAsync(int target, int maxFrames) {
+        int quiet = 0;
+        int frames = 0;
+        for (; frames < maxFrames && quiet < 25; frames++) {
+            if (_director.PhysicsBridge!.GetShellBody(target) is not { } body) {
+                break;
+            }
+            Vector3 v = body.LinearVelocity;
+            Vector3 w = body.AngularVelocity;
+            bool quietNow = new Vector2(v.X, v.Z).Length() <= _director.RecoverMaxSpeedMs + 0.5f
+                            && w.Length() <= _director.RecoverMaxAngularSpeed + 0.5f;
+            quiet = quietNow ? quiet + 1 : 0;
+            await ToSignal(GetTree(), SceneTree.SignalName.PhysicsFrame);
+        }
+        return quiet;
+    }
+
+    /// <summary>把残骸横向推离车道（保证恢复需要真正的机动轨迹而不是原地 rejoin）。</summary>
+    private async Task ShoveOffLaneAsync(int target) {
+        if (_director.PhysicsBridge!.GetShellBody(target) is not { } body || _director.LaneGraph is not { } graph) {
+            return;
+        }
+        var pos = new Vec3(body.GlobalPosition.X, body.GlobalPosition.Y, body.GlobalPosition.Z);
+        int lane = graph.FindNearestLane(pos, 60f);
+        if (lane < 0) {
+            return;
+        }
+        _director.World!.Lanes.TryProject(lane, pos, out _, out float lateral, out _);
+        if (Mathf.Abs(lateral) >= 1.2f) {
+            return;
+        }
+        Vector3 side = body.GlobalBasis.X.Normalized();
+        side.Y = 0f;
+        side = side.LengthSquared() > 1e-4f ? side.Normalized() : Vector3.Right;
+        body.ApplyCentralImpulse(side * (body.Mass * 7f));
+        for (int i = 0; i < 120; i++) {
+            await ToSignal(GetTree(), SceneTree.SignalName.PhysicsFrame);
+            if (!IsInstanceValid(body)) {
+                return;
+            }
+            var p = new Vec3(body.GlobalPosition.X, body.GlobalPosition.Y, body.GlobalPosition.Z);
+            if (_director.World!.Lanes.TryProject(lane, p, out _, out float lat, out _) && Mathf.Abs(lat) > 1.2f) {
+                break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 翻车兜底回收（F4）：翻车（up.Y &lt; 0.85）以前在速度/直立门槛处提前 return，45 s 兜底永远到不了。
+    /// 场景：撞成 Incident → 车身侧翻并冻结 → 缩短 RecoverGiveUpDespawnSeconds → 必须触发
+    /// <c>RecoveryGiveUpRecycles</c> 且该车被移出场景（而不是永久残骸）。
+    /// </summary>
+    private async Task RunRolloverGiveUpAsync(int exclude) {
+        // Do not let the short recovery delay left by the previous scenario plan a manoeuvre before the
+        // wreck is actually rolled: a plan created while it is still upright would execute and rejoin it.
+        _director.RecoverDelaySeconds = 4f;
+        int target = await PickShellTargetAsync(exclude);
+        Check(target >= 0, $"rollover scenario found a shell target (target={target})");
+        if (target < 0) {
+            return;
+        }
+        if (!await KnockIncidentAsync(target)) {
+            Check(false, "rollover scenario could not latch the wreck");
+            return;
+        }
+        TrafficPhysicsBridge bridge = _director.PhysicsBridge!;
+        TrafficPhysicsShell? body = bridge.GetShellBody(target);
+        if (body is null) {
+            Check(false, "rollover scenario lost the shell");
+            return;
+        }
+        // 侧翻 90° 并冻结：稳定保持 up.Y < 0.85，避免物理路面把车扶正。
+        body.Freeze = true;
+        body.GlobalRotation = new Vector3(0f, 0f, Mathf.Pi * 0.5f);
+        float rolledUpY = float.NaN;
+        if (bridge.TryGetState(target, out TrafficShellState rolledState)) {
+            rolledUpY = (rolledState.Rotation * Vector3.Up).Y;
+        }
+        Check(rolledUpY < 0.85f, $"rollover wreck is on its side (up.Y={rolledUpY:F2} < 0.85)");
+
+        float previousGiveUp = _director.RecoverGiveUpDespawnSeconds;
+        _director.RecoverGiveUpDespawnSeconds = 1.5f;
+        _director.RecoverDelaySeconds = 0.1f;
+        int giveUpBefore = _director.RecoveryGiveUpRecycles;
+        int incidentsBefore = _director.IncidentCarCount;
+        await WaitFramesAsync(900, () => _director.RecoveryGiveUpRecycles > giveUpBefore, "rollover give-up recycle");
+        bool tracked = _director.TryGetCarInfo(target, out _, out _, out _);
+        Check(_director.RecoveryGiveUpRecycles > giveUpBefore,
+            $"rollover wreck recycled by the give-up timeout " +
+            $"(giveUp {giveUpBefore}->{_director.RecoveryGiveUpRecycles}, incident {incidentsBefore}->" +
+            $"{_director.IncidentCarCount}, limit={_director.RecoverGiveUpDespawnSeconds:F1}s)");
+        Check(!tracked && _director.IncidentCarCount < incidentsBefore,
+            $"rolled wreck removed from the director (tracked={tracked} incident={_director.IncidentCarCount})");
+        _director.RecoverGiveUpDespawnSeconds = previousGiveUp;
+        _director.RecoverDelaySeconds = 4f;
+    }
+
+    /// <summary>
+    /// 恢复中止必须切回重力接管（F2）：恢复机动前壳已 <c>ExitPhysicsOwned</c>（零重力 + 最后一条
+    /// 2 m/s 机动速度）；若中止只清轨迹而不切回，残骸会永久悬浮成"零重力雕像"。场景：让恢复真的跑起来，
+    /// 在路径前方放一个阻挡体迫使机动放弃，断言壳回到 <c>PhysicsOwned</c>（重力恢复、可休眠）而不是
+    /// 停在零重力运动学态。
+    /// </summary>
+    private async Task RunRecoveryAbortAsync(int exclude) {
+        int target = await PickShellTargetAsync(exclude);
+        Check(target >= 0, $"abort scenario found a shell target (target={target})");
+        if (target < 0) {
+            return;
+        }
+        // 清场：中止场景需要"只有这辆残骸 + 阻挡体"的干净物理环境，否则旁边车流/事故车物理接触会
+        // 提前把壳重新锁存，测不到"运动学机动 → 中止 → 切回重力接管"这条路径。
+        _director.SpawnEnabled = false;
+        var others = new List<int>();
+        _director.FillLiveCarIds(others);
+        for (int i = 0; i < others.Count; i++) {
+            if (others[i] == target) {
+                continue;
+            }
+            if (_director.World is { } abortWorld && abortWorld.TryGetId(others[i], out TrafficId otherId)) {
+                abortWorld.RequestDespawn(otherId);
+            }
+        }
+        await WaitFramesAsync(180, () => _director.VehicleCount <= 1, "abort scenario traffic cleared", quiet: true);
+        if (!await KnockIncidentAsync(target)) {
+            Check(false, "abort scenario could not latch the wreck");
+            return;
+        }
+        await ShoveOffLaneAsync(target);
+        await SettleShellAsync(target, 600);
+
+        _director.RecoverDelaySeconds = 0.1f;
+        _director.RecoverClearSeconds = 0.1f;
+        int plannedBefore = _director.RecoveryPlannedTotal;
+        int waited = 0;
+        while (waited < 1200 && _director.ActiveRecoveryCount < 1) {
+            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+            PumpChunks();
+            waited++;
+        }
+        if (_director.ActiveRecoveryCount < 1) {
+            Check(false, $"recovery did not start for the abort scenario " +
+                         $"(planned={_director.RecoveryPlannedTotal} before={plannedBefore} " +
+                         $"incident={_director.IncidentCarCount})");
+            return;
+        }
+        TrafficPhysicsBridge bridge = _director.PhysicsBridge!;
+        TrafficPhysicsShell? body = bridge.GetShellBody(target);
+        if (body is null) {
+            Check(false, "abort scenario lost the shell");
+            return;
+        }
+        Vector3 wreckPos = body.GlobalPosition;
+        Vector3 wreckForward = -body.GlobalBasis.Z;
+        wreckForward.Y = 0f;
+        wreckForward = wreckForward.LengthSquared() > 1e-4f ? wreckForward.Normalized() : Vector3.Forward;
+        bool ownedWhenArmed = bridge.IsPhysicsOwned(target);
+
+        // 在最可能挡住"回车道目标"的位置放阻挡体：优先取事故车冻结车道上的 rejoin 目标点（与
+        // Director 计算轨迹终点一致），投影/帧不可用时退回前方 7.5 m。阻挡体不填充壳的当前位姿，
+        // 让 IsRecoveryPoseClear 在车辆接近终点时拒绝位姿（不会靠物理接触重新锁存）。
+        Vector3 blockerPosition = wreckPos + wreckForward * 7.5f + Vector3.Up * 1.5f;
+        Vector3 blockerForward = wreckForward;
+        if (_director.TryGetCarLanePose(target, out _, out _, out _, out int frozenLane, out _)
+            && frozenLane >= 0 && _director.World is { } world
+            && frozenLane < world.Lanes.LaneCount) {
+            LaneTable lanes = world.Lanes;
+            var shellVec = new Vec3(wreckPos.X, wreckPos.Y, wreckPos.Z);
+            if (lanes.TryProject(frozenLane, shellVec, out float lateralS, out _, out _)) {
+                float half = Mathf.Max(2f, body.ShellHalfExtents.Z);
+                float targetS = Mathf.Clamp(lateralS, half, Mathf.Max(half, lanes.LaneLength[frozenLane] - half));
+                if (lanes.TryGetFrame(frozenLane, targetS, out Vec3 goalPosition, out Vec3 goalForward)) {
+                    blockerPosition = new Vector3(goalPosition.x, goalPosition.y + 1.5f, goalPosition.z);
+                    blockerForward = new Vector3(goalForward.x, 0f, goalForward.z).Normalized();
+                }
+            }
+        }
+        var blocker = new StaticBody3D {
+            Name = "RecoveryAbortBlocker",
+            CollisionLayer = WorldPhysicsLayers.Vehicle,
+            CollisionMask = 0,
+        };
+        blocker.AddChild(new CollisionShape3D {
+            Name = "BlockerShape",
+            Shape = new BoxShape3D { Size = new Vector3(5f, 3f, 8f) },
+        });
+        AddChild(blocker);
+        blocker.GlobalPosition = blockerPosition;
+        blocker.GlobalRotation = new Vector3(0f, Mathf.Atan2(blockerForward.X, blockerForward.Z), 0f);
+
+        int abortsBefore = _director.RecoveryBlockedAborts;
+        int reenterBefore = bridge.RecoveryReenterCount;
+        await WaitFramesAsync(900,
+            () => _director.RecoveryBlockedAborts > abortsBefore || _director.ActiveRecoveryCount < 1,
+            "recovery aborted by blocker");
+        bool aborted = _director.RecoveryBlockedAborts > abortsBefore;
+        bool owned = bridge.IsPhysicsOwned(target);
+        bool reentered = bridge.RecoveryReenterCount > reenterBefore;
+        TrafficPhysicsShell? afterBody = bridge.GetShellBody(target);
+        bool gravityOwned = afterBody is not null
+                            && afterBody.PhysicsOwned
+                            && !afterBody.CustomIntegrator
+                            && Mathf.IsEqualApprox(afterBody.GravityScale, 1f)
+                            && afterBody.CanSleep;
+        Vector3 residualVelocity = afterBody?.LinearVelocity ?? Vector3.Zero;
+        Check(aborted, $"recovery aborted when the manoeuvre path was blocked " +
+                       $"(blockedAborts {abortsBefore}->{_director.RecoveryBlockedAborts})");
+        // 契约：中止后必须处于"重力接管"（PhysicsOwned、默认积分器、gravity=1、可休眠），而不是停在
+        // 零重力 2 m/s 的运动学态。若中止前壳已被真实接触重新锁存，它本来就在重力接管态——这里同样
+        // 接受，但日志会把 reentered 区分出来；未锁存路径由 TrafficPhysicsBridgeTest T12 直接断言。
+        Check(owned && gravityOwned,
+            $"aborted recovery ends in physics takeover instead of hovering " +
+            $"(ownedWhenArmed={ownedWhenArmed} owned={owned} reentered={reentered} " +
+            $"customIntegrator={(afterBody?.CustomIntegrator.ToString() ?? "?")} " +
+            $"gravity={(afterBody?.GravityScale.ToString() ?? "?")} canSleep={(afterBody?.CanSleep.ToString() ?? "?")} " +
+            $"reentries={bridge.RecoveryReenterCount - reenterBefore})");
+        Check(new Vector2(residualVelocity.X, residualVelocity.Z).Length() < 0.5f,
+            $"residual manoeuvre speed cleared on abort (horizontal={new Vector2(residualVelocity.X, residualVelocity.Z).Length():F2} m/s)");
+
+        if (IsInstanceValid(blocker)) {
+            blocker.QueueFree();
+        }
+        await WaitFramesAsync(30, () => false, "abort scenario cleanup", quiet: true);
     }
 
     /// <summary>
@@ -669,6 +1011,79 @@ public partial class TrafficIntegrationTestScene : Node3D {
                  $"terrainHits={terrainHits} poseDy(max|mean|range)=[{maxAbs:F3}|{meanAbs:F3}|" +
                  $"{minDelta:F3},{maxDelta:F3}]m bodyGap=[{minBodyGap:F3},{maxBodyGap:F3}]m " +
                  $"wheelNodes={_director.RenderPool!.WheelNodeCount}");
+    }
+
+    /// <summary>
+    /// The physics shell box and the rendered body must describe the same car: read the live
+    /// <see cref="TrafficPhysicsShell"/> world transform applied to the PMC box centre and the world-space
+    /// AABB centre of the meshes actually rendered. A 180° X/Z mirror in the model→shell conversion moves
+    /// them metres apart while every other assertion stays green. The vertical difference is the authored
+    /// PMC-vs-mesh box height (up to ~0.27 m) and is reported but not part of the XZ mirror contract.
+    /// </summary>
+    /// <summary>
+    /// The physics shell box and the rendered body must describe the same car: read the live
+    /// <see cref="TrafficPhysicsShell"/> world transform applied to the PMC box centre and the world-space
+    /// AABB centre of the meshes actually rendered. A 180° X/Z mirror in the model→shell conversion moves
+    /// them metres apart while every other assertion stays green.
+    /// <para>The 19 ambient cars align within 0.1 m in XZ (their authored PMC and mesh bounds nearly match).
+    /// Drivable buses/coaches have authored PMC-vs-mesh centre offsets of up to ~0.3 m (the collision union
+    /// excludes body overhangs), so they use a 0.6 m tolerance: still far below the multi-metre signature of
+    /// a 180° mirror. Vertical difference is the authored box-height difference and is reported separately.</para>
+    /// </summary>
+    private void CheckShellVisualAlignment(string phase) {
+        var ids = new List<int>();
+        _director.FillLiveCarIds(ids);
+        TrafficRenderPool pool = _director.RenderPool!;
+        int sampled = 0;
+        int carSampled = 0;
+        int busSampled = 0;
+        float worst = 0f;
+        float worstCar = 0f;
+        float worstBus = 0f;
+        float worstVertical = 0f;
+        float worst3d = 0f;
+        string worstDetail = "";
+        for (int i = 0; i < ids.Count && sampled < 8; i++) {
+            int id = ids[i];
+            if (!_director.TryGetCarShellBoxCenter(id, out Vector3 shellCenter)
+                || !_director.TryGetCarVisualBodyCenter(id, out Vector3 bodyCenter)) {
+                continue;
+            }
+            sampled++;
+            _director.TryGetCarInfo(id, out string name, out _, out _);
+            bool driveable = pool.Models.TryGetValue(name, out TrafficModelInfo? asset)
+                             && asset.IsDriveable;
+            float planar = new Vector2(shellCenter.X - bodyCenter.X, shellCenter.Z - bodyCenter.Z).Length();
+            float vertical = Mathf.Abs(shellCenter.Y - bodyCenter.Y);
+            float three = (shellCenter - bodyCenter).Length();
+            if (driveable) {
+                busSampled++;
+                worstBus = Mathf.Max(worstBus, planar);
+            } else {
+                carSampled++;
+                worstCar = Mathf.Max(worstCar, planar);
+            }
+            if (planar > worst) {
+                worst = planar;
+                worstVertical = vertical;
+                worst3d = three;
+                worstDetail = $"#{id} {name} driveable={driveable} " +
+                              $"shell=({shellCenter.X:F2},{shellCenter.Y:F2},{shellCenter.Z:F2}) " +
+                              $"body=({bodyCenter.X:F2},{bodyCenter.Y:F2},{bodyCenter.Z:F2}) " +
+                              $"vertical={vertical:F3}m";
+            }
+        }
+        Check(sampled >= 3, $"shell/visual alignment sampled >= 3 cars ({phase}: sampled={sampled})");
+        Check(carSampled == 0 || worstCar < 0.1f,
+            $"ambient car shell world centre matches rendered body world AABB centre in XZ " +
+            $"(phase={phase} carSampled={carSampled} worst={worstCar:F3}m {worstDetail})");
+        Check(busSampled == 0 || worstBus < 0.6f,
+            $"drivable bus shell world centre matches rendered body world AABB centre in XZ " +
+            $"(phase={phase} busSampled={busSampled} worst={worstBus:F3}m, authored bounds offset <=~0.3m " +
+            $"{worstDetail})");
+        GD.Print($"TrafficIntegrationTest: shellVisual {phase} sampled={sampled} car={carSampled}/{worstCar:F3}m " +
+                 $"bus={busSampled}/{worstBus:F3}m worstXZ={worst:F3}m release-worstVertical={worstVertical:F3}m " +
+                 $"release-worst3d={worst3d:F3}m {worstDetail}");
     }
 
     /// <summary>
@@ -846,6 +1261,11 @@ public partial class TrafficIntegrationTestScene : Node3D {
                     float dot = axis.Dot(-carTransform0.Basis.X); // 渲染根 -X（物理左）
                     if (dot * Mathf.Sign(moved) <= 0f) {
                         spinWrongAxis++;
+                        GD.Print($"TrafficIntegrationTest: wheel spin axis mismatch id={spinId} {spinName} " +
+                                 $"frontDelta={frontDelta:F3}rad angle0={angle0:F3} angle1={angle1:F3} " +
+                                 $"moved={moved:F3}m dot={dot:F3} axis=" +
+                                 $"({axis.X:F2},{axis.Y:F2},{axis.Z:F2}) sign={Mathf.Sign(moved):F0} " +
+                                 $"rootX0=({carTransform0.Basis.X.X:F2},{carTransform0.Basis.X.Y:F2},{carTransform0.Basis.X.Z:F2})");
                     }
                 }
             }
@@ -1362,7 +1782,13 @@ public partial class TrafficIntegrationTestScene : Node3D {
         Vector3 player = _player.GlobalPosition;
         int inView = 0;
         int inBand = 0;
+        int driveableBuses = 0;
         foreach (int id in ids) {
+            if (_director.TryGetCarInfo(id, out string carName, out _, out _)
+                && _director.RenderPool!.Models.TryGetValue(carName, out TrafficModelInfo? carAsset)
+                && carAsset.IsDriveable) {
+                driveableBuses++;
+            }
             if (!_director.TryGetCarLanePose(id, out Vector3 position, out _, out _, out _, out _)) {
                 continue;
             }
@@ -1376,6 +1802,12 @@ public partial class TrafficIntegrationTestScene : Node3D {
         }
         Check(inView > 0, $"population {phase}: cars inside view radius ({phase}: inView={inView} " +
                           $"vehicles={ids.Count} viewRadius={_director.SpawnMaxDistance:F0}m)");
+        // The drivable buses (/vehicle/driveable/*/!desc.sii) must actually enter the ambient traffic,
+        // not just parse in the asset library.
+        if (phase == "spawn" || driveableBuses > 0) {
+            Check(driveableBuses > 0, $"population {phase}: drivable buses participate in traffic " +
+                                      $"(driveable={driveableBuses}/{ids.Count})");
+        }
 
         // 壳体只应存在于交互域附近（进入 60 m / 退出 90 m），不能挂在生成带外沿之外。
         int strayShells = 0;

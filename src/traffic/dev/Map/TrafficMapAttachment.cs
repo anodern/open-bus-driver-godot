@@ -65,6 +65,8 @@ public partial class TrafficMapAttachment : Node {
     private int _frames;
     private float _logTimer;
     private bool _disabled;
+    /// <summary>false = attach signals/renderer only (BUSDRIVER_TRAFFIC=0), no AI vehicles.</summary>
+    private bool _spawnVehicles = true;
 
     /// <summary>已创建的交通导演（未 attach 前为 null）；任务自检用它断言车流真的在跑。</summary>
     public TrafficDirector? Director => _director;
@@ -83,34 +85,50 @@ public partial class TrafficMapAttachment : Node {
         MapPath = mapPath?.Trim() ?? "";
     }
 
-    public override void _Ready() {
-        bool enabled = ResolveEnabled() == "1";
-        if (!enabled) {
-            _disabled = true;
-            SetProcess(false);
-            string why = OS.GetEnvironment("BUSDRIVER_TRAFFIC").Trim().Length > 0
-                ? "BUSDRIVER_TRAFFIC=0"
-                : OS.GetEnvironment("BUSDRIVER_BENCH").Trim() == "1" ? "BUSDRIVER_BENCH=1" : "Enabled=false";
-            GD.Print($"TrafficMapAttachment: dormant ({why}; set Enabled=true in the scene or BUSDRIVER_TRAFFIC=1)");
+    /// <summary>
+    /// Re-binds the traffic player anchor to a vehicle that appeared after attach (or replaced the original
+    /// one, e.g. the route scene's debug <c>vehicle</c> switch). If the attachment has not attached yet the
+    /// vehicle is picked up by the normal detection path.
+    /// </summary>
+    public void SetPlayer(VehicleController vehicle) {
+        if (vehicle is null) {
             return;
         }
-        GD.Print("TrafficMapAttachment: armed (debug traffic); waiting for player vehicle/camera");
+        _vehicle = vehicle;
+        _player = vehicle;
+        _director?.SetPlayer(vehicle);
     }
 
     /// <summary>
-    /// 决定是否启用：环境变量优先（非空即生效），否则用场景里的 <see cref="Enabled"/>。
-    /// <c>BUSDRIVER_BENCH=1</c> 时默认休眠，避免改变既有性能基准口径（显式设 BUSDRIVER_TRAFFIC 仍可覆盖）。
-    /// 返回 "1" / "0"。
+    /// Teleport / map-switch hook: drop the chunk-retention leases of the abandoned area so the streaming
+    /// manager can unload it, then re-lease the ground under still-live wrecks.
     /// </summary>
-    private string ResolveEnabled() {
+    public void NotifyPlayerTeleported() {
+        _director?.NotifyTeleport();
+    }
+
+    public override void _Ready() {
         string flag = OS.GetEnvironment("BUSDRIVER_TRAFFIC").Trim();
+        bool bench = OS.GetEnvironment("BUSDRIVER_BENCH").Trim() == "1";
+        bool attach;
         if (flag.Length > 0) {
-            return flag == "1" || flag.Equals("true", StringComparison.OrdinalIgnoreCase) ? "1" : "0";
+            bool on = flag == "1" || flag.Equals("true", StringComparison.OrdinalIgnoreCase);
+            attach = true;             // explicit 0 still attaches: signals-only, no AI vehicles
+            _spawnVehicles = on;
+        } else {
+            attach = Enabled && !bench;
+            _spawnVehicles = attach;
         }
-        if (OS.GetEnvironment("BUSDRIVER_BENCH").Trim() == "1") {
-            return "0";
+        if (!attach) {
+            _disabled = true;
+            SetProcess(false);
+            string why = bench ? "BUSDRIVER_BENCH=1" : "Enabled=false";
+            GD.Print($"TrafficMapAttachment: dormant ({why}; set Enabled=true in the scene or BUSDRIVER_TRAFFIC=1)");
+            return;
         }
-        return Enabled ? "1" : "0";
+        GD.Print(_spawnVehicles
+            ? "TrafficMapAttachment: armed (debug traffic); waiting for player vehicle/camera"
+            : "TrafficMapAttachment: armed signals-only (BUSDRIVER_TRAFFIC=0); AI vehicles disabled");
     }
 
     public override void _Process(double delta) {
@@ -157,6 +175,7 @@ public partial class TrafficMapAttachment : Node {
         var director = new TrafficDirector {
             Name = "TrafficDirector",
             Enabled = true,
+            SpawnVehicles = _spawnVehicles,
             UseSyntheticGraph = false,
             SpawnPlayerObstacle = true,
         };
@@ -224,7 +243,8 @@ public partial class TrafficMapAttachment : Node {
             return -1f;
         }
         Vector3 position = anchor.GlobalPosition;
-        int lane = graph.FindNearestLane(new BusDriver.Core.Vec3(position.X, position.Y, position.Z), 10000f);
+        int lane = graph.FindNearestLane(new BusDriver.Core.Vec3(position.X, position.Y, position.Z), 10000f,
+            _vehicle is not null ? 4f : 0f);
         if (lane < 0 || !graph.TryGetSamples(lane, out var samples) || samples.Length == 0) {
             return -1f;
         }

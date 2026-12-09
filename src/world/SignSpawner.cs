@@ -196,8 +196,9 @@ public static class SignSpawner {
                 CanSleep = true,
                 ContinuousCd = true,
                 PhysicsMaterialOverride = new PhysicsMaterial { Friction = 0.9f, Bounce = 0.05f },
-                CollisionLayer = WorldPhysicsLayers.Road,
-                CollisionMask = WorldPhysicsLayers.Road | WorldPhysicsLayers.Terrain | WorldPhysicsLayers.Vehicle,
+                CollisionLayer = WorldPhysicsLayers.StaticProp,
+                CollisionMask = WorldPhysicsLayers.Road | WorldPhysicsLayers.Terrain | WorldPhysicsLayers.Vehicle
+                                | WorldPhysicsLayers.Traffic | WorldPhysicsLayers.StaticProp,
             };
             // Keep the centre of mass low so lamps and bollards stand until a vehicle hits them.
             body.CenterOfMassMode = RigidBody3D.CenterOfMassModeEnum.Custom;
@@ -470,7 +471,13 @@ public static class SignSpawner {
         if (boxes.Count == 0) {
             return 0;
         }
-        var body = new StaticBody3D { Name = $"collision_{suffix}" };
+        var body = new StaticBody3D {
+            Name = $"collision_{suffix}",
+            // Static signs are decals/props, not ground: only the distinct StaticProp layer so the AI
+            // shell and player body treat them as obstacles, while wheel/ground probes ignore them.
+            CollisionLayer = WorldPhysicsLayers.StaticProp,
+            CollisionMask = 0,
+        };
         foreach (var box in boxes) {
             body.AddChild(CreateCollisionShape(box));
         }

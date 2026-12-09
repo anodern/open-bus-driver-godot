@@ -303,17 +303,32 @@ public partial class RouteDriveController : Node {
     }
 
     /// <summary>
-    /// Subscribes the driven vehicle's contact signals to collision scoring (original 0x0C). The body
-    /// has <c>ContactMonitor</c> enabled in <see cref="VehicleController.ConfigureBody"/>; only bodies
-    /// on the AI-traffic layer count, so road/terrain contacts and trailers are ignored.
+    /// Subscribes the driven vehicle's contact events to collision scoring (original 0x0C). The body's
+    /// <see cref="VehicleController._IntegrateForces"/> reports the pre-impact relative speed and the real
+    /// contact impulse; <c>BodyEntered</c> is kept only for static/road impact scoring, because a fully
+    /// inelastic head-on collision leaves both bodies at the same post-contact velocity (Δv ≈ 0).
     /// </summary>
     void AttachVehicleContactScoring() {
         if (_contactVehicle != null && GodotObject.IsInstanceValid(_contactVehicle)) {
             _contactVehicle.BodyEntered -= OnVehicleBodyEntered;
+            _contactVehicle.TrafficContactDetected -= OnVehicleTrafficContact;
         }
         _contactVehicle = Vehicle;
         _contactVehicle.BodyEntered += OnVehicleBodyEntered;
+        _contactVehicle.TrafficContactDetected += OnVehicleTrafficContact;
         _vehicleAudio = VehicleAudioController.Find(Vehicle);
+    }
+
+    void OnVehicleTrafficContact(Node body, float preImpactRelativeSpeed, float impulse) {
+        if (Session == null || Vehicle == null) {
+            return;
+        }
+        float effectiveSpeed = Mathf.Max(preImpactRelativeSpeed, impulse / Mathf.Max(1f, Vehicle.Mass));
+        if (Session.ReportCollision(effectiveSpeed)) {
+            LastMessage = $"Collision with traffic: -100 ({effectiveSpeed:0.0} m/s)";
+            GD.Print($"RouteDriveController: collision, score {Session.Score.FinalScore} " +
+                     $"(preImpact={preImpactRelativeSpeed:0.0} m/s impulse={impulse:0.0} N*s)");
+        }
     }
 
     void OnVehicleBodyEntered(Node body) {
@@ -322,11 +337,8 @@ public partial class RouteDriveController : Node {
         }
 
         if (body is RigidBody3D rigid && (rigid.CollisionLayer & WorldPhysicsLayers.Traffic) != 0) {
-            float relativeSpeed = (Vehicle.LinearVelocity - rigid.LinearVelocity).Length();
-            if (Session.ReportCollision(relativeSpeed)) {
-                LastMessage = $"Collision with traffic: -100 ({relativeSpeed:0.0} m/s)";
-                GD.Print($"RouteDriveController: collision, score {Session.Score.FinalScore}");
-            }
+            // Traffic collisions are scored from _IntegrateForces (pre-impact speed + impulse); never
+            // score them again from the post-contact velocity here.
             return;
         }
 
@@ -378,6 +390,7 @@ public partial class RouteDriveController : Node {
     public override void _ExitTree() {
         if (_contactVehicle != null && GodotObject.IsInstanceValid(_contactVehicle)) {
             _contactVehicle.BodyEntered -= OnVehicleBodyEntered;
+            _contactVehicle.TrafficContactDetected -= OnVehicleTrafficContact;
         }
         _contactVehicle = null;
         _vehicleAudio = null;

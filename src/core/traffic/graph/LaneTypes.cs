@@ -49,8 +49,18 @@ public struct Lane {
     /// <summary>CSR start into <see cref="TrafficLaneGraph.Predecessors"/>.</summary>
     public int PredecessorStart;
     public int PredecessorCount;
-    /// <summary>Junction key for the P2 arbiter: prefab origin index for connectors, -1 for roads.</summary>
+    /// <summary>
+    /// Physical junction id (dense 0..IntersectionCount-1, one per prefab placement). Every connector
+    /// curve of the same prefab placement shares it; the arbiter grants/conflicts at this level. -1 for
+    /// ordinary road lanes.
+    /// </summary>
     public int JunctionId;
+    /// <summary>
+    /// Signal port id (dense 0..SignalPortCount-1, one per prefab placement + PDD port node). Only the
+    /// entry connector that departs a signalised port carries it; traffic lights are keyed by this id.
+    /// -1 for interior connectors, road lanes, and unsignalised ports.
+    /// </summary>
+    public int SignalPortId;
     /// <summary>Road look id this lane was baked from; <see cref="NoLook"/> for connectors.</summary>
     public uint LookId;
     /// <summary>Lateral side of the road centreline: +1 / -1; 0 for connectors.</summary>

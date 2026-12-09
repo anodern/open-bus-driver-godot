@@ -535,6 +535,9 @@ sealed class M1Probe {
 
         foreach (var prefab in prefabs) {
             var pdd = Cache.GetPdd(prefab.prefabNum);
+            if (pdd == null) {
+                continue;
+            }
             var placement = new Placement { Prefab = prefab, Pdd = pdd };
             placements.Add(placement);
             int count = Math.Min(prefab.indexs.Length, pdd.nodeCount);

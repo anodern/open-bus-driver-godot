@@ -24,7 +24,7 @@ public sealed class SyntheticGraphBuilder {
     /// <summary>Adds a straight lane starting at <paramref name="start"/> heading along <paramref name="forward"/>.</summary>
     public int AddStraightLane(Vec3 start, Vec3 forward, float length, float width = 3.5f, float speedLimit = 20f,
         TrafficLaneKind kind = TrafficLaneKind.Road, int junctionId = -1, float maxAbsCurvature = 0f,
-        float stopLineS = -1f, int sourceOrigin = 0, int sourcePddNode = 0) {
+        float stopLineS = -1f, int sourceOrigin = 0, int sourcePddNode = 0, int signalPortId = -1) {
         Vec3 f = TrafficVec.Normalize(forward);
         int sampleCount = Math.Max(2, (int)MathF.Floor(length / SampleSpacing) + 1);
         if (sampleCount * SampleSpacing < length - 1e-3f) {
@@ -40,12 +40,12 @@ public sealed class SyntheticGraphBuilder {
             forwards[i] = f;
         }
         return AddRawLane(length, width, speedLimit, kind, junctionId, maxAbsCurvature, stopLineS, sourceOrigin,
-            sourcePddNode, positions, forwards, samples);
+            sourcePddNode, signalPortId, positions, forwards, samples);
     }
 
     /// <summary>Adds a circular arc lane; <paramref name="radius"/> must be &gt; 0.</summary>
     public int AddArcLane(float radius, float startAngleRad, float length, float width = 3.5f, float speedLimit = 20f,
-        TrafficLaneKind kind = TrafficLaneKind.Road, int junctionId = -1) {
+        TrafficLaneKind kind = TrafficLaneKind.Road, int junctionId = -1, int signalPortId = -1) {
         int sampleCount = Math.Max(2, (int)MathF.Floor(length / SampleSpacing) + 1);
         if (sampleCount * SampleSpacing < length - 1e-3f) {
             sampleCount++;
@@ -62,11 +62,11 @@ public sealed class SyntheticGraphBuilder {
             samples[i] = s;
         }
         return AddRawLane(length, width, speedLimit, kind, junctionId, 1f / MathF.Max(radius, 1e-3f), -1f, 0, 0,
-            positions, forwards, samples);
+            signalPortId, positions, forwards, samples);
     }
 
     private int AddRawLane(float length, float width, float speedLimit, TrafficLaneKind kind, int junctionId,
-        float maxAbsCurvature, float stopLineS, int sourceOrigin, int sourcePddNode,
+        float maxAbsCurvature, float stopLineS, int sourceOrigin, int sourcePddNode, int signalPortId,
         Vec3[] positions, Vec3[] forwards, float[] samples) {
         SourceLane lane = new() {
             Id = _lanes.Count,
@@ -82,6 +82,7 @@ public sealed class SyntheticGraphBuilder {
             SourceOrigin = sourceOrigin,
             SourcePddNode = sourcePddNode,
             JunctionId = junctionId,
+            SignalPortId = signalPortId,
         };
         _lanes.Add(lane);
         _positions.Add(positions);
@@ -229,6 +230,30 @@ public static class SyntheticGraphs {
     }
 
     /// <summary>
+    /// Two parallel approaches feeding one physical junction through separate signal ports (0 and 1).
+    /// The connector centre lines are 40 m apart, so both ports may hold a permit at the same time.
+    /// Used by the ReleaseCleared regression: after the first holder leaves, the compacted holder must keep
+    /// its own port so a same-port follower is not rejected as a cross-port conflict.
+    /// Lane map: 0 = approach A, 1 = connector A, 2 = exit A, 3 = approach B, 4 = connector B, 5 = exit B.
+    /// </summary>
+    public static ITrafficGraphSource ParallelPortsJunction(float approachLength = 120f,
+        float connectorLength = 14f, float exitLength = 200f, float speedLimit = 20f, int junctionId = 900) {
+        SyntheticGraphBuilder builder = new();
+        for (int i = 0; i < 2; i++) {
+            float offset = i * 40f;
+            int approach = builder.AddStraightLane(new Vec3(offset, 0f, -approachLength),
+                new Vec3(0f, 0f, 1f), approachLength, 3.5f, speedLimit);
+            int connector = builder.AddStraightLane(new Vec3(offset, 0f, 0f), new Vec3(0f, 0f, 1f),
+                connectorLength, 3.5f, speedLimit, TrafficLaneKind.Connector, junctionId, 0f, -1f, 0, 0, i);
+            int exit = builder.AddStraightLane(new Vec3(offset, 0f, connectorLength), new Vec3(0f, 0f, 1f),
+                exitLength, 3.5f, speedLimit);
+            builder.AddSuccessor(approach, connector);
+            builder.AddSuccessor(connector, exit);
+        }
+        return builder.Build();
+    }
+
+    /// <summary>
     /// Four-way crossing with two perpendicular approaches whose connector lanes cross at the origin
     /// (south approach joins the +Z connector, west approach joins the +X connector). Both connectors share
     /// one junction id, so the conflict table has to serialise those two movements while the parallel
@@ -256,6 +281,66 @@ public static class SyntheticGraphs {
             exitLength, 3.5f, speedLimit);
         builder.AddSuccessor(westApproach, westConnector);
         builder.AddSuccessor(westConnector, eastExit);
+        return builder.Build();
+    }
+
+    /// <summary>
+    /// Same perpendicular crossing as <see cref="CrossingJunction"/>, but the two entry connectors carry
+    /// explicit signal port ids (0 and 1) so a test can drive them with independent lights while the
+    /// arbiter still sees one physical junction.
+    /// </summary>
+    public static ITrafficGraphSource CrossingJunctionWithPorts(float approachLength = 120f,
+        float connectorLength = 14f, float exitLength = 200f, float speedLimit = 20f, int junctionId = 900) {
+        SyntheticGraphBuilder builder = new();
+        int southApproach = builder.AddStraightLane(new Vec3(0f, 0f, -approachLength), new Vec3(0f, 0f, 1f),
+            approachLength, 3.5f, speedLimit);
+        int southConnector = builder.AddStraightLane(new Vec3(0f, 0f, 0f), new Vec3(0f, 0f, 1f), connectorLength,
+            3.5f, speedLimit, TrafficLaneKind.Connector, junctionId, 0f, -1f, 0, 0, 0);
+        int northExit = builder.AddStraightLane(new Vec3(0f, 0f, connectorLength), new Vec3(0f, 0f, 1f),
+            exitLength, 3.5f, speedLimit);
+        builder.AddSuccessor(southApproach, southConnector);
+        builder.AddSuccessor(southConnector, northExit);
+
+        int westApproach = builder.AddStraightLane(new Vec3(-approachLength, 0f, 0f), new Vec3(1f, 0f, 0f),
+            approachLength, 3.5f, speedLimit);
+        int westConnector = builder.AddStraightLane(new Vec3(0f, 0f, 0f), new Vec3(1f, 0f, 0f), connectorLength,
+            3.5f, speedLimit, TrafficLaneKind.Connector, junctionId, 0f, -1f, 0, 0, 1);
+        int eastExit = builder.AddStraightLane(new Vec3(connectorLength, 0f, 0f), new Vec3(1f, 0f, 0f),
+            exitLength, 3.5f, speedLimit);
+        builder.AddSuccessor(westApproach, westConnector);
+        builder.AddSuccessor(westConnector, eastExit);
+        return builder.Build();
+    }
+
+    /// <summary>
+    /// Opposing movements of one physical junction whose paths cross: the south approach turns left while
+    /// the opposite (north) approach runs straight through. Used to prove that two ports showing green in
+    /// the same phase still cannot enter together when their movements conflict.
+    /// Lane map: 0 = south approach, 1 = south left-turn connector, 2 = west exit,
+    /// 3 = north approach, 4 = north through connector, 5 = south exit.
+    /// </summary>
+    public static ITrafficGraphSource OpposingLeftTurnJunction(float approachLength = 120f,
+        float speedLimit = 20f, int junctionId = 900) {
+        SyntheticGraphBuilder builder = new();
+        int southApproach = builder.AddStraightLane(new Vec3(0f, 0f, -approachLength), new Vec3(0f, 0f, 1f),
+            approachLength, 3.5f, speedLimit);
+        // Left turn from the south: north-west diagonal, crossing the opposing through movement at x=-5,z=5.
+        int southConnector = builder.AddStraightLane(new Vec3(0f, 0f, 0f),
+            new Vec3(-0.70710678f, 0f, 0.70710678f), 14.142136f, 3.5f, speedLimit,
+            TrafficLaneKind.Connector, junctionId, 0f, -1f, 0, 0, 0);
+        Vec3 southExitStart = new(-10f, 0f, 10f);
+        int westExit = builder.AddStraightLane(southExitStart, new Vec3(-1f, 0f, 0f), 200f, 3.5f, speedLimit);
+        builder.AddSuccessor(southApproach, southConnector);
+        builder.AddSuccessor(southConnector, westExit);
+
+        int northApproach = builder.AddStraightLane(new Vec3(-5f, 0f, 14f + approachLength), new Vec3(0f, 0f, -1f),
+            approachLength, 3.5f, speedLimit);
+        int northConnector = builder.AddStraightLane(new Vec3(-5f, 0f, 14f), new Vec3(0f, 0f, -1f), 28f, 3.5f,
+            speedLimit, TrafficLaneKind.Connector, junctionId, 0f, -1f, 0, 0, 1);
+        int southExit = builder.AddStraightLane(new Vec3(-5f, 0f, -14f), new Vec3(0f, 0f, -1f), 200f, 3.5f,
+            speedLimit);
+        builder.AddSuccessor(northApproach, northConnector);
+        builder.AddSuccessor(northConnector, southExit);
         return builder.Build();
     }
 }

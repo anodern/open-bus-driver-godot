@@ -402,9 +402,10 @@ public sealed class JunctionConflicts {
 
     /// <summary>
     /// True when the two centre lines come closer than the lateral clearance (and are at the same height).
-    /// Vehicle bodies are ~1.9 m wide, so a fixed clearance of ~2 m is the physically relevant test; the
-    /// lane-width mode (<c>(w_i + w_j) / 2 * 0.9</c>) is kept for A/B because it marks most connector pairs
-    /// of one prefab as conflicting and degenerates back to a near-mutex.
+    /// The test is symmetric: it computes the true 3D segment-to-segment distance in XZ (with a 2D
+    /// proper-intersection fast path), so an X-crossing whose sample endpoints do not line up is still
+    /// detected. Both argument orders produce the same answer — the old point-to-segment scan was
+    /// asymmetric and could miss sparse-sample crossings.
     /// </summary>
     private bool LanesConflict(int laneA, int laneB) {
         if (laneA == laneB) {
@@ -432,37 +433,107 @@ public sealed class JunctionConflicts {
         float thresholdSq = threshold * threshold;
         int startA = _lanes.LaneSampleStart[laneA];
         int startB = _lanes.LaneSampleStart[laneB];
-        for (int i = 0; i < samplesA; i++) {
-            Vec3 point = _lanes.SamplePosition[startA + i];
+        for (int i = 0; i + 1 < samplesA; i++) {
+            Vec3 a0 = _lanes.SamplePosition[startA + i];
+            Vec3 a1 = _lanes.SamplePosition[startA + i + 1];
             for (int k = 0; k + 1 < samplesB; k++) {
-                Vec3 from = _lanes.SamplePosition[startB + k];
-                Vec3 to = _lanes.SamplePosition[startB + k + 1];
-                float dx = to.x - from.x;
-                float dz = to.z - from.z;
-                float lengthSq = dx * dx + dz * dz;
-                float t = 0f;
-                if (lengthSq > 1e-6f) {
-                    t = ((point.x - from.x) * dx + (point.z - from.z) * dz) / lengthSq;
-                    if (t < 0f) {
-                        t = 0f;
-                    } else if (t > 1f) {
-                        t = 1f;
+                Vec3 b0 = _lanes.SamplePosition[startB + k];
+                Vec3 b1 = _lanes.SamplePosition[startB + k + 1];
+                SegmentDistanceXZ(a0, a1, b0, b1,
+                    out float distanceSq, out float yA, out float yB, out bool intersects);
+                if (intersects) {
+                    if (MathF.Abs(yA - yB) < ConflictHeight) {
+                        return true;
                     }
-                }
-                float px = from.x + dx * t;
-                float pz = from.z + dz * t;
-                float ddx = point.x - px;
-                float ddz = point.z - pz;
-                float distanceSq = ddx * ddx + ddz * ddz;
-                if (distanceSq >= thresholdSq) {
                     continue;
                 }
-                float py = from.y + (to.y - from.y) * t;
-                if (MathF.Abs(point.y - py) < ConflictHeight) {
+                if (distanceSq < thresholdSq && MathF.Abs(yA - yB) < ConflictHeight) {
                     return true;
                 }
             }
         }
         return false;
+    }
+
+    /// <summary>
+    /// Squared minimum XZ distance between segments a0→a1 and b0→b1, plus the Y of the closest points.
+    /// <paramref name="intersects"/> is true for a proper 2D crossing (distance 0).
+    /// <para>Internal for the headless regression: the degenerate/parallel branches must stay finite,
+    /// symmetric and free of NaN.</para>
+    /// </summary>
+    internal static void SegmentDistanceXZ(in Vec3 a0, in Vec3 a1, in Vec3 b0, in Vec3 b1,
+        out float distanceSq, out float yA, out float yB, out bool intersects) {
+        intersects = false;
+        float d1x = a1.x - a0.x;
+        float d1z = a1.z - a0.z;
+        float d2x = b1.x - b0.x;
+        float d2z = b1.z - b0.z;
+        float rx = a0.x - b0.x;
+        float rz = a0.z - b0.z;
+        float a = d1x * d1x + d1z * d1z;
+        float e = d2x * d2x + d2z * d2z;
+        float f = d2x * rx + d2z * rz;
+        float c = d1x * rx + d1z * rz;
+        float b = d1x * d2x + d1z * d2z;
+        float denom = a * e - b * b;
+
+        // Proper 2D intersection (strictly inside both segments, with a small epsilon).
+        float cross = d1x * d2z - d1z * d2x;
+        if (MathF.Abs(cross) > 1e-7f) {
+            float t = (rz * d2x - rx * d2z) / cross;
+            float u = (rz * d1x - rx * d1z) / cross;
+            if (t >= -1e-5f && t <= 1f + 1e-5f && u >= -1e-5f && u <= 1f + 1e-5f) {
+                float ct = Math.Clamp(t, 0f, 1f);
+                float cu = Math.Clamp(u, 0f, 1f);
+                yA = a0.y + (a1.y - a0.y) * ct;
+                yB = b0.y + (b1.y - b0.y) * cu;
+                distanceSq = 0f;
+                intersects = true;
+                return;
+            }
+        }
+
+        float s;
+        float uu;
+        if (a <= 1e-9f && e <= 1e-9f) {
+            // Both segments are points: the only pair is (a0, b0).
+            s = 0f;
+            uu = 0f;
+        } else if (a <= 1e-9f) {
+            s = 0f;
+            uu = Math.Clamp(f / e, 0f, 1f);
+        } else if (e <= 1e-9f) {
+            // Degenerate second segment: uu stays 0 and s projects b0 onto A. Dividing by e here used to
+            // produce 0/0 = NaN for a point lying exactly on the line extension.
+            uu = 0f;
+            s = Math.Clamp(-c / a, 0f, 1f);
+        } else {
+            if (denom <= 1e-9f) {
+                // Parallel segments: the closed-form s divides by ~0. Anchor on a0, solve uu, then let the
+                // usual endpoint correction reject uu outside [0,1]. This keeps the result symmetric and
+                // finite instead of clamping an enormous quotient.
+                s = 0f;
+            } else {
+                s = Math.Clamp((b * f - c * e) / denom, 0f, 1f);
+            }
+            uu = (b * s + f) / e;
+            if (uu < 0f) {
+                uu = 0f;
+                s = Math.Clamp(-c / a, 0f, 1f);
+            } else if (uu > 1f) {
+                uu = 1f;
+                s = Math.Clamp((b - c) / a, 0f, 1f);
+            }
+        }
+
+        float pax = a0.x + d1x * s;
+        float paz = a0.z + d1z * s;
+        float pbx = b0.x + d2x * uu;
+        float pbz = b0.z + d2z * uu;
+        float dx = pax - pbx;
+        float dz = paz - pbz;
+        distanceSq = dx * dx + dz * dz;
+        yA = a0.y + (a1.y - a0.y) * s;
+        yB = b0.y + (b1.y - b0.y) * uu;
     }
 }

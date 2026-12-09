@@ -56,6 +56,11 @@ public enum TrafficPoseFlags : byte {
     DynamicIncident = 2,
     /// <summary>Vehicle is pending recycle/despawn.</summary>
     RecyclePending = 4,
+    /// <summary>
+    /// The vehicle is stopped on a signal stop line (red light) this tick. The Director uses it to keep
+    /// signal waits out of its stuck-recycle timer; a red phase must never look like a traffic jam.
+    /// </summary>
+    WaitingAtSignal = 8,
 }
 
 public enum TrafficRecycleReason : byte {
@@ -243,9 +248,8 @@ public struct IncidentRequest {
 /// 事故车恢复请求：把一辆已锁存（<see cref="TrafficEntityState.Incident"/>）的车辆放回车道模拟。
 ///
 /// <para>由 Director 在运动学壳完成"回车道机动"后提交（见 docs/ai-traffic-p4-recovery.md）。
-/// 核侧只做几何校验（lane 存在/可用、车道够长、纵向位置夹取），<b>不做间距/占用校验</b>：事故车仍
-/// 占着原车道的占用 span（<c>BuildOccupancy</c> 把 Incident 当静止车），用占用表检查必然自我阻挡。
-/// 间距由调用方在提交前自行检查（Director 用 OBB 间距 + 物理形状查询）。</para>
+/// 核侧校验：lane 存在/可用/够长、<c>S</c> 与 <c>Speed</c> 有限、拒绝路口内部 lane、拒绝与同车道
+/// 现有 Active 车重叠或间距小于 minGap 的位置；被拒的请求不改状态（车留在 Incident，调用方可重试）。</para>
 /// </summary>
 public struct RejoinRequest {
     public TrafficId Id;
@@ -406,10 +410,12 @@ public sealed class TrafficSimSettings {
     /// <summary>Use the old lane-width-based threshold instead of <see cref="JunctionConflictClearance"/> (A/B).</summary>
     public bool JunctionConflictUsesLaneWidths = false;
 
-    // Parallelism (P3). Workers = 0 means auto: min(4, max(1, ProcessorCount - 2)), the impl-plan
-    // §4.6 default (16 logical cores -> 4). A value <= 1 pins the sequential reference executor,
-    // which stays the functional default for small scenarios and the fallback when benchmarking
-    // shows no win.
+    // Parallelism. Workers = 0 (or negative) means auto: min(4, max(1, ProcessorCount - 2)) — the
+    // impl-plan §4.6 default (16 logical cores -> 4). Only Workers == 1 pins the sequential reference
+    // executor, which stays the functional default for small scenarios and the fallback when benchmarking
+    // shows no win. Phase 2 also runs intent selection and pose publishing on this executor (not only the
+    // decision stage); every stage body writes disjoint slot ranges, so worker count can only change
+    // timing, never results.
     public int Workers = 0;
     /// <summary>Below this live-vehicle count the executor runs the stage body sequentially.</summary>
     public int MinVehiclesForParallel = 256;

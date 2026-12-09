@@ -269,14 +269,18 @@ public sealed class VehicleStore {
         if ((uint)slot >= (uint)Count) {
             return TrafficId.None;
         }
-        MapRemove(Id[slot]);
+        // Order matters: decrement + move the last entity into the hole *before* touching the id map. The
+        // old order called MapRemove first; when that triggered RebuildMap it iterated [0, Count) while the
+        // removed slot was still inside the range and re-inserted the deleted id.
+        int removedId = Id[slot];
         int last = --Count;
         if (slot != last) {
             MoveSlot(last, slot);
+            // The moved entity keeps its identity; its new slot must point at it in the map.
             MapUpdateSlot(Id[slot], slot);
-            return GetId(slot);
         }
-        return TrafficId.None;
+        MapRemove(removedId);
+        return slot != last ? GetId(slot) : TrafficId.None;
     }
 
     private void MoveSlot(int from, int to) {
@@ -320,7 +324,8 @@ public sealed class VehicleStore {
         JunctionRequestTick[to] = JunctionRequestTick[from];
         CandidateJunction[to] = CandidateJunction[from];
         RngState[to] = RngState[from];
-        _slotGeneration[to] = _slotGeneration[from];
+        // Do NOT copy _slotGeneration[from] over _slotGeneration[to]: the destination slot's own generation
+        // counter is the one a future spawn there must continue (copying mixed the two slots' histories).
     }
 
     private static int Hash(int id) => (int)((uint)id * 2654435761u);

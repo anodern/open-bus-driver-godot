@@ -45,6 +45,15 @@ public partial class TrailerHitchModule : Node {
 
     public bool Attached => _joint.IsValid;
 
+    /// <summary>
+    /// Currently coupled trailer body, or <c>null</c> when nothing is hitched. Used by systems that must
+    /// treat the articulated unit as a second body (e.g. the traffic obstacle projection).
+    /// </summary>
+    public VehicleController? CoupledTrailer =>
+        Attached && _trailer is { Attached: true, Trailer: { } trailer } && IsInstanceValid(trailer)
+            ? trailer
+            : null;
+
     public Vector3 AttachmentGlobal => _tractor != null ? _tractor.GlobalTransform * AttachmentOffset : Vector3.Zero;
 
     public override void _Ready() {

@@ -128,6 +128,9 @@ public sealed class TrafficWheelVisuals {
             prototype.Name = key;
             prototype.Visible = false;
             _prototypeOwner.AddChild(prototype);
+            // Dynamic traffic wheels must not contribute SDFGI: mark the built prototype exactly once
+            // (duplicates inherit the disabled GI mode with the rest of the node state).
+            DynamicGi.MarkDisabled(prototype);
             _prototypes[key] = prototype;
             PrototypeBuildCount++;
             return prototype;

@@ -674,7 +674,13 @@ public class MbdFile {
             prefabNum = br.ReadUInt32();
             lookNum = br.ReadUInt32();
 
-            int prefabNodeCount = Cache.GetPdd(prefabNum).nodeCount;
+            PddFile? pdd = Cache.GetPdd(prefabNum);
+            if (pdd == null) {
+                // An empty prefab.def slot has no node count, so the variable-length placement record cannot
+                // be decoded; failing loudly beats silently desynchronising the rest of the map.
+                throw new InvalidDataException($"MBD prefab placement references empty prefab def #{prefabNum}");
+            }
+            int prefabNodeCount = pdd.nodeCount;
             indexs = new uint[prefabNodeCount];
             for (uint i = 0; i < prefabNodeCount; i++) {
                 indexs[i] = br.ReadUInt32();

@@ -93,7 +93,7 @@ public static class BusStopSpawner {
                 includeCollision: !usePmcCollision, $"shelter_{originIndex}", out var modelInstance)) {
             modelAnchor.SetMeta(StopLookActiveMeta, false);
             if (!usePmcCollision) {
-                ApplyTerrainCollisionLayer(modelInstance);
+                ApplyStaticPropCollisionLayer(modelInstance);
             }
             if (usePmcCollision) {
                 TryAttachPmcCollision(modelAnchor, entry.CollisionPmcPath, originIndex);
@@ -145,7 +145,7 @@ public static class BusStopSpawner {
         }
 
         if (!usePmcCollision) {
-            ApplyTerrainCollisionLayer(modelInstance);
+            ApplyStaticPropCollisionLayer(modelInstance);
         }
 
         modelAnchor.SetMeta(StopLookActiveMeta, active);
@@ -544,15 +544,15 @@ public static class BusStopSpawner {
         return true;
     }
 
-    static void ApplyTerrainCollisionLayer(Node3D node) {
+    static void ApplyStaticPropCollisionLayer(Node3D node) {
         if (node is StaticBody3D body) {
-            body.CollisionLayer = WorldPhysicsLayers.Terrain;
+            body.CollisionLayer = WorldPhysicsLayers.StaticProp;
             body.CollisionMask = 0;
         }
 
         foreach (Node child in node.GetChildren()) {
             if (child is Node3D child3D) {
-                ApplyTerrainCollisionLayer(child3D);
+                ApplyStaticPropCollisionLayer(child3D);
             }
         }
     }
@@ -570,7 +570,7 @@ public static class BusStopSpawner {
         var pmc = new PmcFile(pmcPath);
         var body = new StaticBody3D {
             Name = name,
-            CollisionLayer = WorldPhysicsLayers.Terrain,
+            CollisionLayer = WorldPhysicsLayers.StaticProp,
             CollisionMask = 0,
         };
 

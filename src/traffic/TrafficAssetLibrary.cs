@@ -21,6 +21,8 @@ public enum TrafficVehicleClass {
     LightTruck,
     HeavyTruck,
     Emergency,
+    /// <summary>Drivable bus/coach (the <c>/vehicle/driveable</c> models also carry a <c>!desc.sii</c>).</summary>
+    Bus,
 }
 
 /// <summary>One model file (.pmd/.pmg pair) measured without building a Godot node.</summary>
@@ -31,8 +33,9 @@ public sealed class TrafficMeshStats {
     public int MeshCount;
     public int TriangleCount;
     public int VertexCount;
-    /// <summary>AABB in <b>vehicle body space</b> (+Z forward / +Y up / -X right), i.e. after the Y-π model
-    /// correction the loader applies. Empty when the model could not be read.</summary>
+    /// <summary>AABB in <b>render-root/model space</b> (front = -Z, +X = physical right), i.e. the raw PMG
+    /// model coordinates. The traffic render root's local -Z is forward and the body node is added without
+    /// a model yaw correction, so this AABB is directly comparable with the physics shell box.</summary>
     public Aabb VehicleAabb;
 
     public bool IsValid => Exists && MeshCount > 0 && TriangleCount > 0 && VehicleAabb.Size.LengthSquared() > 0.01f;
@@ -45,11 +48,11 @@ public sealed class TrafficMeshStats {
 public sealed class TrafficCollisionBox {
     public string SourcePath = "";
     public int Index;
-    /// <summary>Box centre in vehicle body space.</summary>
+    /// <summary>Box centre in render-root/model space (front -Z), matching the rendered body mesh.</summary>
     public Vector3 Center;
-    /// <summary>Full box extents in vehicle body space.</summary>
+    /// <summary>Full box extents in model space (rotation-preserving AABB union uses the same frame).</summary>
     public Vector3 Size;
-    /// <summary>Box rotation in radians (Godot Euler XYZ), vehicle space.</summary>
+    /// <summary>Box rotation in radians (Godot Euler XYZ), model space.</summary>
     public Vector3 RotationRadians;
 
     public BoxShape3D CreateShape() => new() { Size = Size };
@@ -87,6 +90,11 @@ public sealed class TrafficModelInfo {
     public string VehicleName = "";
     /// <summary>Descriptor path, e.g. <c>/vehicle/ai/mustang/!desc.sii</c>.</summary>
     public string DescPath = "";
+    /// <summary>Root the descriptor came from: <see cref="TrafficAssetLibrary.AiVehicleRoot"/> or
+    /// <see cref="TrafficAssetLibrary.DriveableVehicleRoot"/>.</summary>
+    public string SourceRoot = TrafficAssetLibrary.AiVehicleRoot;
+    /// <summary>True for a drivable bus/coach descriptor from <c>/vehicle/driveable</c>.</summary>
+    public bool IsDriveable => SourceRoot == TrafficAssetLibrary.DriveableVehicleRoot;
     /// <summary>SII unit name as authored — always <c>_nameless._</c> for traffic models.</summary>
     public string UnitName = "";
 
@@ -170,13 +178,14 @@ public sealed class TrafficModelInfo {
     public bool HasCollisionShell => PrimaryCollisionBox != null;
 
     /// <summary>
-    /// Axis-aligned shell AABB (vehicle space) covering <b>every</b> PMC box of the car, or the model AABB
-    /// when the car has no usable PMC box. P4 takes one <see cref="BoxShape3D"/> per AI car, so a multi-box
-    /// car (e.g. van body + cab, or a car with a hood box) is covered by this union instead of one segment.
+    /// Axis-aligned shell AABB in render-root/model space covering <b>every</b> PMC box of the car, or the
+    /// model AABB when the car has no usable PMC box. P4 takes one <see cref="BoxShape3D"/> per AI car, so a
+    /// multi-box car (e.g. van body + cab, or a car with a hood box) is covered by this union instead of one
+    /// segment.
     /// </summary>
     public Aabb CollisionShellAabb { get; internal set; }
 
-    /// <summary>P4 physics-shell centre in vehicle space.</summary>
+    /// <summary>P4 physics-shell centre in model space.</summary>
     public Vector3 CollisionShellCenter => CollisionShellAabb.Position + CollisionShellAabb.Size * 0.5f;
 
     /// <summary>P4 physics-shell full extents (m).</summary>
@@ -217,25 +226,31 @@ public sealed class TrafficModelInfo {
 }
 
 /// <summary>
-/// P4 AI traffic asset library: enumerates <c>/vehicle/ai/*/!desc.sii</c> through the VFS (the only legal
-/// data entry point), parses the <c>traffic_model</c> unit, measures the PMD/PMG geometry without creating
-/// Godot nodes, reads the PMC collision box, and fills the physics fields the original data does not have
-/// with documented conservative defaults.
+/// P4 AI traffic asset library: enumerates the ambient traffic cars under <c>/vehicle/ai/*/!desc.sii</c>
+/// <b>and</b> the drivable buses/coaches under <c>/vehicle/driveable/*/!desc.sii</c> through the VFS (the only
+/// legal data entry point). Both roots use the same <c>traffic_model</c> SII unit, so a drivable bus that the
+/// player can drive is also a valid ambient vehicle. Parses the unit, measures the PMD/PMG geometry without
+/// creating Godot nodes, reads the PMC collision box, and fills the physics fields the original data does not
+/// have with documented conservative defaults.
 ///
-/// <para><b>Authored by the game</b> (19 descriptors shipped): low model path, speed, speed class, wheel
-/// model indices, optional spawn cap. <b>Wheel/axle positions</b> are authored too, but in the PMG rather
-/// than in SII: every wheel is an unnamed locator (see <see cref="ReadWheelMarkerPositions"/>) and the
-/// library turns those markers into the four axle points; the conservative "29% length / 82% width"
-/// numbers only remain as a fallback for mod cars without wheel markers.</para>
+/// <para><b>Authored by the game</b> (19 AI descriptors + 17 drivable descriptors shipped): low model path,
+/// speed, speed class, wheel model indices, optional spawn cap. <b>Wheel/axle positions</b> are authored too,
+/// but in the PMG rather than in SII: every wheel is an unnamed locator (see
+/// <see cref="ReadWheelMarkerPositions"/>) and the library turns those markers into the four axle points; the
+/// conservative "29% length / 82% width" numbers only remain as a fallback for mod vehicles without wheel
+/// markers.</para>
 ///
 /// <para><b>Project defaults</b> (recorded in <see cref="TrafficModelInfo.UnknownFields"/>): mass,
 /// inertia, wheel radius fallback, and the high model path (derived by convention, since only
 /// <c>lod.pmd</c> is named in SII). Defaults are intentionally conservative: a slightly heavier, wider
-/// car is safer for the interaction domain than a too-light one that gets shoved through terrain.</para>
+/// vehicle is safer for the interaction domain than a too-light one that gets shoved through terrain.
+/// Bus masses are project defaults too; the base data carries no mass for either root.</para>
 /// </summary>
 public static class TrafficAssetLibrary {
     /// <summary>VFS root of the ambient traffic vehicles.</summary>
     public const string AiVehicleRoot = "/vehicle/ai";
+    /// <summary>VFS root of the drivable (player) vehicles; their <c>!desc.sii</c> is a traffic descriptor too.</summary>
+    public const string DriveableVehicleRoot = "/vehicle/driveable";
     /// <summary>Descriptor file name inside every vehicle folder.</summary>
     public const string DescriptorName = "!desc.sii";
     /// <summary>Shared wheel model root; <c>wheel_f</c>/<c>wheel_r</c> index into it.</summary>
@@ -252,8 +267,9 @@ public static class TrafficAssetLibrary {
 
     /// <summary>
     /// Project-default mass per shipped vehicle, chosen from the real-world class of the car the model
-    /// imitates (sedan/sports/SUV/van/light truck/emergency). The base game data has no mass field, so
-    /// these are tuning values like the design's "1,500 kg traffic shell" baseline, not extracted data.
+    /// imitates (sedan/sports/SUV/van/light truck/emergency) or the bus/coach it represents. The base game
+    /// data has no mass field, so these are tuning values like the design's "1,500 kg traffic shell"
+    /// baseline, not extracted data.
     /// </summary>
     static readonly Dictionary<string, (TrafficVehicleClass Class, float MassKg)> Defaults = new() {
         ["ambulance"] = (TrafficVehicleClass.Emergency, 3500f),
@@ -275,6 +291,26 @@ public static class TrafficAssetLibrary {
         ["chevrolet_venture"] = (TrafficVehicleClass.Van, 1900f),
         ["ford_transit1"] = (TrafficVehicleClass.Van, 2200f),
         ["ford_transit2"] = (TrafficVehicleClass.Van, 2400f),
+
+        // Drivable buses/coaches (/vehicle/driveable/*/!desc.sii). Empty weight class estimates; the
+        // drivable SII (e.g. XMQ61271.sii) carries capacity but no mass, so these stay project defaults.
+        ["avenue"] = (TrafficVehicleClass.Bus, 11000f),
+        ["bydbus"] = (TrafficVehicleClass.Bus, 13500f),
+        ["diamond"] = (TrafficVehicleClass.Bus, 11000f),
+        ["generic1"] = (TrafficVehicleClass.Bus, 12000f),
+        ["gryphon"] = (TrafficVehicleClass.Bus, 12500f),
+        ["niva"] = (TrafficVehicleClass.Bus, 9000f),
+        ["opalin"] = (TrafficVehicleClass.Bus, 11000f),
+        ["remark"] = (TrafficVehicleClass.Bus, 12500f),
+        ["safari"] = (TrafficVehicleClass.Bus, 9500f),
+        ["schoolbus"] = (TrafficVehicleClass.Bus, 9000f),
+        ["shutong"] = (TrafficVehicleClass.Bus, 11500f),
+        ["sista"] = (TrafficVehicleClass.Bus, 11500f),
+        ["SWB6116"] = (TrafficVehicleClass.Bus, 12500f),
+        ["tourmalin"] = (TrafficVehicleClass.Bus, 10000f),
+        ["velven"] = (TrafficVehicleClass.Bus, 11500f),
+        ["XML6125"] = (TrafficVehicleClass.Bus, 13000f),
+        ["XMQ6127"] = (TrafficVehicleClass.Bus, 13000f),
     };
 
     /// <summary>Fallback mass by speed class for a model a mod adds that is not in <see cref="Defaults"/>.</summary>
@@ -286,22 +322,37 @@ public static class TrafficAssetLibrary {
         _ => 1450f,
     };
 
+    /// <summary>Fallback mass for an unlisted drivable bus (project default, no authored mass exists).</summary>
+    const float FallbackBusMassKg = 12000f;
+
+    /// <summary>Descriptor roots scanned by <see cref="LoadAll"/>; both use the <c>traffic_model</c> unit.</summary>
+    static readonly string[] VehicleRoots = [AiVehicleRoot, DriveableVehicleRoot];
+
     /// <summary>
-    /// Enumerates and parses every AI traffic descriptor in the mounted game data. Files are sorted by
-    /// vehicle name so callers get a stable order (tests and screenshots depend on it).
+    /// Enumerates and parses every traffic descriptor in the mounted game data — the ambient
+    /// <c>/vehicle/ai</c> cars and the drivable <c>/vehicle/driveable</c> buses/coaches, both of which carry a
+    /// <c>!desc.sii</c> traffic_model unit. Files are sorted by path so callers get a stable order (the AI
+    /// cars sort before the drivable buses, which keeps existing index-based test fixtures stable).
     /// </summary>
     public static List<TrafficModelInfo> LoadAll() {
         var descriptors = new List<string>();
-        foreach (string path in GamePaths.Vfs.EnumerateFiles(AiVehicleRoot, DescriptorName)) {
-            if (!string.IsNullOrWhiteSpace(path)) {
-                descriptors.Add(GamePaths.NormalizeRelativePath(path));
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string root in VehicleRoots) {
+            foreach (string path in GamePaths.Vfs.EnumerateFiles(root, DescriptorName)) {
+                if (string.IsNullOrWhiteSpace(path)) {
+                    continue;
+                }
+                string normalized = GamePaths.NormalizeRelativePath(path);
+                if (seen.Add(normalized)) {
+                    descriptors.Add(normalized);
+                }
             }
         }
 
         if (descriptors.Count == 0) {
             throw new InvalidOperationException(
-                $"TrafficAssetLibrary: no '{DescriptorName}' under {AiVehicleRoot} in the mounted game data " +
-                "(is base/ mounted? see GamePaths.MountGameData)");
+                $"TrafficAssetLibrary: no '{DescriptorName}' under {AiVehicleRoot} or {DriveableVehicleRoot} " +
+                "in the mounted game data (is base/ mounted? see GamePaths.MountGameData)");
         }
 
         descriptors.Sort(StringComparer.OrdinalIgnoreCase);
@@ -313,7 +364,8 @@ public static class TrafficAssetLibrary {
         return result;
     }
 
-    /// <summary>Parses a single <c>!desc.sii</c> (accepts a folder path too: <c>/vehicle/ai/mustang</c>).</summary>
+    /// <summary>Parses a single <c>!desc.sii</c> from either vehicle root (accepts a folder path too:
+    /// <c>/vehicle/ai/mustang</c> or <c>/vehicle/driveable/remark</c>).</summary>
     public static TrafficModelInfo Load(string descriptorPath) {
         string path = GamePaths.NormalizeRelativePath(descriptorPath);
         if (!path.EndsWith(DescriptorName, StringComparison.OrdinalIgnoreCase)) {
@@ -321,6 +373,13 @@ public static class TrafficAssetLibrary {
         }
 
         var info = new TrafficModelInfo { DescPath = path };
+        // Both roots ship the same traffic_model unit; remember where it came from for tests, mass defaults
+        // and diagnostics (a drivable bus is an ambient vehicle too). NormalizeRelativePath strips the
+        // leading slash, so compare against the slash-less prefix.
+        string driveablePrefix = DriveableVehicleRoot.TrimStart('/') + "/";
+        info.SourceRoot = path.StartsWith(driveablePrefix, StringComparison.OrdinalIgnoreCase)
+            ? DriveableVehicleRoot
+            : AiVehicleRoot;
         string directory = path[..path.LastIndexOf('/')];
         info.VehicleName = directory[(directory.LastIndexOf('/') + 1)..];
 
@@ -440,18 +499,19 @@ public static class TrafficAssetLibrary {
                     continue;
                 }
 
-                // Model space → vehicle space (Y-π yaw): centre splits X/Z, extents are unchanged.
+                // PMD/PMG model space is already the render-root space (front -Z): the traffic renderer adds
+                // the body without a Y-π correction, so do NOT mirror X/Z here. The old Y-π negation moved
+                // the measured centre 180° away from the mesh and the collision shell.
                 var box = new TrafficCollisionBox {
                     SourcePath = info.CollisionSourcePath,
                     Index = i,
-                    Center = new Vector3(-block.Center.x, block.Center.y, -block.Center.z),
+                    Center = new Vector3(block.Center.x, block.Center.y, block.Center.z),
                     Size = new Vector3(block.Size.x, block.Size.y, block.Size.z),
-                    RotationRadians = new Vector3(0f, Mathf.Pi, 0f),
+                    RotationRadians = Vector3.Zero,
                 };
                 if (block.Rotation.w != 0f || block.Rotation.x != 0f || block.Rotation.y != 0f || block.Rotation.z != 0f) {
                     var quaternion = new Quaternion(block.Rotation.x, block.Rotation.y, block.Rotation.z, block.Rotation.w);
-                    Basis basis = new Basis(new Vector3(0f, 1f, 0f), Mathf.Pi) * new Basis(quaternion);
-                    box.RotationRadians = basis.GetEuler();
+                    box.RotationRadians = new Basis(quaternion).GetEuler();
                 }
 
                 boxes.Add(box);
@@ -532,27 +592,41 @@ public static class TrafficAssetLibrary {
     }
 
     /// <summary>
-    /// Fills the four axle positions from the wheel **locators** inside the car's PMG — the original game's
-    /// own wheel markers. Every wheel is an unnamed locator whose rotation is the wheel frame (two ±0.707
-    /// components on the X/Z diagonal, no Y/W part) and whose position is the wheel centre; model space is
-    /// the SCS one (front = -Z), so the vehicle-space position is (-x, y, -z). All 19 shipped cars carry
-    /// exactly four such markers (the ambulance has two extra unnamed rear-door locators with a different
-    /// rotation, which the signature filters out). Only when a mod car has no wheel markers do the
-    /// conservative <see cref="FillPhysicsDefaults"/> positions survive.
+    /// Fills the four AI-traffic axle positions from the wheel **locators** inside the PMG — the original
+    /// game's own wheel markers. AI cars use anonymous locators whose rotation is the wheel frame (two ±0.707
+    /// components on the X/Z diagonal, no Y/W part); drivable buses name theirs (<c>wheel_f_0</c>,
+    /// <c>wheel_r_1</c>, …) and may carry six markers on a 3-axle bus. Model space is the SCS one
+    /// (front = -Z), so the vehicle-space position is (-x, y, -z). The front pair and the rear-most pair are
+    /// used by the four-wheel AI visual; the hub height is set to the shared wheel model radius so the tyre
+    /// bottom is on the ground. Only when a mod vehicle has no usable wheel markers do the conservative
+    /// <see cref="FillPhysicsDefaults"/> positions survive.
     /// </summary>
     static void FillWheelMarkers(TrafficModelInfo info) {
         foreach (string path in new[] { info.HighModelPath, info.LowModelPath }) {
-            List<Vector3> markers = ReadWheelMarkerPositions(path);
-            if (markers.Count != 4) {
+            List<Vector3> markers = ReadWheelMarkerPositions(path, info.IsDriveable);
+            // Drivable 3-axle buses carry six wheel locators (front + rear + tag); the AI traffic visual
+            // mounts the front and rear-most pairs, so any even count >= 4 is enough. A single marker list
+            // with an odd count is a parse/signature mismatch and keeps the conservative fallback.
+            if (markers.Count < 4 || (markers.Count & 1) != 0) {
                 continue;
             }
-            var vehicle = new List<Vector3>(4);
+            var vehicle = new List<Vector3>(markers.Count);
             foreach (Vector3 marker in markers) {
                 vehicle.Add(new Vector3(-marker.X, marker.Y, -marker.Z)); // Y-π model→vehicle yaw
             }
             vehicle.Sort((a, b) => b.Z.CompareTo(a.Z)); // front pair first (model front = -Z)
             Vector3 frontA = vehicle[0], frontB = vehicle[1];
-            Vector3 rearA = vehicle[2], rearB = vehicle[3];
+            Vector3 rearA = vehicle[^2], rearB = vehicle[^1];
+            float frontRadius = info.FrontWheel.ModelExists ? info.FrontWheel.Radius : DefaultWheelRadius;
+            float rearRadius = info.RearWheel.ModelExists ? info.RearWheel.Radius : DefaultWheelRadius;
+            // The authored locator height is the uncompressed drivable suspension mount. AI traffic has no
+            // suspension, so place each hub at the wheel radius: the tyre bottom then sits on the road
+            // instead of floating (mount > radius) or sinking (mount < radius). AI cars already have
+            // markerY == radius, so this is a no-op for them.
+            frontA.Y = frontRadius;
+            frontB.Y = frontRadius;
+            rearA.Y = rearRadius;
+            rearB.Y = rearRadius;
             // Vehicle space: +Z front, -X is physical right; "Left" keeps the AxlePreset naming (L at -X).
             info.FrontAxleLeft = frontA.X <= frontB.X ? frontA : frontB;
             info.FrontAxleRight = frontA.X <= frontB.X ? frontB : frontA;
@@ -563,11 +637,19 @@ public static class TrafficAssetLibrary {
             info.WheelMarkerSourcePath = path;
             return;
         }
-        info.Warnings.Add("no 4 wheel locators in the PMG; using default axle positions");
+        info.Warnings.Add("no usable wheel locators in the PMG; using default axle positions");
     }
 
-    /// <summary>Wheel locator positions (model space) of a PMD/PMG pair; empty when the file is missing.</summary>
-    public static List<Vector3> ReadWheelMarkerPositions(string pmdPath) {
+    /// <summary>
+    /// Wheel locator positions (model space) of a PMD/PMG pair; empty when the file is missing.
+    /// </summary>
+    /// <param name="relaxedDriveableStyle">
+    /// Drivable buses name their wheel locators (<c>wheel_f_0</c>, <c>wheel_r_1</c>, …) and use a different
+    /// marker rotation from the anonymous AI-car wheels, so include named <c>wheel_*</c> locators and accept
+    /// anonymous ones by their plausible wheel position. AI cars keep the strict anonymous rotation signature
+    /// (which also filters the ambulance's rear-door markers).
+    /// </param>
+    public static List<Vector3> ReadWheelMarkerPositions(string pmdPath, bool relaxedDriveableStyle = false) {
         var result = new List<Vector3>(4);
         if (string.IsNullOrEmpty(pmdPath) || !GamePaths.Vfs.Exists(pmdPath)) {
             return result;
@@ -578,7 +660,10 @@ public static class TrafficAssetLibrary {
                 return result;
             }
             foreach (PmgFile.Locator locator in pmg.locators) {
-                if (IsWheelLocator(locator)) {
+                bool isWheel = relaxedDriveableStyle
+                    ? IsNamedWheelLocator(locator) || IsPlausibleWheelPosition(locator)
+                    : IsWheelLocator(locator);
+                if (isWheel) {
                     result.Add(new Vector3(locator.position.x, locator.position.y, locator.position.z));
                 }
             }
@@ -587,6 +672,18 @@ public static class TrafficAssetLibrary {
         }
         return result;
     }
+
+    /// <summary>Drivable wheel locators are named <c>wheel_*</c> (e.g. <c>wheel_f_0</c>, <c>wheel_r_2</c>).</summary>
+    static bool IsNamedWheelLocator(PmgFile.Locator locator) =>
+        !string.IsNullOrEmpty(locator.Name)
+        && locator.Name.StartsWith("wheel_", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Plausible wheel position, regardless of the marker rotation (drivable models).</summary>
+    static bool IsPlausibleWheelPosition(PmgFile.Locator locator) =>
+        string.IsNullOrEmpty(locator.Name)
+        && locator.position.y is > 0.05f and < 1.5f
+        && Mathf.Abs(locator.position.x) is > 0.1f and < 2.5f
+        && Mathf.Abs(locator.position.z) is > 0.3f and < 8f;
 
     /// <summary>
     /// Wheel-marker signature: an unnamed locator (no name-block entry) whose rotation is the wheel frame
@@ -620,6 +717,13 @@ public static class TrafficAssetLibrary {
         if (Defaults.TryGetValue(info.VehicleName, out var entry)) {
             info.VehicleClass = entry.Class;
             info.MassKg = entry.MassKg;
+        } else if (info.IsDriveable) {
+            // A mod bus descriptor with no entry: keep the bus class and a conservative empty-weight
+            // default instead of the 1.4–2.2 t car table (a 12 m bus at car mass would be shoved through
+            // traffic on the first touch).
+            info.VehicleClass = TrafficVehicleClass.Bus;
+            info.MassKg = FallbackBusMassKg;
+            info.Warnings.Add($"mass default for unknown drivable '{info.VehicleName}' = {FallbackBusMassKg:F0} kg");
         } else {
             info.VehicleClass = TrafficVehicleClass.Sedan;
             info.MassKg = FallbackMass(info.SpeedClass);
@@ -659,10 +763,10 @@ public static class TrafficAssetLibrary {
         float halfTrack = width * TrackWidthFraction * 0.5f;
         float axleOffset = length * AxleOffsetLengthFraction;
         float groundY = radius;
-        // Vehicle space: +Z front, -X is physical right; "Left"/"Right" keep the physics naming used by
-        // AxlePreset (naming is mirrored vs. physics, see AGENTS.md), so L sits at -X.
-        float frontZ = center.Z + axleOffset;
-        float rearZ = center.Z - axleOffset;
+        // Fallback axle positions are in vehicle space (+Z front), which the "Wheels" holder maps back to
+        // render-root space with its Y-180° rotation. The model centre is -Z-front, so negate Z here.
+        float frontZ = -center.Z + axleOffset;
+        float rearZ = -center.Z - axleOffset;
         info.FrontAxleLeft = new Vector3(-halfTrack, groundY, frontZ);
         info.FrontAxleRight = new Vector3(halfTrack, groundY, frontZ);
         info.RearAxleLeft = new Vector3(-halfTrack, groundY, rearZ);
@@ -720,7 +824,7 @@ public static class TrafficAssetLibrary {
 
             if (anyVertex) {
                 stats.VehicleAabb = new Aabb(
-                    new Vector3(-maxX, minY, -maxZ),
+                    new Vector3(minX, minY, minZ),
                     new Vector3(maxX - minX, maxY - minY, maxZ - minZ));
             }
         } catch (Exception e) {

@@ -40,6 +40,7 @@ internal static class ScoringTests {
         Checked("mission rating: observed thresholds, unknown mapping", RatingThresholds);
         Checked("retail debrief panel sample", RetailPanelSample);
         Checked("traffic rule: junction approach detection", TrafficRuleGeometry);
+        Checked("traffic rule: first frame / multilane / six lane", TrafficRuleRegressions);
         Checked("traffic rule: session wiring", TrafficRuleSession);
         Checked("traffic light approach: 0x07/0x09 detection", TrafficLightApproachGeometry);
         Checked("stop precision reward", StopPrecisionReward);
@@ -859,6 +860,59 @@ internal static class ScoringTests {
 
     // ---------------------------------------------------------------- traffic rule events
 
+    /// <summary>
+    /// F12 regressions: (a) the first observed frame must not count as a crossing (NaN seed),
+    /// (b) a teleport from far behind the approach cannot be scored, (c) several lanes of one signal port
+    /// score once, and (d) an outer lane of a six-lane approach still arms.
+    /// </summary>
+    static void TrafficRuleRegressions() {
+        var approach = new TrafficRuleApproach(11, 0, 0, new Vec3(0f, 0f, 0f), new Vec3(0f, 0f, 1f),
+            SignalPortId: 11, RoadLaneId: 0);
+        Vec3 north = new(0f, 0f, 1f);
+
+        var firstFrame = new TrafficRuleTracker(new[] { approach });
+        Check("traffic rule: first frame past line is silent",
+            firstFrame.Observe(new Vec3(0f, 0f, 0.5f), north, static (_, _) => TrafficLightState.Red).Outcome ==
+            TrafficRuleOutcome.None);
+
+        var teleport = new TrafficRuleTracker(new[] { approach });
+        _ = teleport.Observe(new Vec3(0f, 0f, -100f), north, static (_, _) => TrafficLightState.Red);
+        _ = teleport.Observe(new Vec3(0f, 0f, -80f), north, static (_, _) => TrafficLightState.Red);
+        Check("traffic rule: far-behind seed cannot be a crossing",
+            teleport.Observe(new Vec3(0f, 0f, 0.5f), north, static (_, _) => TrafficLightState.Red).Outcome ==
+            TrafficRuleOutcome.None);
+
+        var multiLane = new TrafficRuleTracker(new[] {
+            new TrafficRuleApproach(11, 0, 0, new Vec3(0f, 0f, 0f), north, SignalPortId: 11, RoadLaneId: 0),
+            new TrafficRuleApproach(11, 0, 0, new Vec3(3.5f, 0f, 0f), north, SignalPortId: 11, RoadLaneId: 1),
+        });
+        _ = multiLane.Observe(new Vec3(0f, 0f, -20f), north, static (_, _) => TrafficLightState.Red);
+        TrafficRuleResult crossed = multiLane.Observe(new Vec3(0f, 0f, 0.5f), north,
+            static (_, _) => TrafficLightState.Red);
+        TrafficRuleResult second = multiLane.Observe(new Vec3(0f, 0f, 0.6f), north,
+            static (_, _) => TrafficLightState.Red);
+        Check("traffic rule: two lanes score once",
+            crossed.Outcome == TrafficRuleOutcome.Violated && second.Outcome == TrafficRuleOutcome.None,
+            $"first={crossed.Outcome} second={second.Outcome}");
+
+        // Six-lane approach, player on the outer (bus) lane. The old table kept one lane per port, so a
+        // player 17.5 m sideways from that representative line never armed.
+        var six = new TrafficRuleApproach[6];
+        for (int i = 0; i < six.Length; i++) {
+            six[i] = new TrafficRuleApproach(20 + i, 0, 0, new Vec3(-8.75f + i * 3.5f, 0f, 0f), north,
+                SignalPortId: 42, RoadLaneId: i);
+        }
+        var outer = new TrafficLightApproachTracker(six);
+        Check("light approach: six lanes kept", outer.ApproachGroupCount == 6,
+            $"entries={outer.ApproachGroupCount}");
+        TrafficLightApproachResult outerFire = outer.Observe(new Vec3(8.75f, 0f, -1f), north,
+            static (_, _) => TrafficLightState.Green);
+        Check("light approach: outer bus lane fires", outerFire.Fired,
+            $"fired={outerFire.Fired} state={outerFire.State}");
+        Check("light approach: shared port fires once",
+            !outer.Observe(new Vec3(8.75f, 0f, 0.5f), north, static (_, _) => TrafficLightState.Green).Fired);
+    }
+
     static void TrafficRuleGeometry() {
         var approach = new TrafficRuleApproach(11, 0, 0, new Vec3(0f, 0f, 0f), new Vec3(0f, 0f, 1f));
         var tracker = new TrafficRuleTracker(new[] { approach });
@@ -911,6 +965,36 @@ internal static class ScoringTests {
             lateralTracker.Observe(new Vec3(20f, 0f, 0.5f), north, (_, _) => TrafficLightState.Green).Outcome ==
             TrafficRuleOutcome.None);
 
+        // A far-along pass on an adjacent road (large lateral offset) or an elevated road must not disarm
+        // the approach; after returning to the line the crossing must still be judged.
+        var adjacent = new TrafficRuleTracker(new[] { approach });
+        _ = adjacent.Observe(new Vec3(0f, 0f, -1f), north, static (_, _) => TrafficLightState.Red);
+        _ = adjacent.Observe(new Vec3(40f, 0f, 70f), north, static (_, _) => TrafficLightState.Red);
+        _ = adjacent.Observe(new Vec3(0f, 0f, -1f), north, static (_, _) => TrafficLightState.Red);
+        Check("traffic rule: adjacent-road pass keeps armed",
+            adjacent.Observe(new Vec3(0f, 0f, 0.5f), north, static (_, _) => TrafficLightState.Red).Outcome ==
+            TrafficRuleOutcome.Violated);
+
+        var elevated = new TrafficRuleTracker(new[] { approach });
+        _ = elevated.Observe(new Vec3(0f, 0f, -1f), north, static (_, _) => TrafficLightState.Red);
+        _ = elevated.Observe(new Vec3(0f, 10f, 70f), north, static (_, _) => TrafficLightState.Red);
+        _ = elevated.Observe(new Vec3(0f, 0f, -1f), north, static (_, _) => TrafficLightState.Red);
+        Check("traffic rule: elevated pass keeps armed",
+            elevated.Observe(new Vec3(0f, 0f, 0.5f), north, static (_, _) => TrafficLightState.Red).Outcome ==
+            TrafficRuleOutcome.Violated);
+
+        // A real drive past the line on the same lane still disarms, and only backing away re-arms.
+        var passed = new TrafficRuleTracker(new[] { approach });
+        _ = passed.Observe(new Vec3(0f, 0f, -1f), north, static (_, _) => TrafficLightState.Red);
+        _ = passed.Observe(new Vec3(0f, 0f, 70f), north, static (_, _) => TrafficLightState.Red);
+        Check("traffic rule: same-lane pass disarms",
+            passed.Observe(new Vec3(0f, 0f, 0.5f), north, static (_, _) => TrafficLightState.Red).Outcome ==
+            TrafficRuleOutcome.None);
+        _ = passed.Observe(new Vec3(0f, 0f, -20f), north, static (_, _) => TrafficLightState.Red);
+        Check("traffic rule: backing away re-arms after a real pass",
+            passed.Observe(new Vec3(0f, 0f, 0.5f), north, static (_, _) => TrafficLightState.Red).Outcome ==
+            TrafficRuleOutcome.Violated);
+
         var signalPlan = new TrafficSignalPlan {
             JunctionIds = new[] { 1, 2 },
             JunctionGroups = new[] { 0, 1 },
@@ -927,6 +1011,21 @@ internal static class ScoringTests {
             controller.GetGroupState(0, 1, 23.5f) == TrafficLightState.Green);
         Check("traffic rule: unknown group is red",
             controller.GetGroupState(0, 9, 0f) == TrafficLightState.Red);
+
+        var headPlan = new TrafficSignalPlan {
+            JunctionIds = new[] { 1, 2 },
+            JunctionGroups = new[] { 0, 1 },
+            GroupCount = 2,
+            Lights = new[] { new TrafficSignalLight { Group = 1 } },
+        };
+        var headController = new TrafficSignalController(new[] { headPlan }, 20f, 2f, 1f);
+        Check("traffic rule: light head delegates to group state",
+            headController.GetLightState(0, 0, 23.5f) == headController.GetGroupState(0, 1, 23.5f)
+            && headController.GetLightState(0, 0, 23.5f) == TrafficLightState.Green,
+            $"head={headController.GetLightState(0, 0, 23.5f)} " +
+            $"group={headController.GetGroupState(0, 1, 23.5f)}");
+        Check("traffic rule: invalid light head is red",
+            headController.GetLightState(0, 9, 0f) == TrafficLightState.Red);
     }
 
     static void StopPrecisionReward() {
@@ -1187,12 +1286,12 @@ internal static class ScoringTests {
         // Two lanes of the same signalised port (junction 7 / plan 0 / group 0) and one unrelated
         // port: the tracker dedupes to two approach groups.
         var approaches = new[] {
-            new TrafficRuleApproach(7, 0, 0, new Vec3(0f, 0f, 0f), new Vec3(0f, 0f, 1f)),
-            new TrafficRuleApproach(7, 0, 0, new Vec3(5f, 0f, 0f), new Vec3(0f, 0f, 1f)),
-            new TrafficRuleApproach(8, 1, 1, new Vec3(100f, 0f, 0f), new Vec3(1f, 0f, 0f)),
+            new TrafficRuleApproach(7, 0, 0, new Vec3(0f, 0f, 0f), new Vec3(0f, 0f, 1f), RoadLaneId: 0),
+            new TrafficRuleApproach(7, 0, 0, new Vec3(5f, 0f, 0f), new Vec3(0f, 0f, 1f), RoadLaneId: 1),
+            new TrafficRuleApproach(8, 1, 1, new Vec3(100f, 0f, 0f), new Vec3(1f, 0f, 0f), RoadLaneId: 2),
         };
         var tracker = new TrafficLightApproachTracker(approaches);
-        Check("approach tracker dedupes lanes", tracker.ApproachGroupCount == 2,
+        Check("approach tracker keeps every lane entry", tracker.ApproachGroupCount == 3,
             $"{tracker.ApproachGroupCount}");
 
         Vec3 heading = new(0f, 0f, 1f);
@@ -1211,6 +1310,20 @@ internal static class ScoringTests {
             new Vec3(0f, 0f, -20f), heading, static (_, _) => TrafficLightState.Green);
         Check("approach re-arms and fires green", second.Fired && second.State == TrafficLightState.Green,
             $"{second.Fired}/{second.State}");
+
+        // After a left/right turn `along` stays near the line but the car is far off to the side; the old
+        // `&& nearLane` guard never re-armed such an approach (it could never score that port again).
+        var turnTracker = new TrafficLightApproachTracker(approaches);
+        TrafficLightApproachResult turnFirst = turnTracker.Observe(
+            new Vec3(0f, 0f, -20f), heading, static (_, _) => TrafficLightState.Green);
+        Check("approach-turn first fires", turnFirst.Fired);
+        Check("approach-turn far aside does not fire",
+            !turnTracker.Observe(new Vec3(60f, 0f, 20f), heading,
+                static (_, _) => TrafficLightState.Green).Fired);
+        TrafficLightApproachResult turnSecond = turnTracker.Observe(
+            new Vec3(0f, 0f, -20f), heading, static (_, _) => TrafficLightState.Green);
+        Check("approach re-arms after a sideways turn", turnSecond.Fired,
+            $"fired={turnSecond.Fired} state={turnSecond.State}");
 
         // Lateral offset beyond the lane tolerance and opposite heading are ignored.
         var sideTracker = new TrafficLightApproachTracker(approaches);

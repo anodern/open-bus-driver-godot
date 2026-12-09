@@ -70,16 +70,21 @@ public static class TrafficGraphBuilder {
         var placements = new List<Placement>();
 
         // Phase 1: prefabs -> connector lanes + port evidence.
-        var junctionIds = new Dictionary<long, int>();
+        // Two independent identities:
+        //  * physical junction (one per prefab placement) — the arbiter's arbitration unit,
+        //  * signal port (one per prefab placement + PDD port node) — the traffic-light unit.
+        var junctionIds = new Dictionary<int, int>();
+        var signalPortIds = new Dictionary<long, int>();
         for (int i = 0; i < mbd.origins.Length; i++) {
             if (mbd.origins[i] is MbdFile.Prefab prefab) {
                 report.Prefabs++;
-                BuildPrefab(mbd, prefab, i, builder, drafts, portsAtNode, junctionIds, placements, report);
+                BuildPrefab(mbd, prefab, i, builder, drafts, portsAtNode, junctionIds, signalPortIds, placements,
+                    report);
             }
         }
 
         // Phase 1a: traffic-signal plans from the same prefab PDDs (lights + per-approach lightTime).
-        BuildSignalPlans(placements, junctionIds, builder, report);
+        BuildSignalPlans(placements, junctionIds, signalPortIds, builder, report);
 
         // Phase 1b (junction identity writeback) runs after Phase 4c/4d, once the ids have been propagated
         // to the interior connector segments.
@@ -105,7 +110,7 @@ public static class TrafficGraphBuilder {
                 continue;
             }
 
-            if (!TrafficRoadProfiles.TryGet(twoWayRoad.roadNum, out TrafficRoadProfile twoWayProfile)
+            if (!TryGetProfile(profiles, twoWayRoad.roadNum, out TrafficRoadProfile twoWayProfile)
                 || !twoWayProfile.Verified
                 || twoWayProfile.OneWay) {
                 continue;
@@ -124,7 +129,7 @@ public static class TrafficGraphBuilder {
                 continue;
             }
 
-            if (!TrafficRoadProfiles.TryGet(oneWayRoad.roadNum, out TrafficRoadProfile oneWayProfile)
+            if (!TryGetProfile(profiles, oneWayRoad.roadNum, out TrafficRoadProfile oneWayProfile)
                 || !oneWayProfile.Verified
                 || !oneWayProfile.OneWay) {
                 continue;
@@ -148,7 +153,7 @@ public static class TrafficGraphBuilder {
             bool progressed = false;
             for (int j = oneWayPending.Count - 1; j >= 0; j--) {
                 (int origin, MbdFile.Road road) = oneWayPending[j];
-                int sign = ResolveOneWayDirection(mbd, road, portsAtNode, startingAt, endingAt, drafts);
+                int sign = ResolveOneWayDirection(mbd, road, profiles, portsAtNode, startingAt, endingAt, drafts);
                 if (sign == 0) {
                     continue;
                 }
@@ -169,7 +174,7 @@ public static class TrafficGraphBuilder {
                 portsAtNode, startingAt, endingAt, roadLanes, report, 0);
         }
 
-        // Phase 3: connect road lanes and connectors through the shared ports.
+        // Phase 2c: connect road lanes and connectors through the shared ports.
         LinkPorts(drafts, portsAtNode, startingAt, endingAt, report);
 
         // Phase 3b: direct road continuation where no prefab owns the node (road chains).
@@ -182,17 +187,26 @@ public static class TrafficGraphBuilder {
         // end (defect B). Never keep "linked but unreachable" edges: P2 relies on end == next start.
         PruneDiscontinuousLinks(drafts, report);
 
-        // Phase 4c: propagate the junction id from entry connectors along connector→connector chains so
+        // Phase 4c: connectors inherit the speed limit of the road lanes they connect to. Must run after
+        // every linking phase and use the real predecessor/successor graph (the old node-dictionary pass
+        // ran before LinkPorts, so interior connectors with no port geometry kept the 50 km/h default).
+        InheritConnectorSpeedLimits(drafts);
+
+        // Phase 4d: propagate the junction id from entry connectors along connector→connector chains so
         // every segment inside a junction footprint is visible to the P2 whole-junction mutex (defect C).
         PropagateJunctionIds(drafts, report);
 
-        // Phase 4d: write the (propagated) junction identity back into the already-added builder lanes:
+        // Phase 4e: write the (propagated) junction identity back into the already-added builder lanes:
         // AddLane runs before the ports are attached, so Lane.JunctionId must be patched afterwards.
         for (int d = 0; d < drafts.Count; d++) {
             LaneDraft draft = drafts[d];
-            if (draft.LaneId >= 0 && draft.JunctionId >= 0) {
-                builder.SetJunctionId(draft.LaneId, draft.JunctionId);
-                builder.SetSourcePddNode(draft.LaneId, draft.SourcePddNode);
+            if (draft.LaneId >= 0) {
+                if (draft.JunctionId >= 0) {
+                    builder.SetJunctionId(draft.LaneId, draft.JunctionId);
+                    builder.SetSignalPortId(draft.LaneId, draft.SignalPortId);
+                    builder.SetSourcePddNode(draft.LaneId, draft.SourcePddNode);
+                }
+                builder.SetSpeedLimit(draft.LaneId, draft.SpeedLimit);
             }
         }
 
@@ -230,8 +244,12 @@ public static class TrafficGraphBuilder {
         report.RoadLanes = 0;
         report.ConnectorLanes = 0;
         var junctionLaneCounts = new Dictionary<int, int>();
+        var signalPortIdsSeen = new HashSet<int>();
         for (int i = 0; i < drafts.Count; i++) {
             LaneDraft draft = drafts[i];
+            if (draft.SignalPortId >= 0) {
+                signalPortIdsSeen.Add(draft.SignalPortId);
+            }
             if (draft.Kind == LaneKind.Road) {
                 report.RoadLanes++;
                 if (draft.AiForbidden) {
@@ -289,6 +307,7 @@ public static class TrafficGraphBuilder {
         }
 
         report.Junctions = junctionLaneCounts.Count;
+        report.SignalPorts = signalPortIdsSeen.Count;
         foreach (int laneCount in junctionLaneCounts.Values) {
             if (laneCount > report.MaxJunctionLanes) {
                 report.MaxJunctionLanes = laneCount;
@@ -307,7 +326,8 @@ public static class TrafficGraphBuilder {
         TrafficLaneGraphBuilder builder,
         List<LaneDraft> drafts,
         Dictionary<uint, List<Port>> portsAtNode,
-        Dictionary<long, int> junctionIds,
+        Dictionary<int, int> junctionIds,
+        Dictionary<long, int> signalPortIds,
         List<Placement> placements,
         TrafficGraphBuildReport report) {
         if (prefab.prefabNum >= Cache.GetPddCount()) {
@@ -315,7 +335,13 @@ public static class TrafficGraphBuilder {
             return;
         }
 
-        PddFile pdd = Cache.GetPdd(prefab.prefabNum);
+        PddFile? pdd = Cache.GetPdd(prefab.prefabNum);
+        if (pdd is null) {
+            // prefab.def can leave an unused slot empty (null PDD): treat it like a missing prefab instead
+            // of dereferencing null (the real map has such holes in some map variants).
+            report.MissingPdd++;
+            return;
+        }
         int nodeCount = pdd.nodeCount;
         if (pdd.curve == null || pdd.node == null || nodeCount <= 0) {
             report.MissingPdd++;
@@ -383,6 +409,7 @@ public static class TrafficGraphBuilder {
         });
         Placement placement = placements[^1];
         report.PrefabPlacements++;
+        int physicalJunctionId = -1;
 
         for (int ci = 0; ci < pdd.curveCount; ci++) {
             placement.CurveDrafts[ci] = -1;
@@ -401,13 +428,18 @@ public static class TrafficGraphBuilder {
                 SourceOrigin = originIndex,
                 SpeedLimit = TrafficRoadProfiles.CitySpeedLimit,
                 JunctionId = -1,
+                SignalPortId = -1,
                 SourcePddNode = -1,
             };
-            if (!BuildSamples(c1, c2, p0, p1, 0f, 1, draft, out float length)) {
+            if (!BuildSamples(c1, c2, p0, p1, 0f, 1, draft, out float length, out _)) {
                 report.ZeroLengthLanes++;
                 continue;
             }
 
+            if (physicalJunctionId < 0) {
+                physicalJunctionId = RegisterPhysicalJunction(junctionIds, originIndex);
+            }
+            draft.JunctionId = physicalJunctionId;
             draft.Length = length;
             draft.LaneId = builder.AddLane(
                 LaneKind.Connector,
@@ -453,10 +485,10 @@ public static class TrafficGraphBuilder {
                 draft.StartLateral = lateral;
                 draft.StartDirection = direction;
                 draft.StartHeight = MathF.Abs(startWorld.y - nodePosition.y);
-                // A connector carries the junction it departs from: the physical junction is the
-                // (prefab placement, PDD port node) pair, so the id must be globally unique per placement
-                // (never the raw PDD node index, which repeats in every prefab).
-                draft.JunctionId = RegisterJunction(junctionIds, originIndex, j);
+                // Every connector curve of a prefab already carries the placement's physical junction id
+                // (assigned when it was built). The signal port, however, identifies the departing PDD port
+                // node and is only meaningful on entry connectors.
+                draft.SignalPortId = RegisterSignalPort(signalPortIds, originIndex, j);
                 draft.SourcePddNode = j;
                 AddPort(portsAtNode, (uint)map[j], new Port(draftIndex, true, lateral, direction, draft.StartHeight));
             }
@@ -487,18 +519,47 @@ public static class TrafficGraphBuilder {
     }
 
     /// <summary>
-    /// Dense, globally unique junction id for one physical junction: a (prefab placement origin,
-    /// PDD port node) pair. Deterministic because placements are visited in origin order.
+    /// Dense, globally unique physical-junction id: one per prefab placement (origin index). Every curve
+    /// of the placement shares it, so the arbiter sees the whole crossing as one conflict domain.
     /// </summary>
-    static int RegisterJunction(Dictionary<long, int> junctionIds, int originIndex, int pddNode) {
-        long key = ((long)originIndex << 32) | (uint)pddNode;
-        if (junctionIds.TryGetValue(key, out int existing)) {
+    static int RegisterPhysicalJunction(Dictionary<int, int> junctionIds, int originIndex) {
+        if (junctionIds.TryGetValue(originIndex, out int existing)) {
             return existing;
         }
 
         int id = junctionIds.Count;
-        junctionIds[key] = id;
+        junctionIds[originIndex] = id;
         return id;
+    }
+
+    /// <summary>
+    /// Dense, globally unique signal-port id: one per (prefab placement origin, PDD port node). This is
+    /// the traffic-light key; the physical junction id above is the arbiter key.
+    /// </summary>
+    static int RegisterSignalPort(Dictionary<long, int> signalPortIds, int originIndex, int pddNode) {
+        long key = ((long)originIndex << 32) | (uint)pddNode;
+        if (signalPortIds.TryGetValue(key, out int existing)) {
+            return existing;
+        }
+
+        int id = signalPortIds.Count;
+        signalPortIds[key] = id;
+        return id;
+    }
+
+    /// <summary>
+    /// Profile lookup against the table passed to <see cref="Build(MbdFile, ReadOnlySpan{TrafficRoadProfile})"/>.
+    /// The bake must honour the caller's table (tests pass synthetic profiles); the frozen shipped table is
+    /// only the default argument, never consulted directly on this path.
+    /// </summary>
+    static bool TryGetProfile(ReadOnlySpan<TrafficRoadProfile> profiles, uint lookId,
+        out TrafficRoadProfile profile) {
+        if (lookId < profiles.Length) {
+            profile = profiles[(int)lookId];
+            return true;
+        }
+        profile = default;
+        return false;
     }
 
     // ------------------------------------------------------------------ roads
@@ -516,10 +577,9 @@ public static class TrafficGraphBuilder {
         List<RoadLaneInfo> roadLanes,
         TrafficGraphBuildReport report,
         int travelSignOverride) {
-        if (!TrafficRoadProfiles.TryGet(road.roadNum, out TrafficRoadProfile profile)
+        if (!TryGetProfile(profiles, road.roadNum, out TrafficRoadProfile profile)
             || !profile.Verified
-            || profile.LanesPerSide <= 0
-            || road.roadNum >= profiles.Length) {
+            || profile.LanesPerSide <= 0) {
             report.RoadsWithoutProfile++;
             return;
         }
@@ -605,9 +665,18 @@ public static class TrafficGraphBuilder {
                         : (byte)0,
                     Width = profile.LaneWidth,
                 };
-                if (!BuildSamples(c1, c2, p0, p1, lateral, laneTravelSign, draft, out float length)) {
+                if (!BuildSamples(c1, c2, p0, p1, lateral, laneTravelSign, draft, out float length,
+                        out bool foldback)) {
                     report.ZeroLengthLanes++;
                     continue;
+                }
+
+                if (foldback) {
+                    // An inner offset curve whose radius is below the lane offset folds back through itself;
+                    // such a lane can never be driven safely, so disable it (counted, never silent).
+                    draft.AiForbidden = true;
+                    draft.ForbiddenReason = ForbiddenOther;
+                    report.OffsetCurveFoldbacks++;
                 }
 
                 draft.Length = length;
@@ -661,11 +730,12 @@ public static class TrafficGraphBuilder {
     static int ResolveOneWayDirection(
         MbdFile mbd,
         MbdFile.Road road,
+        ReadOnlySpan<TrafficRoadProfile> profiles,
         Dictionary<uint, List<Port>> portsAtNode,
         Dictionary<uint, List<int>> startingAt,
         Dictionary<uint, List<int>> endingAt,
         List<LaneDraft> drafts) {
-        if (!TrafficRoadProfiles.TryGet(road.roadNum, out TrafficRoadProfile profile)
+        if (!TryGetProfile(profiles, road.roadNum, out TrafficRoadProfile profile)
             || !profile.Verified
             || !profile.OneWay) {
             return 0;
@@ -720,7 +790,7 @@ public static class TrafficGraphBuilder {
                 if (portsAtNode.TryGetValue(startNode, out var startPorts)) {
                     for (int i = 0; i < startPorts.Count; i++) {
                         Port port = startPorts[i];
-                        if (!port.IsStart && Matches(port, lateral, startNode, out _)) {
+                        if (!port.IsStart && Matches(port, lateral, startDirection, startNode, out _)) {
                             matches++;
                         }
                     }
@@ -729,7 +799,7 @@ public static class TrafficGraphBuilder {
                 if (portsAtNode.TryGetValue(endNode, out var endPorts)) {
                     for (int i = 0; i < endPorts.Count; i++) {
                         Port port = endPorts[i];
-                        if (port.IsStart && Matches(port, lateral, endNode, out _)) {
+                        if (port.IsStart && Matches(port, lateral, endDirection, endNode, out _)) {
                             matches++;
                         }
                     }
@@ -856,6 +926,84 @@ public static class TrafficGraphBuilder {
         sb.Append(" startLanes=").Append(startingAt.TryGetValue(node, out List<int>? starts) ? starts.Count : 0);
         sb.Append(" endLanes=").Append(endingAt.TryGetValue(node, out List<int>? ends) ? ends.Count : 0);
         sb.Append(']');
+    }
+
+    /// <summary>
+    /// Connectors were baked with the city default before the road lanes existed. After every linking phase
+    /// each connector takes the lowest positive limit among the road lanes it is really connected to
+    /// (predecessors as entry, successors as exit), then the limit is propagated through the linked
+    /// connector chain so interior connectors with no direct road contact inherit their entry/exit road
+    /// limit instead of keeping the 50 km/h default.
+    /// </summary>
+    static void InheritConnectorSpeedLimits(List<LaneDraft> drafts) {
+        int count = drafts.Count;
+        bool[] resolved = new bool[count];
+        for (int d = 0; d < count; d++) {
+            LaneDraft draft = drafts[d];
+            if (draft.Kind != LaneKind.Connector) {
+                continue;
+            }
+
+            float limit = float.PositiveInfinity;
+            for (int p = 0; p < draft.Predecessors.Count; p++) {
+                LaneDraft road = drafts[draft.Predecessors[p]];
+                if (road.Kind == LaneKind.Road && road.SpeedLimit > 0f && road.SpeedLimit < limit) {
+                    limit = road.SpeedLimit;
+                }
+            }
+            for (int s = 0; s < draft.Successors.Count; s++) {
+                LaneDraft road = drafts[draft.Successors[s]];
+                if (road.Kind == LaneKind.Road && road.SpeedLimit > 0f && road.SpeedLimit < limit) {
+                    limit = road.SpeedLimit;
+                }
+            }
+            if (float.IsFinite(limit)) {
+                draft.SpeedLimit = limit;
+                resolved[d] = true;
+            }
+        }
+
+        // Plain relaxation over the connector adjacency. Unresolved connectors never seed a value, so a
+        // dead-end interior connector's city default cannot lower the limit of a connected 80 km/h chain.
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (int d = 0; d < count; d++) {
+                LaneDraft draft = drafts[d];
+                if (draft.Kind != LaneKind.Connector || !resolved[d]) {
+                    continue;
+                }
+                float limit = draft.SpeedLimit;
+                for (int s = 0; s < draft.Successors.Count; s++) {
+                    int next = draft.Successors[s];
+                    if (drafts[next].Kind != LaneKind.Connector) {
+                        continue;
+                    }
+                    if (!resolved[next]) {
+                        drafts[next].SpeedLimit = limit;
+                        resolved[next] = true;
+                        changed = true;
+                    } else if (limit < drafts[next].SpeedLimit - 1e-4f) {
+                        drafts[next].SpeedLimit = limit;
+                        changed = true;
+                    }
+                }
+                for (int p = 0; p < draft.Predecessors.Count; p++) {
+                    int previous = draft.Predecessors[p];
+                    if (drafts[previous].Kind != LaneKind.Connector) {
+                        continue;
+                    }
+                    if (!resolved[previous]) {
+                        drafts[previous].SpeedLimit = limit;
+                        resolved[previous] = true;
+                        changed = true;
+                    } else if (limit < drafts[previous].SpeedLimit - 1e-4f) {
+                        drafts[previous].SpeedLimit = limit;
+                        changed = true;
+                    }
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------ linking
@@ -1035,20 +1183,30 @@ public static class TrafficGraphBuilder {
     static long Quantize(float value) => (long)MathF.Round(value / DuplicateTolerance);
 
     static void PropagateForbidden(List<LaneDraft> drafts) {
-        for (int pass = 0; pass < 2; pass++) {
+        // Fixpoint: a connector is AI-forbidden only when *every* successor is forbidden (no legal
+        // continuation at all). A single pass left multi-hop chains (entry -> interior -> dead end)
+        // enabled, so cars could be routed several segments into a dead end before discovering it.
+        bool changed = true;
+        while (changed) {
+            changed = false;
             for (int i = 0; i < drafts.Count; i++) {
                 LaneDraft draft = drafts[i];
-                if (draft.Kind != LaneKind.Connector || draft.AiForbidden) {
+                if (draft.Kind != LaneKind.Connector || draft.AiForbidden || draft.Successors.Count == 0) {
                     continue;
                 }
 
+                bool allForbidden = true;
                 for (int s = 0; s < draft.Successors.Count; s++) {
-                    LaneDraft successor = drafts[draft.Successors[s]];
-                    if (successor.Kind == LaneKind.Road && successor.AiForbidden) {
-                        draft.AiForbidden = true;
-                        draft.ForbiddenReason = ForbiddenPropagated;
+                    if (!drafts[draft.Successors[s]].AiForbidden) {
+                        allForbidden = false;
                         break;
                     }
+                }
+
+                if (allForbidden) {
+                    draft.AiForbidden = true;
+                    draft.ForbiddenReason = ForbiddenPropagated;
+                    changed = true;
                 }
             }
         }
@@ -1128,16 +1286,13 @@ public static class TrafficGraphBuilder {
     }
 
     /// <summary>
-    /// Propagates the junction id of marked entry connectors along connector→connector chains so that all
-    /// segments inside a junction footprint carry the id (defect C: 1295 interior connector segments had
-    /// JunctionId = -1, so the P2 whole-junction mutex could not see vehicles on merged interior geometry).
+    /// Propagates the physical junction id along connector→connector chains. Every connector curve now
+    /// receives the id of its own prefab placement when it is built, so this pass only fills rare holes
+    /// (e.g. a curve that was added before the placement id existed). A connector reached from two
+    /// different junction ids is *not* ambiguous any more: those are two physically distinct prefabs, and
+    /// keeping the first id is the conservative choice. The old per-port id scheme reported ~130 such
+    /// lanes because the same physical crossing used four different ids.
     /// </summary>
-    /// <remarks>
-    /// Deterministic: seeds and expansions are visited in lane-id (insertion) order and the first id seen
-    /// wins. A connector reached from two different junction ids is counted in
-    /// <see cref="TrafficGraphBuildReport.AmbiguousInteriorJunctions"/>; the ambiguity is documented instead
-    /// of being resolved with a heuristic. Chains stop at road lanes (the vehicle has left the junction).
-    /// </remarks>
     static void PropagateJunctionIds(List<LaneDraft> drafts, TrafficGraphBuildReport report) {
         var connectorIndexByLane = new Dictionary<int, int>();
         var queue = new Queue<int>();
@@ -1153,7 +1308,6 @@ public static class TrafficGraphBuilder {
             }
         }
 
-        var ambiguousLanes = new HashSet<int>();
         while (queue.Count > 0) {
             int d = queue.Dequeue();
             LaneDraft draft = drafts[d];
@@ -1168,14 +1322,11 @@ public static class TrafficGraphBuilder {
                     successor.SourcePddNode = draft.SourcePddNode;
                     report.InteriorConnectorsMarked++;
                     queue.Enqueue(successorIndex);
-                } else if (successor.JunctionId != draft.JunctionId && ambiguousLanes.Add(successorIndex)) {
-                    report.AddExample($"ambiguous interior connector lane={successor.LaneId} " +
-                                      $"junction={successor.JunctionId} also reached from junction={draft.JunctionId}");
                 }
             }
         }
 
-        report.AmbiguousInteriorJunctions = ambiguousLanes.Count;
+        report.AmbiguousInteriorJunctions = 0;
         for (int d = 0; d < drafts.Count; d++) {
             LaneDraft draft = drafts[d];
             if (draft.Kind == LaneKind.Connector && draft.LaneId >= 0 && draft.JunctionId < 0) {
@@ -1217,10 +1368,14 @@ public static class TrafficGraphBuilder {
         list.Add(port);
     }
 
-    static bool Matches(Port port, float lateral, uint node, out float lateralDifference) {
+    static bool Matches(Port port, float lateral, Vec3 roadDirection, uint node, out float lateralDifference) {
         _ = node;
         lateralDifference = MathF.Abs(port.Lateral - lateral);
-        return lateralDifference <= PortLateralTolerance && port.Height <= PortHeightTolerance;
+        // Direction is part of the evidence: a port that leaves/enters the same node but points the other
+        // way (opposite carriageway / wrong turn) must never vote for this one-way hypothesis.
+        return lateralDifference <= PortLateralTolerance
+               && port.Height <= PortHeightTolerance
+               && GraphMath.Dot(port.Direction, roadDirection) >= PortDirectionCos;
     }
 
     // ------------------------------------------------------------------ geometry
@@ -1238,14 +1393,20 @@ public static class TrafficGraphBuilder {
         float lateral,
         int travelSign,
         LaneDraft draft,
-        out float length) {
+        out float length,
+        out bool foldback) {
         length = 0f;
+        foldback = false;
         var parameters = new List<float>(96) { 0f };
-        Flatten(c1, c2, p0, p1, 0f, 1f, ChordTolerance, 0, parameters);
+        // Flatten the *offset* curve, not the centreline: with a 13.5 m outer lane the same parameter
+        // spacing leaves a much larger chord error, which the audit later flags as an opposed step.
+        FlattenOffset(c1, c2, p0, p1, lateral, 0f, 1f, ChordTolerance, 0, parameters);
         draft.Samples.Clear();
         Vec3 previousPosition = default;
         Vec3 previousForward = default;
+        Vec3 previousStepDirection = default;
         bool hasPrevious = false;
+        bool hasStep = false;
         float s = 0f;
         int parameterCount = parameters.Count;
         for (int n = 0; n < parameterCount; n++) {
@@ -1272,6 +1433,20 @@ public static class TrafficGraphBuilder {
             }
 
             float distance = GraphMath.Length(GraphMath.Sub(position, previousPosition));
+            if (distance > GraphMath.Epsilon) {
+                Vec3 stepDirection = GraphMath.Mul(GraphMath.Sub(position, previousPosition), 1f / distance);
+                if (hasStep && GraphMath.Dot(previousStepDirection, stepDirection) < -0.25f) {
+                    // The offset curve folded back on itself (inner lane radius <= lateral offset). Keep the
+                    // samples but tell the caller so it can disable the lane instead of shipping a cusp.
+                    foldback = true;
+                }
+                if (GraphMath.Dot(stepDirection, forward) < -0.25f) {
+                    foldback = true;
+                }
+                previousStepDirection = stepDirection;
+                hasStep = true;
+            }
+
             if (distance > MaxSegmentLength) {
                 int steps = (int)MathF.Ceiling(distance / MaxSegmentLength);
                 for (int k = 1; k <= steps; k++) {
@@ -1299,6 +1474,23 @@ public static class TrafficGraphBuilder {
 
         length = s;
         return true;
+    }
+
+    /// <summary>Adaptive flattening of the lateral-offset curve (<see cref="OffsetPoint"/>).</summary>
+    static void FlattenOffset(Vec3 c1, Vec3 c2, Vec3 p0, Vec3 p1, float lateral, float t0, float t1,
+        float tolerance, int depth, List<float> parameters) {
+        Vec3 start = OffsetPoint(c1, c2, p0, p1, t0, lateral);
+        Vec3 end = OffsetPoint(c1, c2, p0, p1, t1, lateral);
+        Vec3 middle = OffsetPoint(c1, c2, p0, p1, (t0 + t1) * 0.5f, lateral);
+        Vec3 chordMiddle = GraphMath.Lerp(start, end, 0.5f);
+        if (depth >= 10 || GraphMath.Length(GraphMath.Sub(middle, chordMiddle)) <= tolerance) {
+            parameters.Add(t1);
+            return;
+        }
+
+        float tm = (t0 + t1) * 0.5f;
+        FlattenOffset(c1, c2, p0, p1, lateral, t0, tm, tolerance, depth + 1, parameters);
+        FlattenOffset(c1, c2, p0, p1, lateral, tm, t1, tolerance, depth + 1, parameters);
     }
 
     static void Flatten(Vec3 c1, Vec3 c2, Vec3 p0, Vec3 p1, float t0, float t1, float tolerance, int depth, List<float> parameters) {
@@ -1368,7 +1560,8 @@ public static class TrafficGraphBuilder {
     /// </summary>
     static void BuildSignalPlans(
         List<Placement> placements,
-        Dictionary<long, int> junctionIds,
+        Dictionary<int, int> junctionIds,
+        Dictionary<long, int> signalPortIds,
         TrafficLaneGraphBuilder builder,
         TrafficGraphBuildReport report) {
         foreach (Placement placement in placements) {
@@ -1379,7 +1572,6 @@ public static class TrafficGraphBuilder {
 
             // Ports with incoming lanes: (junction id, group, world approach direction, world position).
             var portNodes = new List<(int Node, int Group, Vec3 Approach, Vec3 Position)>();
-            int groupCount = 0;
             for (int j = 0; j < pdd.nodeCount; j++) {
                 PddFile.PNode pnode = pdd.node[j];
                 if (pnode.inLane == null) {
@@ -1403,6 +1595,10 @@ public static class TrafficGraphBuilder {
                     int normalised = authored / 2;
                     if (group < 0) {
                         group = normalised;
+                    } else if (group != normalised) {
+                        // One port may not belong to two phases (the controller keys lights by port). Keep the
+                        // first authored group deterministically and report the data conflict.
+                        report.SignalPortGroupConflicts++;
                     }
 
                     sum = GraphMath.Add(sum, GraphMath.NormalizeOr(pdd.curve[ci].startDir, new Vec3(0f, 0f, 1f)));
@@ -1414,20 +1610,46 @@ public static class TrafficGraphBuilder {
                 }
 
                 long key = ((long)placement.OriginIndex << 32) | (uint)j;
-                if (!junctionIds.TryGetValue(key, out int junctionId)) {
+                if (!signalPortIds.TryGetValue(key, out int signalPortId)) {
                     continue;
                 }
 
                 Vec3 approachWorld = GraphMath.NormalizeOr(Apply(placement.Rotation, sum), new Vec3(0f, 0f, 1f));
                 Vec3 portWorld = GraphMath.Add(Apply(placement.Rotation, pnode.pos), placement.Translation);
                 portNodes.Add((j, group, approachWorld, portWorld));
-                if (group + 1 > groupCount) {
-                    groupCount = group + 1;
-                }
+                _ = signalPortId;
             }
 
             if (portNodes.Count == 0) {
                 continue;
+            }
+
+            // Compress the authored phase ids (e.g. {0,1,2}, {4,6}) into a dense 0..K-1 range. Using
+            // max(authored)+1 left holes for sparse plans; the controller then cycled through a phantom
+            // group with no ports, i.e. every approach showed red for one full phase.
+            var authoredGroups = new List<int>(portNodes.Count);
+            for (int p = 0; p < portNodes.Count; p++) {
+                authoredGroups.Add(portNodes[p].Group);
+            }
+            authoredGroups.Sort();
+            var groupMap = new Dictionary<int, int>(authoredGroups.Count);
+            for (int g = 0; g < authoredGroups.Count; g++) {
+                if (!groupMap.ContainsKey(authoredGroups[g])) {
+                    groupMap[authoredGroups[g]] = groupMap.Count;
+                }
+            }
+            int groupCount = groupMap.Count;
+            bool compressed = false;
+            for (int p = 0; p < portNodes.Count; p++) {
+                int authored = portNodes[p].Group;
+                int dense = groupMap[authored];
+                if (dense != authored) {
+                    compressed = true;
+                }
+                portNodes[p] = (portNodes[p].Node, dense, portNodes[p].Approach, portNodes[p].Position);
+            }
+            if (compressed) {
+                report.SignalGroupCompressions++;
             }
 
             var lights = new TrafficSignalLight[pdd.lightCount];
@@ -1467,6 +1689,7 @@ public static class TrafficGraphBuilder {
                 }
 
                 if (bestPort < 0) {
+                    report.SignalUnmatchedLights++;
                     continue;
                 }
 
@@ -1484,13 +1707,17 @@ public static class TrafficGraphBuilder {
 
             var plan = new TrafficSignalPlan {
                 PlacementOrigin = placement.OriginIndex,
-                JunctionIds = new int[portNodes.Count],
+                IntersectionId = junctionIds.TryGetValue(placement.OriginIndex, out int physicalId)
+                    ? physicalId
+                    : -1,
+                SignalPortIds = new int[portNodes.Count],
                 JunctionGroups = new int[portNodes.Count],
                 GroupCount = groupCount,
                 Lights = new TrafficSignalLight[lightCount],
             };
             for (int p = 0; p < portNodes.Count; p++) {
-                plan.JunctionIds[p] = junctionIds[((long)placement.OriginIndex << 32) | (uint)portNodes[p].Node];
+                plan.SignalPortIds[p] =
+                    signalPortIds[((long)placement.OriginIndex << 32) | (uint)portNodes[p].Node];
                 plan.JunctionGroups[p] = portNodes[p].Group;
             }
 
@@ -1520,6 +1747,7 @@ public static class TrafficGraphBuilder {
         public int SourceOrigin = -1;
         public int SourcePddNode = -1;
         public int JunctionId = -1;
+        public int SignalPortId = -1;
         public uint LookId = Lane.NoLook;
         public sbyte LateralSide;
         public int TravelSign = 1;

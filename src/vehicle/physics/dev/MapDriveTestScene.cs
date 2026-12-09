@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using BusDriver.ConsoleHosts;
 using BusDriver.Core;
 using BusDriver.Core.fs;
+using BusDriver.Traffic.Dev.Map;
 using Godot;
 using BusDriver.UI.Touch;
 using BusDriver.UI.Vehicle;
@@ -541,6 +542,10 @@ public partial class MapDriveTestScene : Node3D, IVehicleConsoleHost {
         _vehicle.GlobalPosition = new Vector3(far.X, _vehicle.GlobalPosition.Y + 5f, far.Z);
         _vehicle.LinearVelocity = Vector3.Zero;
         _vehicle.AngularVelocity = Vector3.Zero;
+        // Teleport: let the traffic layer drop retention leases of the abandoned area.
+        if (GetTree().CurrentScene?.GetNodeOrNull<TrafficMapAttachment>("TrafficIntegration") is { } traffic) {
+            traffic.NotifyPlayerTeleported();
+        }
 
         await AwaitChunksStableAsync(360, 1200);
 

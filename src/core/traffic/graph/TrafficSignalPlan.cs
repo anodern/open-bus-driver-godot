@@ -41,19 +41,29 @@ public struct TrafficSignalLight {
 public sealed class TrafficSignalPlan {
     /// <summary>MBD origin index of the prefab placement (stable per map).</summary>
     public int PlacementOrigin;
-    /// <summary>Sim junction ids of the prefab's signalised ports (one per port with incoming lanes).</summary>
-    public int[] JunctionIds = Array.Empty<int>();
-    /// <summary>Normalised phase group of each entry in <see cref="JunctionIds"/>.</summary>
+    /// <summary>Physical junction id of the placement (arbiter key); -1 when the placement has no lanes.</summary>
+    public int IntersectionId = -1;
+    /// <summary>
+    /// Dense signal-port ids of the prefab's signalised ports (one per port with incoming lanes).
+    /// Traffic lights and rule tracking key on these, not on the physical junction id.
+    /// </summary>
+    public int[] SignalPortIds = Array.Empty<int>();
+    /// <summary>Backwards-compatible alias for <see cref="SignalPortIds"/> (older tests/docs call it junctions).</summary>
+    public int[] JunctionIds {
+        get => SignalPortIds;
+        set => SignalPortIds = value ?? Array.Empty<int>();
+    }
+    /// <summary>Normalised phase group of each entry in <see cref="SignalPortIds"/>.</summary>
     public int[] JunctionGroups = Array.Empty<int>();
     /// <summary>Number of distinct phase groups (1..3).</summary>
     public int GroupCount;
     /// <summary>Light heads of this intersection, world space.</summary>
     public TrafficSignalLight[] Lights = Array.Empty<TrafficSignalLight>();
 
-    /// <summary>Group of a junction id, or -1 when the junction does not belong to this plan.</summary>
-    public int GroupOfJunction(int junctionId) {
-        for (int i = 0; i < JunctionIds.Length; i++) {
-            if (JunctionIds[i] == junctionId) {
+    /// <summary>Group of a signal port, or -1 when the port does not belong to this plan.</summary>
+    public int GroupOfSignalPort(int signalPortId) {
+        for (int i = 0; i < SignalPortIds.Length; i++) {
+            if (SignalPortIds[i] == signalPortId) {
                 return JunctionGroups[i];
             }
         }
@@ -61,6 +71,10 @@ public sealed class TrafficSignalPlan {
         return -1;
     }
 
+    /// <summary>Backwards-compatible alias for <see cref="GroupOfSignalPort"/>.</summary>
+    public int GroupOfJunction(int junctionId) => GroupOfSignalPort(junctionId);
+
     public override string ToString() =>
-        $"placement={PlacementOrigin} junctions={JunctionIds.Length} groups={GroupCount} lights={Lights.Length}";
+        $"placement={PlacementOrigin} intersection={IntersectionId} ports={SignalPortIds.Length} " +
+        $"groups={GroupCount} lights={Lights.Length}";
 }

@@ -31,10 +31,14 @@ public sealed class TrafficWorld {
     private readonly LaneTable _lanes;
     private readonly VehicleStore _vehicles;
     private readonly LaneOccupancy _occupancy;
+    /// <summary>Separate snapshot for <see cref="AuditOverlaps"/> so diagnostics never clobber the live occupancy.</summary>
+    private readonly LaneOccupancy _auditOccupancy;
     private readonly ObstacleProjector _projector;
     private readonly JunctionArbiter _arbiter;
     private readonly ITrafficJobExecutor _executor;
     private readonly DecisionBody _decisionBody;
+    private readonly IntentBody _intentBody;
+    private readonly PublishBody _publishBody;
 
     private TrafficEvent[] _events;
     private int _eventCount;
@@ -52,8 +56,13 @@ public sealed class TrafficWorld {
     private readonly int[] _bucketCursor;
     private readonly int[] _bucketSlots;
     private readonly float[] _limit;
-    private readonly float[] _obstacleLimit;
-
+    /// <summary>Lanes whose <see cref="_limit"/> entry was painted in the current/previous tick (dirty reset).</summary>
+    private readonly int[] _dirtyStamp;
+    private readonly List<int> _dirtyLanes = new();
+    private readonly List<int> _bucketLanes = new();
+    private int _dirtyStampValue = 1;
+    private PoseSnapshot[] _publishTarget = Array.Empty<PoseSnapshot>();
+    private int _intentTick;
 
     private TrafficTickStats _stats;
     private TrafficTickOutput _output;
@@ -77,10 +86,13 @@ public sealed class TrafficWorld {
         _lanes = LaneTable.Build(source);
         _vehicles = new VehicleStore(Math.Max(1, settings.MaxVehicles));
         _occupancy = new LaneOccupancy(_lanes, settings);
+        _auditOccupancy = new LaneOccupancy(_lanes, settings);
         _projector = new ObstacleProjector(_lanes, settings);
         _arbiter = new JunctionArbiter(_lanes, settings);
         _executor = executor ?? TrafficJobExecutors.Create(settings.Workers, settings.MinVehiclesForParallel);
         _decisionBody = new DecisionBody(this);
+        _intentBody = new IntentBody(this);
+        _publishBody = new PublishBody(this);
 
         // Sizing note: events/pending despawns are per-tick bounded by the vehicle capacity, so
         // preallocating them here keeps spawn/despawn churn at 0 B/tick in steady state.
@@ -95,7 +107,10 @@ public sealed class TrafficWorld {
         _bucketCursor = new int[laneCount];
         _bucketSlots = new int[Math.Max(1, settings.MaxVehicles)];
         _limit = new float[laneCount];
-        _obstacleLimit = new float[laneCount];
+        // A freshly allocated array is 0, which would read as a hard "no advance" barrier. Every lane starts
+        // unpainted (no accepted tail) and is reset back to this sentinel after each commit's dirty pass.
+        Array.Fill(_limit, float.PositiveInfinity);
+        _dirtyStamp = new int[laneCount];
 
 
         _pendingDespawns = new TrafficId[Math.Max(64, Math.Min(settings.MaxVehicles + 64, 8192))];
@@ -198,6 +213,28 @@ public sealed class TrafficWorld {
             if (followerGap < _settings.DefaultMinGap) {
                 return -3;
             }
+            // Predecessor lane(s): a body shorter than the lane always has tail >= 0, but keep the seam
+            // check for long-body / clamped requests: the car behind in *any* feeding predecessor would be
+            // hit by the tail. A merge can have several predecessors, so the old single-pick check let a
+            // car spawn on top of one that was not the lowest-id predecessor.
+            if (tail < _settings.DefaultMinGap) {
+                int predCount = _lanes.PredCount[frontLane];
+                for (int p = 0; p < predCount; p++) {
+                    int predecessor = _lanes.Pred(frontLane, p);
+                    if (predecessor < 0 || _lanes.LaneLength[predecessor] <= 0f) {
+                        continue;
+                    }
+                    float predecessorGap = _occupancy.FollowerGap(predecessor, _lanes.LaneLength[predecessor]);
+                    if (predecessorGap < _settings.DefaultMinGap - tail) {
+                        return -3;
+                    }
+                }
+            }
+        }
+        // Same-tick placement guard: the occupancy snapshot is one tick old, so two Spawn calls between
+        // ticks would not see each other. Scan the live table so a burst never places overlapping bodies.
+        if (!request.SkipGapCheck && !SpawnSpanClear(frontLane, tail, frontS, length, _settings.DefaultMinGap)) {
+            return -3;
         }
 
         if (!request.AllowVisible && _hasPublished) {
@@ -216,7 +253,7 @@ public sealed class TrafficWorld {
         _vehicles.FrontS[slot] = frontS;
         _vehicles.PrevLaneHint[slot] = -1;
         _vehicles.Speed[slot] = TrafficMath.SanitizeSpeed(request.Speed, _settings.MaxSpeed);
-        _vehicles.IntentSuccessor[slot] = _lanes.ChooseSuccessor(frontLane, -1);
+        _vehicles.IntentSuccessor[slot] = -1;   // first UpdateIntents draws a legal route from the per-car RNG
         _vehicles.JunctionHeld[slot] = -1;
         _vehicles.JunctionRequestTick[slot] = -1;
         _vehicles.CandidateJunction[slot] = -1;
@@ -227,6 +264,35 @@ public sealed class TrafficWorld {
         _vehicles.Position[slot] = position;
         _vehicles.Forward[slot] = forward;
         return _vehicles.Id[slot];
+    }
+
+    /// <summary>
+    /// Live-table spacing guard for back-to-back spawns between ticks. A Candidate whose [tail, front] span
+    /// overlaps an Active body on the same lane (plus minGap) is rejected. The body is clamped into its lane
+    /// at spawn, so the same-lane interval is the whole check.
+    /// </summary>
+    private bool SpawnSpanClear(int lane, float tail, float frontS, float length, float minGap) {
+        for (int slot = 0; slot < _vehicles.Count; slot++) {
+            if (_vehicles.State[slot] != TrafficEntityState.Active || _vehicles.FrontLane[slot] != lane) {
+                continue;
+            }
+            float otherFront = _vehicles.FrontS[slot];
+            float otherTail = otherFront - _vehicles.Length[slot];
+            if (tail - minGap < otherFront && frontS + minGap > otherTail) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>Front-bumper lane of a live serial id (Director lane-occupancy bookkeeping).</summary>
+    public bool TryGetFrontLane(int serialId, out int lane) {
+        lane = -1;
+        if (!_vehicles.TryFindSerial(serialId, out TrafficId id) || !_vehicles.TryFind(id, out int slot)) {
+            return false;
+        }
+        lane = _vehicles.FrontLane[slot];
+        return true;
     }
 
     /// <summary>Queues a despawn; it is applied at the start of the next tick (deterministic order).</summary>
@@ -410,8 +476,8 @@ public sealed class TrafficWorld {
 
         // Rejoins: a latched incident that the Director's recovery maneuver brought back onto a lane
         // returns to normal integration. Only Incident vehicles qualify (duplicates are stale requests).
-        // No gap/occupancy check here: the wreck still occupies its old lane span in BuildOccupancy, so
-        // the caller (Director) validated spacing/clearance against other bodies before submitting.
+        // The core validates the requested pose itself now (finite values / junction-interior lane /
+        // overlap or too-small gap with an Active body): a rejected request leaves the entity Incident.
         if (input.Rejoins is not null && input.RejoinCount > 0) {
             int rejoinCount = Math.Min(input.RejoinCount, input.Rejoins.Length);
             for (int i = 0; i < rejoinCount; i++) {
@@ -452,20 +518,69 @@ public sealed class TrafficWorld {
     /// 事故车回到车道模拟：恢复 Active 状态、清掉接管标志与候选/路口暂存，重算位姿并发 Rejoined 事件。
     /// 只改结构数据（不写快照），随后同一 tick 的 BuildOccupancy 会按新位置建立占用。
     /// </summary>
-    private void Rejoin(int slot, int lane, float s, float speed) {
+    /// <remarks>
+    /// 安全校验（返回 false ⇒ 状态完全不变，车辆继续留在 Incident，Director 下个 tick 可重试）：
+    /// 非有限 S/速度、lane 非法/不可用/太短、<b>路口内部 lane</b>（不能凭空出现在路口中间）、
+    /// 以及与同车道现有 Active 车重叠或间距小于 minGap 的位置。
+    /// </remarks>
+    private bool Rejoin(int slot, int lane, float s, float speed) {
+        if (!float.IsFinite(s) || !float.IsFinite(speed)) {
+            _stats.StaleRequests++;
+            return false;
+        }
         if (lane < 0 || lane >= _lanes.LaneCount || !_lanes.LaneUsable[lane]) {
             _stats.StaleRequests++;
-            return;
+            return false;
+        }
+        if (_lanes.LaneJunction[lane] >= 0) {
+            // 路口内部的 connector 不作为 rejoin 目标：车会直接出现在路口中央，绕过许可与冲突。
+            _stats.StaleRequests++;
+            return false;
         }
         float laneLength = _lanes.LaneLength[lane];
         float length = _vehicles.Length[slot];
         if (!(laneLength > length)) {
             _stats.StaleRequests++;
-            return;
+            return false;
         }
         float half = length * 0.5f;
         float centre = TrafficMath.Clamp(s, half, laneLength - half);
         float frontS = centre + half;
+        float tail = centre - half;
+
+        float minGap = PositiveOr(_vehicles.MinGap[slot], _settings.DefaultMinGap);
+        if (_hasPublished) {
+            if (_occupancy.SpanBlocked(lane, tail, frontS, _settings.SafetyTolerance)) {
+                _stats.StaleRequests++;
+                return false;
+            }
+            if (_occupancy.FindLeader(lane, frontS, -1, _settings.MaxSuccessorDepth,
+                    MathF.Max(minGap, _settings.LookaheadDistance), out float leaderDistance, out _, out _, out _)
+                && leaderDistance < minGap) {
+                _stats.StaleRequests++;
+                return false;
+            }
+            if (_occupancy.FollowerGap(lane, tail) < minGap) {
+                _stats.StaleRequests++;
+                return false;
+            }
+        }
+        // Same-tick guard: the occupancy snapshot is one tick old, so two rejoins submitted together (or a
+        // rejoin onto a slot that just became Active) would not see each other. Scan the live table too.
+        for (int other = 0; other < _vehicles.Count; other++) {
+            if (other == slot || _vehicles.State[other] != TrafficEntityState.Active) {
+                continue;
+            }
+            if (_vehicles.FrontLane[other] != lane) {
+                continue;
+            }
+            float otherFront = _vehicles.FrontS[other];
+            float otherTail = otherFront - _vehicles.Length[other];
+            if (tail - minGap < otherFront && frontS + minGap > otherTail) {
+                _stats.StaleRequests++;
+                return false;
+            }
+        }
 
         _vehicles.State[slot] = TrafficEntityState.Active;
         _vehicles.Flags[slot] = TrafficPoseFlags.Lane;
@@ -474,7 +589,7 @@ public sealed class TrafficWorld {
         _vehicles.FrontLane[slot] = lane;
         _vehicles.FrontS[slot] = frontS;
         _vehicles.PrevLaneHint[slot] = -1;
-        _vehicles.IntentSuccessor[slot] = _lanes.ChooseSuccessor(lane, -1);
+        _vehicles.IntentSuccessor[slot] = -1;   // first UpdateIntents draws a legal route from the per-car RNG
         _vehicles.JunctionHeld[slot] = -1;
         _vehicles.JunctionRequestTick[slot] = -1;
         _vehicles.CandidateJunction[slot] = -1;
@@ -497,6 +612,7 @@ public sealed class TrafficWorld {
         _vehicles.Forward[slot] = forward;
 
         Emit(TrafficEventKind.Rejoined, _vehicles.GetId(slot), lane, centre, 0);
+        return true;
     }
 
     private void RetireIfPresent(in TrafficId id, TrafficRecycleReason reason) {
@@ -516,8 +632,12 @@ public sealed class TrafficWorld {
         _occupancy.BeginBuild();
         for (int slot = 0; slot < _vehicles.Count; slot++) {
             TrafficEntityState state = _vehicles.State[slot];
-            if (state == TrafficEntityState.Active || state == TrafficEntityState.Incident) {
-                _occupancy.CountVehicleSpan(_vehicles.FrontLane[slot], _vehicles.FrontS[slot], _vehicles.Length[slot]);
+            // Only Active bodies occupy lanes. An Incident shell is owned by the physics bridge and has
+            // been moved away from its pre-collision lane pose by the impact; keeping that frozen span
+            // painted a ghost barrier where the car *used* to be (AI queued forever behind nothing).
+            if (state == TrafficEntityState.Active) {
+                _occupancy.CountVehicleSpan(_vehicles.FrontLane[slot], _vehicles.FrontS[slot], _vehicles.Length[slot],
+                    _vehicles.PrevLaneHint[slot]);
             }
         }
         _projector.Collect(input, dt);
@@ -525,9 +645,9 @@ public sealed class TrafficWorld {
         _occupancy.AllocateLanes(_projector.IntervalCount);
         for (int slot = 0; slot < _vehicles.Count; slot++) {
             TrafficEntityState state = _vehicles.State[slot];
-            if (state == TrafficEntityState.Active || state == TrafficEntityState.Incident) {
+            if (state == TrafficEntityState.Active) {
                 _occupancy.EmitVehicleSpan(_vehicles.FrontLane[slot], _vehicles.FrontS[slot], _vehicles.Length[slot],
-                    state == TrafficEntityState.Active ? _vehicles.Speed[slot] : 0f, _vehicles.Id[slot]);
+                    _vehicles.Speed[slot], _vehicles.Id[slot], _vehicles.PrevLaneHint[slot]);
             }
         }
         _projector.EmitInto(_occupancy);
@@ -537,16 +657,39 @@ public sealed class TrafficWorld {
     // ------------------------------------------------------------------ C intents
 
     private void UpdateIntents(int tick) {
-        for (int slot = 0; slot < _vehicles.Count; slot++) {
+        _intentTick = tick;
+        _executor.Range(_vehicles.Count, _intentBody);
+    }
+
+    private sealed class IntentBody : ITrafficRangeBody {
+        public readonly TrafficWorld World;
+
+        public IntentBody(TrafficWorld world) => World = world;
+
+        public void Execute(int start, int end) => World.UpdateIntentRange(start, end);
+    }
+
+    /// <summary>
+    /// Route-intent refresh for slots [start, end). Writes only per-slot columns and reads the immutable
+    /// lane table, so it is safe to run range-parallel. The route draw uses the entity's own deterministic
+    /// <see cref="TrafficRng"/> state, so the result does not depend on chunk ordering or worker count.
+    /// </summary>
+    private void UpdateIntentRange(int start, int end) {
+        int tick = _intentTick;
+        for (int slot = start; slot < end; slot++) {
             if (_vehicles.State[slot] != TrafficEntityState.Active) {
                 continue;
             }
             int lane = _vehicles.FrontLane[slot];
             int intent = _vehicles.IntentSuccessor[slot];
-            if (_lanes.SuccCount[lane] == 0) {
+            int successorCount = _lanes.SuccCount[lane];
+            if (successorCount == 0) {
                 _vehicles.IntentSuccessor[slot] = -1;
             } else if (intent < 0 || !IsSuccessor(lane, intent)) {
-                _vehicles.IntentSuccessor[slot] = _lanes.ChooseSuccessor(lane, -1);
+                // Per-entity RNG: deterministic across sequential/parallel runs and independent of the
+                // order in which slots are visited.
+                uint draw = TrafficRng.NextUInt(ref _vehicles.RngState[slot]);
+                _vehicles.IntentSuccessor[slot] = _lanes.Succ(lane, (int)(draw % (uint)successorCount));
             }
             intent = _vehicles.IntentSuccessor[slot];
 
@@ -651,6 +794,18 @@ public sealed class TrafficWorld {
                         accel = barrierAccel;
                         reason = barrierReason;
                     }
+                } else if (v < 0.05f && barrier <= _settings.SafetyTolerance) {
+                    // Already stopped on the barrier (the common red-light state): the allowed speed does not
+                    // reduce a zero speed, so record the reason explicitly. The Director publishes it as
+                    // WaitingAtSignal and excludes the wait from its stuck-recycle timer.
+                    if (barrierReason == TrafficBlockReason.StopLine && reason != TrafficBlockReason.Obstacle) {
+                        // The stop line is authoritative even when a leader waits on the far side of the
+                        // junction: the old `reason == None` guard kept Leader here, so a red-light queue
+                        // that had a car across the intersection was recycled as a stuck jam.
+                        reason = TrafficBlockReason.StopLine;
+                    } else if (reason == TrafficBlockReason.None) {
+                        reason = barrierReason;
+                    }
                 }
             }
             accel = TrafficMath.Clamp(accel, -emergency, aMax);
@@ -740,13 +895,18 @@ public sealed class TrafficWorld {
         if (junction < 0) {
             return barrier;
         }
-        bool signalStop = _arbiter.IsStoppedBySignal(junction);
+        bool signalStop = _arbiter.IsStoppedBySignalLane(intent);
         bool holds = _arbiter.IsHolder(junction, _vehicles.GetId(slot));
         if (!signalStop && holds) {
             return barrier;
         }
         float stopLine = _lanes.LaneStopLineS[lane];
-        float line = stopLine >= 0f && stopLine > s ? stopLine - s : _lanes.LaneLength[lane] - s;
+        // The stop line is authoritative even when the bumper is already exactly on it (within 10 cm):
+        // `stopLine > s` used to fall back to "distance to lane end", so a car that stopped on the line
+        // crept past it on the next tick before the junction check bit.
+        float line = stopLine >= 0f && stopLine >= s - 0.1f
+            ? MathF.Max(0f, stopLine - s)
+            : _lanes.LaneLength[lane] - s;
         line = MathF.Max(0f, line);
         if (line < barrier) {
             barrier = line;
@@ -786,6 +946,9 @@ public sealed class TrafficWorld {
                 advance = maxAdvance;
                 float vSquared = v * v + 2f * a * maxAdvance;
                 newSpeed = vSquared > 0f ? MathF.Sqrt(vSquared) : 0f;
+                // The displacement cap is authoritative: never keep a residual speed that would carry
+                // the body through the barrier next tick (2 * advance / dt is the mean speed bound).
+                newSpeed = maxAdvance <= 0f ? 0f : MathF.Min(newSpeed, 2f * maxAdvance / dt);
             }
             return;
         }
@@ -796,6 +959,7 @@ public sealed class TrafficWorld {
             ds = maxAdvance;
             float vSquared = v * v + 2f * a * ds;
             newSpeed = vSquared > 0f ? MathF.Sqrt(vSquared) : 0f;
+            newSpeed = maxAdvance <= 0f ? 0f : MathF.Min(newSpeed, 2f * maxAdvance / dt);
         } else {
             newSpeed = vNext;
         }
@@ -806,73 +970,82 @@ public sealed class TrafficWorld {
     // ------------------------------------------------------------------ F safety commit
 
     /// <summary>
-    /// Conservative safety commit. Candidates are bucketed by their candidate front lane and each
-    /// lane is processed successors-first, front-to-back; the accepted front bumper is clamped to
-    /// (accepted leader tail - minGap) painted by the entities already committed downstream. A
-    /// candidate can never move backwards: an existing overlap is reported, never undone.
+    /// Conservative safety commit. Candidates are bucketed by the lane they are committed from
+    /// (<c>FrontLane</c>) and each lane is processed successors-first, front-to-back by the
+    /// <em>pre-commit</em> <c>FrontS</c>, so a car ahead is always accepted before the car behind it.
+    /// The accepted front bumper is clamped to (accepted leader tail - minGap) painted by the entities
+    /// already committed downstream. A candidate can never move backwards: an existing overlap is
+    /// reported, never undone.
     /// </summary>
     private void CommitCandidates() {
         int laneCount = _lanes.LaneCount;
         _committedCount = 0;
-        Array.Fill(_limit, float.PositiveInfinity, 0, laneCount);
-        Array.Fill(_obstacleLimit, float.PositiveInfinity, 0, laneCount);
-        // Static obstacles (player / incident bodies) are hard barriers for the commit: the near edge
-        // of every projected interval caps the accepted front bumper. Intervals that already sit behind
-        // a candidate's front bumper are ignored there (no backwards clipping of real contact).
-        int intervals = _projector.IntervalCount;
-        for (int i = 0; i < intervals; i++) {
-            int lane = _projector.IntervalLane(i);
-            float near = _projector.IntervalTail(i);
-            if (near < _obstacleLimit[lane]) {
-                _obstacleLimit[lane] = near;
-            }
+        // Dirty reset: only lanes painted by the previous commit touched _limit, so the old full-array
+        // Array.Fill no longer runs on every tick (5 779 lanes at 30 Hz).
+        for (int i = 0; i < _dirtyLanes.Count; i++) {
+            _limit[_dirtyLanes[i]] = float.PositiveInfinity;
         }
-        Array.Clear(_bucketCount, 0, laneCount);
+        _dirtyLanes.Clear();
+        // New epoch: every lane may be marked dirty again this tick.
+        if (++_dirtyStampValue == int.MaxValue) {
+            Array.Clear(_dirtyStamp);
+            _dirtyStampValue = 1;
+        }
 
         for (int slot = 0; slot < _vehicles.Count; slot++) {
             if (_vehicles.State[slot] != TrafficEntityState.Active || !_vehicles.CandValid[slot]) {
                 continue;
             }
-            int lane = _vehicles.CandLane[slot];
+            // Bucket by the pre-commit lane: candidate lanes may already be the downstream lane, which
+            // would order two cars from the same lane independently of their real front-to-back order.
+            int lane = _vehicles.FrontLane[slot];
             if (lane < 0 || lane >= laneCount) {
                 continue;
+            }
+            if (_bucketCount[lane] == 0) {
+                _bucketLanes.Add(lane);
             }
             _bucketCount[lane]++;
         }
 
         int cursor = 0;
-        for (int lane = 0; lane < laneCount; lane++) {
+        for (int i = 0; i < _bucketLanes.Count; i++) {
+            int lane = _bucketLanes[i];
             _bucketStart[lane] = cursor;
             _bucketCursor[lane] = cursor;
             cursor += _bucketCount[lane];
         }
-        _bucketStart[laneCount] = cursor;
 
         for (int slot = 0; slot < _vehicles.Count; slot++) {
             if (_vehicles.State[slot] != TrafficEntityState.Active || !_vehicles.CandValid[slot]) {
                 continue;
             }
-            int lane = _vehicles.CandLane[slot];
+            int lane = _vehicles.FrontLane[slot];
             if (lane < 0 || lane >= laneCount) {
                 continue;
             }
             _bucketSlots[_bucketCursor[lane]++] = slot;
         }
 
+        // Process the touched lanes in downstream-first order. Scanning the (cheap) ProcessOrder with a
+        // zero-count skip beat sorting ~1k ranks by a measurable margin; the expensive full-lane work
+        // (Array.Fill/Array.Clear of _limit and the bucket counts) is still limited to dirty lanes.
         for (int index = 0; index < laneCount; index++) {
             int lane = _lanes.ProcessOrder[index];
-            int start = _bucketStart[lane];
             int count = _bucketCount[lane];
             if (count <= 0) {
                 continue;
             }
+            int start = _bucketStart[lane];
             if (count > 1) {
-                TrafficSort.SortByFrontDescThenId(_bucketSlots, start, count, _vehicles.CandFrontS, _vehicles.Id);
+                TrafficSort.SortByFrontDescThenId(_bucketSlots, start, count, _vehicles.FrontS, _vehicles.Id);
             }
             for (int k = start; k < start + count; k++) {
                 CommitSlot(_bucketSlots[k]);
             }
+            _bucketCount[lane] = 0;
         }
+        _bucketLanes.Clear();
     }
 
     private void CommitSlot(int slot) {
@@ -934,14 +1107,18 @@ public sealed class TrafficWorld {
     }
 
     /// <summary>
-    /// Distance budget from the candidate's committed front position to the nearest already accepted
-    /// tail along its future path, minus minGap. Returns false when nothing constrains it.
+    /// Distance budget from the candidate's <em>pre-commit</em> front position (FrontLane/FrontS) to the
+    /// nearest already accepted tail along its future path, minus minGap, and to the nearest static
+    /// obstacle tail ahead of it per lane. Returns false when nothing constrains it.
     /// </summary>
     private bool TryLimitDistance(int slot, out float limitAdvance) {
         limitAdvance = float.PositiveInfinity;
         float minGap = PositiveOr(_vehicles.MinGap[slot], _settings.DefaultMinGap);
-        int lane = _vehicles.CandLane[slot];
-        float s = _vehicles.CandFrontS[slot];
+        // Start from where the car actually is now, not from the candidate pose: the candidate advance is
+        // measured from here, so starting at CandFrontS subtracted the step twice and could skip the
+        // original lane's accepted/obstacle limits entirely when the candidate crossed a lane seam.
+        int lane = _vehicles.FrontLane[slot];
+        float s = _vehicles.FrontS[slot];
         int choice = _vehicles.IntentSuccessor[slot];
         float travelled = 0f;
         for (int depth = 0; depth < _settings.MaxSuccessorDepth; depth++) {
@@ -953,9 +1130,11 @@ public sealed class TrafficWorld {
             if (!float.IsPositiveInfinity(limit)) {
                 best = travelled + (limit - minGap) - s;
             }
-            float obstacle = _obstacleLimit[lane];
-            if (!float.IsPositiveInfinity(obstacle) && (depth != 0 || obstacle > s)) {
-                float obstacleAdvance = travelled + (obstacle - minGap) - s;
+            // Query the occupancy per lane instead of one per-lane scalar: an obstacle already behind the
+            // bumper (e.g. the car passed it, or it is painted on the lane from an earlier tick) used to
+            // mask a second obstacle further ahead.
+            if (_occupancy.TryFindNextObstacleTail(lane, s, depth > 0, out float obstacleTail)) {
+                float obstacleAdvance = travelled + (obstacleTail - minGap) - s;
                 if (obstacleAdvance < best) {
                     best = obstacleAdvance;
                 }
@@ -977,6 +1156,14 @@ public sealed class TrafficWorld {
         return false;
     }
 
+    private void MarkLimitDirty(int lane) {
+        if (_dirtyStamp[lane] == _dirtyStampValue) {
+            return;
+        }
+        _dirtyStamp[lane] = _dirtyStampValue;
+        _dirtyLanes.Add(lane);
+    }
+
     /// <summary>Paints an accepted body's tail positions into every lane it spans (min wins).</summary>
     private void PaintAccepted(int lane, float front, float length, int prevHint) {
         float remaining = length;
@@ -987,6 +1174,7 @@ public sealed class TrafficWorld {
             float tail = currentFront - remaining;
             if (tail < _limit[current]) {
                 _limit[current] = tail;
+                MarkLimitDirty(current);
             }
             if (tail >= 0f) {
                 return;
@@ -1045,7 +1233,7 @@ public sealed class TrafficWorld {
                 continue;
             }
             int junction = _lanes.LaneJunction[intent];
-            if (junction < 0 || !_arbiter.HasSignal(junction) || _arbiter.IsStoppedBySignal(junction)) {
+            if (junction < 0 || !_arbiter.HasSignalLane(intent) || _arbiter.IsStoppedBySignalLane(intent)) {
                 continue;
             }
             // LaneStopLineS is -1 on this graph (stop lines are the lane end); use the same fallback as
@@ -1094,7 +1282,9 @@ public sealed class TrafficWorld {
         }
         _stats.ActiveVehicles = active;
         _stats.IntegratedVehicles = _committedCount;
-        _stats.StaticVehicles = active - _committedCount;
+        // RecycleSink may remove integrated cars after the commit, so active can be below the commit count;
+        // the diagnostic must not go negative (it used to report e.g. -1 on sink-heavy ticks).
+        _stats.StaticVehicles = Math.Max(0, active - _committedCount);
         _stats.StoppedVehicles = stopped;
         _stats.EmergencyBrakes = emergency;
         _stats.ObstacleBlocks = obstacleBlocks;
@@ -1127,7 +1317,26 @@ public sealed class TrafficWorld {
             _poseBuffer = _posesA;
         }
         PoseSnapshot[] target = ReferenceEquals(_poseBuffer, _posesA) ? _posesB : _posesA;
-        for (int slot = 0; slot < count; slot++) {
+        _publishTarget = target;
+        _executor.Range(count, _publishBody);
+        _poseBuffer = target;
+        _poseCount = count;
+        _publishEpoch++;
+        _hasPublished = true;
+    }
+
+    private sealed class PublishBody : ITrafficRangeBody {
+        public readonly TrafficWorld World;
+
+        public PublishBody(TrafficWorld world) => World = world;
+
+        public void Execute(int start, int end) => World.PublishPoseRange(start, end);
+    }
+
+    /// <summary>Pose publish for slots [start, end). Writes only per-slot columns / its own pose entry.</summary>
+    private void PublishPoseRange(int start, int end) {
+        PoseSnapshot[] target = _publishTarget;
+        for (int slot = start; slot < end; slot++) {
             FillPose(slot, out PoseSnapshot pose);
             target[slot] = pose;
             _vehicles.CentreLane[slot] = pose.LaneId;
@@ -1135,10 +1344,6 @@ public sealed class TrafficWorld {
             _vehicles.Position[slot] = pose.Position;
             _vehicles.Forward[slot] = pose.Forward;
         }
-        _poseBuffer = target;
-        _poseCount = count;
-        _publishEpoch++;
-        _hasPublished = true;
     }
 
     private void FillPose(int slot, out PoseSnapshot pose) {
@@ -1146,6 +1351,9 @@ public sealed class TrafficWorld {
         TrafficPoseFlags flags = _vehicles.Flags[slot];
         if (_vehicles.State[slot] == TrafficEntityState.Incident) {
             flags |= TrafficPoseFlags.CollisionTakeover;
+        } else if (_vehicles.CandReason[slot] == (byte)TrafficBlockReason.StopLine) {
+            // Stopped on a red signal stop line: the Director must not count the wait as stuck.
+            flags |= TrafficPoseFlags.WaitingAtSignal;
         }
         pose = new PoseSnapshot {
             Id = _vehicles.Id[slot],
@@ -1202,30 +1410,36 @@ public sealed class TrafficWorld {
     /// Read-only diagnostic API used by the P4 real-map benchmark for its spacing distribution.
     /// </summary>
     public int AuditOverlaps(out float minGap, List<float>? gapSamples) {
-        _occupancy.BeginBuild();
+        // Dedicated snapshot: the diagnostic must not clobber the live occupancy (which the next tick reads
+        // only after a rebuild, but a mid-tick/editor inspection or a second audit would otherwise corrupt).
+        LaneOccupancy occupancy = _auditOccupancy;
+        occupancy.BeginBuild();
         for (int slot = 0; slot < _vehicles.Count; slot++) {
             TrafficEntityState state = _vehicles.State[slot];
-            if (state == TrafficEntityState.Active || state == TrafficEntityState.Incident) {
-                _occupancy.CountVehicleSpan(_vehicles.FrontLane[slot], _vehicles.FrontS[slot], _vehicles.Length[slot]);
+            // Match BuildOccupancy: an Incident wreck is owned by the physics bridge and no longer sits at
+            // its frozen pre-collision lane pose, so auditing it here reported phantom overlaps.
+            if (state == TrafficEntityState.Active) {
+                occupancy.CountVehicleSpan(_vehicles.FrontLane[slot], _vehicles.FrontS[slot], _vehicles.Length[slot],
+                    _vehicles.PrevLaneHint[slot]);
             }
         }
-        _occupancy.AllocateLanes(0);
+        occupancy.AllocateLanes(0);
         for (int slot = 0; slot < _vehicles.Count; slot++) {
             TrafficEntityState state = _vehicles.State[slot];
-            if (state == TrafficEntityState.Active || state == TrafficEntityState.Incident) {
-                _occupancy.EmitVehicleSpan(_vehicles.FrontLane[slot], _vehicles.FrontS[slot], _vehicles.Length[slot],
-                    _vehicles.Speed[slot], _vehicles.Id[slot]);
+            if (state == TrafficEntityState.Active) {
+                occupancy.EmitVehicleSpan(_vehicles.FrontLane[slot], _vehicles.FrontS[slot], _vehicles.Length[slot],
+                    _vehicles.Speed[slot], _vehicles.Id[slot], _vehicles.PrevLaneHint[slot]);
             }
         }
-        _occupancy.EndBuild();
+        occupancy.EndBuild();
 
         int violations = 0;
         minGap = float.PositiveInfinity;
         for (int lane = 0; lane < _lanes.LaneCount; lane++) {
-            int count = _occupancy.LaneEntryCount(lane);
+            int count = occupancy.LaneEntryCount(lane);
             for (int k = 0; k + 1 < count; k++) {
-                float frontBehind = _occupancy.EntryFront(lane, k);
-                float tailAhead = _occupancy.EntryTail(lane, k + 1);
+                float frontBehind = occupancy.EntryFront(lane, k);
+                float tailAhead = occupancy.EntryTail(lane, k + 1);
                 float gap = tailAhead - frontBehind;
                 gapSamples?.Add(gap);
                 if (gap < minGap) {

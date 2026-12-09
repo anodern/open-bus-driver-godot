@@ -685,8 +685,8 @@ public partial class TrafficPhysicsRealMapTestScene : Node3D {
     // ================================================================== R7: 建筑碰撞重叠（Terrain 层混淆）
 
     /// <summary>
-    /// R7：建筑碰撞体在 <see cref="WorldPhysicsLayers.Terrain"/> 层（`BuildingSpawner.cs:846`），
-    /// 与路侧地形同层 → 壳与建筑重叠时会被运动学阶段当"地面"过滤而不锁存。
+    /// R7：建筑碰撞体在 <see cref="WorldPhysicsLayers.StaticProp"/> 层（原 Terrain 层混淆已拆分）。
+    /// 壳与建筑重叠时必须被判为相交并锁存，而不会被当"地面"过滤。
     ///
     /// <para>本用例重新加载同一区域但 <c>SpawnBuildings=true</c>，对 20 个车道出生位姿（已由
     /// <see cref="TrafficPhysicsBridge.TryResolveSpawnPose"/> 落地）做壳盒 shape query，统计
@@ -755,7 +755,7 @@ public partial class TrafficPhysicsRealMapTestScene : Node3D {
         Log($"TrafficPhysicsRealMapTest: R7 building chunks loaded {frames} frames " +
             $"buildings={buildingColliders} chunks={_chunks.LoadedChunkCount}/{_chunks.TotalChunkCount}");
         Check("R7", "buildings-loaded", buildingColliders > 0,
-            $"building colliders (Terrain layer, name '*_col') in loaded region={buildingColliders}");
+            $"building colliders (StaticProp layer, name '*_col') in loaded region={buildingColliders}");
 
         // ---- 车道出生位姿 × 建筑 shape query
         int scanned = 0;
@@ -1137,14 +1137,13 @@ public partial class TrafficPhysicsRealMapTestScene : Node3D {
     }
 
     /// <summary>
-    /// Building colliders are created by <c>BuildingSpawner.cs:846</c> through
-    /// <c>RoadCollisionBuilder.CreateStaticBody(mesh, WorldPhysicsLayers.Terrain, name + "_col")</c>:
-    /// they live on the Terrain layer (same as the terrain itself) and their node name ends with
-    /// <c>_col</c>. Terrain colliders are named <c>terrain_&lt;matNum&gt;</c>, so the suffix
-    /// distinguishes buildings/props from ground.
+    /// Building colliders are created by <c>BuildingSpawner.cs</c> through
+    /// <c>RoadCollisionBuilder.CreateStaticBody(mesh, WorldPhysicsLayers.StaticProp, name + "_col")</c>:
+    /// they live on the dedicated StaticProp layer (not Terrain) and their node name ends with
+    /// <c>_col</c>.
     /// </summary>
     private static bool IsBuildingCollider(StaticBody3D body) =>
-        body.CollisionLayer == WorldPhysicsLayers.Terrain &&
+        body.CollisionLayer == WorldPhysicsLayers.StaticProp &&
         body.Name.ToString().EndsWith("_col", StringComparison.Ordinal);
 
     private static int CountBuildingColliders(Node root) {

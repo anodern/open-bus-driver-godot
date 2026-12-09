@@ -24,7 +24,9 @@ public readonly record struct TrafficRuleApproach(
     int PlanIndex,
     int Group,
     Vec3 StopLinePosition,
-    Vec3 Forward);
+    Vec3 Forward,
+    int SignalPortId = -1,
+    int RoadLaneId = -1);
 
 /// <summary>Result of <see cref="TrafficRuleTracker.Observe"/>; <see cref="Outcome"/> is None when nothing fired.</summary>
 public readonly record struct TrafficRuleResult(TrafficRuleOutcome Outcome, int JunctionId, int PlanIndex, int Group) {
@@ -61,32 +63,50 @@ public sealed class TrafficRuleTracker {
     /// <summary>Minimum cosine between vehicle heading and approach direction for a crossing to count.</summary>
     public const float DefaultHeadingTolerance = 0.5f;
 
+    /// <summary>Maximum |Δy| for a lane approach to matter (elevated roads must not score the road below).</summary>
+    public const float DefaultVerticalTolerance = 3f;
+
     readonly TrafficRuleApproach[] _approaches;
     readonly float[] _lastDistance;
-    readonly bool[] _armed;
+    readonly int[] _approachPort;
+    readonly bool[] _portArmed;
     readonly float _approachRadius;
     readonly float _lateralTolerance;
     readonly float _rearmDistance;
     readonly float _headingTolerance;
+    readonly float _verticalTolerance;
 
     public TrafficRuleTracker(
         IReadOnlyList<TrafficRuleApproach> approaches,
         float approachRadius = DefaultApproachRadius,
         float lateralTolerance = DefaultLateralTolerance,
         float rearmDistance = DefaultRearmDistance,
-        float headingTolerance = DefaultHeadingTolerance) {
+        float headingTolerance = DefaultHeadingTolerance,
+        float verticalTolerance = DefaultVerticalTolerance) {
         _approaches = approaches is TrafficRuleApproach[] array ? array : [.. approaches];
         _lastDistance = new float[_approaches.Length];
-        _armed = new bool[_approaches.Length];
+        _approachPort = new int[_approaches.Length];
+        var portKeys = new Dictionary<(int Plan, int Port), int>();
+        var armed = new List<bool>();
         for (int i = 0; i < _approaches.Length; i++) {
-            _lastDistance[i] = float.NegativeInfinity;
-            _armed[i] = true;
+            _lastDistance[i] = float.NaN;
+            TrafficRuleApproach approach = _approaches[i];
+            int port = approach.SignalPortId >= 0 ? approach.SignalPortId : approach.JunctionId;
+            var key = (approach.PlanIndex, port);
+            if (!portKeys.TryGetValue(key, out int portIndex)) {
+                portIndex = portKeys.Count;
+                portKeys[key] = portIndex;
+                armed.Add(true);
+            }
+            _approachPort[i] = portIndex;
         }
+        _portArmed = armed.ToArray();
 
         _approachRadius = MathF.Max(1f, approachRadius);
         _lateralTolerance = MathF.Max(1f, lateralTolerance);
         _rearmDistance = MathF.Max(1f, rearmDistance);
         _headingTolerance = Math.Clamp(headingTolerance, 0f, 1f);
+        _verticalTolerance = MathF.Max(0f, verticalTolerance);
     }
 
     public int ApproachCount => _approaches.Length;
@@ -102,35 +122,44 @@ public sealed class TrafficRuleTracker {
         Vec3 headingNormalized = GraphMath.NormalizeOr(heading, new Vec3(0f, 0f, 1f));
         for (int i = 0; i < _approaches.Length; i++) {
             TrafficRuleApproach approach = _approaches[i];
+            int port = _approachPort[i];
             Vec3 relative = GraphMath.Sub(position, approach.StopLinePosition);
             float along = GraphMath.Dot(relative, approach.Forward);
-            float lateral = GraphMath.Length(GraphMath.Sub(relative, GraphMath.Mul(approach.Forward, along)));
+            Vec3 horizontal = GraphMath.Sub(relative, GraphMath.Mul(approach.Forward, along));
+            float lateralXZ = MathF.Sqrt(horizontal.x * horizontal.x + horizontal.z * horizontal.z);
+            float vertical = MathF.Abs(relative.y);
+            bool nearLane = lateralXZ <= _lateralTolerance && vertical <= _verticalTolerance;
 
-            if (!_armed[i]) {
-                if (along < -_rearmDistance && lateral < _lateralTolerance * 2f) {
-                    _armed[i] = true;
+            if (!_portArmed[port]) {
+                if (along < -_rearmDistance && lateralXZ < _lateralTolerance * 2f &&
+                    vertical <= _verticalTolerance) {
+                    _portArmed[port] = true;
                 }
 
                 _lastDistance[i] = along;
                 continue;
             }
 
-            if (along > _approachRadius * 2f) {
+            if (along > _approachRadius * 2f &&
+                vertical <= _verticalTolerance && lateralXZ <= _lateralTolerance * 2f) {
                 // Passed far beyond without being observed crossing (teleport / spawn past the line).
-                _armed[i] = false;
+                // Skip elevated lanes and adjacent parallel roads: a bridge above this approach or the
+                // neighbouring carriageway must not disarm the permit of a car still approaching.
+                _portArmed[port] = false;
                 _lastDistance[i] = along;
                 continue;
             }
 
-            bool crossing = _lastDistance[i] < 0f && along >= 0f &&
-                            lateral <= _lateralTolerance &&
+            bool crossing = float.IsFinite(_lastDistance[i]) &&
+                            _lastDistance[i] >= -_approachRadius && _lastDistance[i] < 0f &&
+                            along >= 0f && nearLane &&
                             GraphMath.Dot(headingNormalized, approach.Forward) >= _headingTolerance;
             _lastDistance[i] = along;
             if (!crossing) {
                 continue;
             }
 
-            _armed[i] = false;
+            _portArmed[port] = false;
             TrafficLightState state = groupState(approach.PlanIndex, approach.Group);
             TrafficRuleOutcome outcome = state switch {
                 TrafficLightState.Green => TrafficRuleOutcome.Obeyed,
@@ -182,36 +211,58 @@ public sealed class TrafficLightApproachTracker {
     public const float DefaultLateralTolerance = 8f;
     /// <summary>Minimum cosine between vehicle heading and approach direction.</summary>
     public const float DefaultHeadingTolerance = 0.5f;
+    /// <summary>Maximum |Δy| for an approach to matter (m).</summary>
+    public const float DefaultVerticalTolerance = 3f;
 
     readonly TrafficRuleApproach[] _approaches;
-    readonly bool[] _notified;
+    readonly int[] _approachPort;
+    readonly bool[] _portNotified;
     readonly float _approachRadius;
     readonly float _lateralTolerance;
     readonly float _headingTolerance;
+    readonly float _verticalTolerance;
 
     public TrafficLightApproachTracker(
         IReadOnlyList<TrafficRuleApproach> approaches,
         float approachRadius = DefaultApproachRadius,
         float lateralTolerance = DefaultLateralTolerance,
-        float headingTolerance = DefaultHeadingTolerance) {
+        float headingTolerance = DefaultHeadingTolerance,
+        float verticalTolerance = DefaultVerticalTolerance) {
         ArgumentNullException.ThrowIfNull(approaches);
 
+        // Keep every lane of a signal port (an intersection can have six approach lanes; the outer bus
+        // lane must still arm), but dedupe the exact same (plan, port, group, road lane) entry and share
+        // one armed/notified state per (plan, signal port) so several lane centre lines cannot double-score.
         var unique = new List<TrafficRuleApproach>(approaches.Count);
-        var seen = new HashSet<(int Plan, int Junction, int Group)>();
+        var seen = new HashSet<(int Plan, int Port, int Group, int Lane)>();
+        var portKeys = new Dictionary<(int Plan, int Port), int>();
+        var approachPorts = new List<int>();
+        var portNotified = new List<bool>();
         foreach (TrafficRuleApproach approach in approaches) {
-            if (seen.Add((approach.PlanIndex, approach.JunctionId, approach.Group))) {
-                unique.Add(approach);
+            int port = approach.SignalPortId >= 0 ? approach.SignalPortId : approach.JunctionId;
+            if (!seen.Add((approach.PlanIndex, port, approach.Group, approach.RoadLaneId))) {
+                continue;
             }
+            var key = (approach.PlanIndex, port);
+            if (!portKeys.TryGetValue(key, out int portIndex)) {
+                portIndex = portKeys.Count;
+                portKeys[key] = portIndex;
+                portNotified.Add(false);
+            }
+            unique.Add(approach);
+            approachPorts.Add(portIndex);
         }
 
         _approaches = [.. unique];
-        _notified = new bool[_approaches.Length];
+        _approachPort = [.. approachPorts];
+        _portNotified = [.. portNotified];
         _approachRadius = MathF.Max(1f, approachRadius);
         _lateralTolerance = MathF.Max(1f, lateralTolerance);
         _headingTolerance = Math.Clamp(headingTolerance, 0f, 1f);
+        _verticalTolerance = MathF.Max(0f, verticalTolerance);
     }
 
-    /// <summary>Distinct signalised approach groups (lane duplication removed).</summary>
+    /// <summary>Approach lane entries (all lanes of every signal port).</summary>
     public int ApproachGroupCount => _approaches.Length;
 
     /// <summary>
@@ -227,25 +278,31 @@ public sealed class TrafficLightApproachTracker {
 
         for (int i = 0; i < _approaches.Length; i++) {
             TrafficRuleApproach approach = _approaches[i];
+            int port = _approachPort[i];
             Vec3 relative = GraphMath.Sub(position, approach.StopLinePosition);
             float along = GraphMath.Dot(relative, approach.Forward);
-            float lateral = GraphMath.Length(GraphMath.Sub(relative, GraphMath.Mul(approach.Forward, along)));
+            Vec3 horizontal = GraphMath.Sub(relative, GraphMath.Mul(approach.Forward, along));
+            float lateralXZ = MathF.Sqrt(horizontal.x * horizontal.x + horizontal.z * horizontal.z);
+            float vertical = MathF.Abs(relative.y);
+            bool nearLane = lateralXZ <= _lateralTolerance && vertical <= _verticalTolerance;
 
-            if (_notified[i]) {
-                // Re-arm only after leaving the approach completely (passed the junction or backed
-                // away), so a stopped/slow bus does not score the same approach again.
-                if (along > _approachRadius || along < -_approachRadius * 2f) {
-                    _notified[i] = false;
+            if (_portNotified[port]) {
+                // Re-arm only after leaving the stop-line region. `along` alone never fires after a left
+                // or right turn (the car drives sideways out of the approach), so also re-arm when the
+                // horizontal distance from the stop line grows past the approach radius.
+                if (along > _approachRadius || along < -_approachRadius * 2f
+                    || (!nearLane && lateralXZ > _approachRadius)) {
+                    _portNotified[port] = false;
                 }
                 continue;
             }
 
-            if (along > 0f || along < -_approachRadius || lateral > _lateralTolerance ||
+            if (along > 0f || along < -_approachRadius || !nearLane ||
                 GraphMath.Dot(headingNormalized, approach.Forward) < _headingTolerance) {
                 continue;
             }
 
-            _notified[i] = true;
+            _portNotified[port] = true;
             TrafficLightState state = groupState(approach.PlanIndex, approach.Group);
             return new TrafficLightApproachResult(
                 true, state, approach.JunctionId, approach.PlanIndex, approach.Group);
@@ -273,7 +330,9 @@ public static class TrafficRuleApproachTable {
         ReadOnlySpan<LaneSample> samples = graph.Samples;
         ReadOnlySpan<int> successors = graph.Successors;
 
-        var approachesByJunction = new Dictionary<int, List<(Vec3 Position, Vec3 Forward)>>();
+        // Signal port -> every road lane that feeds a connector of that port. Keeping all lanes is what
+        // lets a six-lane approach (including the outer bus lane) arm and be measured.
+        var approachesByPort = new Dictionary<int, List<(Vec3 Position, Vec3 Forward, int LaneId)>>();
         for (int laneId = 0; laneId < lanes.Length; laneId++) {
             Lane lane = lanes[laneId];
             if (lane.JunctionId >= 0 || lane.SampleCount <= 0 || lane.SuccessorCount <= 0) {
@@ -288,32 +347,39 @@ public static class TrafficRuleApproachTable {
                     continue;
                 }
 
-                int junctionId = lanes[successor].JunctionId;
-                if (junctionId < 0) {
+                Lane successorLane = lanes[successor];
+                int port = successorLane.SignalPortId >= 0 ? successorLane.SignalPortId : successorLane.JunctionId;
+                if (port < 0) {
                     continue;
                 }
 
-                if (!approachesByJunction.TryGetValue(junctionId, out List<(Vec3, Vec3)>? list)) {
+                if (!approachesByPort.TryGetValue(port, out List<(Vec3, Vec3, int)>? list)) {
                     list = [];
-                    approachesByJunction.Add(junctionId, list);
+                    approachesByPort.Add(port, list);
                 }
 
                 Vec3 forward = GraphMath.NormalizeOr(last.Forward, new Vec3(0f, 0f, 1f));
-                list.Add((last.Position, forward));
+                list.Add((last.Position, forward, laneId));
             }
         }
 
         var result = new List<TrafficRuleApproach>();
+        var seen = new HashSet<(int Plan, int Port, int Group, int Lane)>();
         ReadOnlySpan<TrafficSignalPlan> plans = graph.SignalPlans;
         for (int planIndex = 0; planIndex < plans.Length; planIndex++) {
             TrafficSignalPlan plan = plans[planIndex];
-            for (int port = 0; port < plan.JunctionIds.Length; port++) {
-                if (!approachesByJunction.TryGetValue(plan.JunctionIds[port], out List<(Vec3 Position, Vec3 Forward)>? approaches)) {
+            for (int portIndex = 0; portIndex < plan.SignalPortIds.Length; portIndex++) {
+                int port = plan.SignalPortIds[portIndex];
+                int group = plan.JunctionGroups[portIndex];
+                if (!approachesByPort.TryGetValue(port, out List<(Vec3 Position, Vec3 Forward, int LaneId)>? approaches)) {
                     continue;
                 }
 
-                foreach ((Vec3 position, Vec3 forward) in approaches) {
-                    result.Add(new TrafficRuleApproach(plan.JunctionIds[port], planIndex, plan.JunctionGroups[port], position, forward));
+                foreach ((Vec3 position, Vec3 forward, int laneId) in approaches) {
+                    if (!seen.Add((planIndex, port, group, laneId))) {
+                        continue;
+                    }
+                    result.Add(new TrafficRuleApproach(port, planIndex, group, position, forward, port, laneId));
                 }
             }
         }

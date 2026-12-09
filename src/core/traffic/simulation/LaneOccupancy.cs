@@ -36,6 +36,13 @@ public sealed class LaneOccupancy {
     private int[] _laneCount = Array.Empty<int>();
     private int[] _laneCursor = Array.Empty<int>();
 
+    /// <summary>
+    /// Longest body/interval painted in the current snapshot (front - tail, metres). <see cref="SpanBlocked"/>
+    /// uses it to widen its early-exit bound: a long body whose front is past the probe interval can still
+    /// reach back into it, so only <c>entryFront &gt; front + padding + maxEntryLength</c> proves no overlap.
+    /// </summary>
+    private float _maxEntryLength;
+
     // Scratch for per-lane sorting.
     private int[] _sortKeys = Array.Empty<int>();
     private float[] _tmpFront = Array.Empty<float>();
@@ -47,7 +54,7 @@ public sealed class LaneOccupancy {
 
 
     public const int MaxSpanLanes = 4;
-    private const float LeaderScanWindow = 40f;
+    private const float FollowerScanWindow = 40f;
     private const int LeaderScanMax = 16;
     private const int MaxSuccessorWalk = 16;
 
@@ -89,14 +96,21 @@ public sealed class LaneOccupancy {
 
     public void BeginBuild() {
         EntryCount = 0;
+        _maxEntryLength = 0f;
         Array.Clear(_laneCount);
         Array.Clear(_laneStart);
         Array.Clear(_laneCursor);
     }
 
     /// <summary>Counts the per-lane entries a vehicle body spans, without storing them.</summary>
-    public void CountVehicleSpan(int frontLane, float frontS, float length) {
-        WalkVehicleSpan(frontLane, frontS, length, false, 0f, 0);
+    /// <param name="prevLaneHint">
+    /// Lane the caller knows to precede <paramref name="frontLane"/> for this body (the vehicle's committed
+    /// <see cref="VehicleStore.PrevLaneHint"/>), or -1. Only the first backward step uses it: once two lanes
+    /// back the hint no longer describes the body, so later steps pass -1 (which lets
+    /// <see cref="LaneTable.ChoosePredecessor"/> pick the lowest predecessor id deterministically).
+    /// </param>
+    public void CountVehicleSpan(int frontLane, float frontS, float length, int prevLaneHint = -1) {
+        WalkVehicleSpan(frontLane, frontS, length, prevLaneHint, false, 0f, 0);
     }
 
     public void CountInterval(int lane, float front, float tail) {
@@ -120,8 +134,9 @@ public sealed class LaneOccupancy {
         Array.Clear(_laneCount);
     }
 
-    public void EmitVehicleSpan(int frontLane, float frontS, float length, float speed, int id) {
-        WalkVehicleSpan(frontLane, frontS, length, true, speed, id);
+    public void EmitVehicleSpan(int frontLane, float frontS, float length, float speed, int id,
+        int prevLaneHint = -1) {
+        WalkVehicleSpan(frontLane, frontS, length, prevLaneHint, true, speed, id);
     }
 
     /// <summary>
@@ -129,14 +144,17 @@ public sealed class LaneOccupancy {
     /// exact same lanes, otherwise the CSR cursors desynchronise; the predecessor hint chain is
     /// therefore identical in both modes.
     /// </summary>
-    private void WalkVehicleSpan(int frontLane, float frontS, float length, bool emit, float speed, int id) {
+    private void WalkVehicleSpan(int frontLane, float frontS, float length, int prevLaneHint, bool emit,
+        float speed, int id) {
         if (!(length > 0f)) {
             return;
         }
         float rem = length;
         int lane = frontLane;
         float curFront = frontS;
-        int prevHint = -1;
+        // The vehicle's committed predecessor hint is only valid for the lane directly before FrontLane; at
+        // depth >= 1 the body has crossed two or more seams and the hint chain is no longer authoritative.
+        int prevHint = prevLaneHint;
         for (int depth = 0; depth < MaxSpanLanes; depth++) {
             float tail = curFront - rem;
             if (tail >= 0f) {
@@ -157,7 +175,7 @@ public sealed class LaneOccupancy {
             if (prev < 0) {
                 return;
             }
-            prevHint = lane;
+            prevHint = -1;   // only the immediate predecessor hint is committed state
             lane = prev;
             curFront = _lanes.LaneLength[lane];
             if (curFront <= 0f) {
@@ -185,6 +203,10 @@ public sealed class LaneOccupancy {
         _entryKind[pos] = kind;
         _entryId[pos] = id;
         _entryLane[pos] = lane;
+        float entryLength = front - tail;
+        if (entryLength > _maxEntryLength) {
+            _maxEntryLength = entryLength;
+        }
     }
 
     /// <summary>Sorts each lane by front and recomputes the CSR counts.</summary>
@@ -280,7 +302,11 @@ public sealed class LaneOccupancy {
                 int scanned = 0;
                 int limit = start + count;
                 for (int k = lo; k < limit && scanned < LeaderScanMax; k++, scanned++) {
-                    if (_entryFront[k] > curS + LeaderScanWindow) {
+                    // No fixed distance window: a long body whose front is far ahead can still have its tail
+                    // inside the lookahead. Entries are sorted by front, and no entry is longer than
+                    // _maxEntryLength, so once front > bestTail + maxLength every later tail is larger —
+                    // an exact early exit that keeps the previous scan cost in dense traffic.
+                    if (!float.IsPositiveInfinity(bestTail) && _entryFront[k] > bestTail + _maxEntryLength) {
                         break;
                     }
                     if (_entryTail[k] < bestTail) {
@@ -342,7 +368,9 @@ public sealed class LaneOccupancy {
             }
         }
         for (int k = lo; k < start + count; k++) {
-            if (_entryFront[k] > front + padding) {
+            // A later entry may be longer than the gap to our front: its own tail can still reach back into
+            // [tail - padding, front + padding], so the safe stop bound includes the longest entry painted.
+            if (_entryFront[k] > front + padding + _maxEntryLength) {
                 break;
             }
             if (_entryTail[k] < front + padding && _entryFront[k] > probe) {
@@ -372,14 +400,62 @@ public sealed class LaneOccupancy {
         float bestFront = float.NegativeInfinity;
         int scanned = 0;
         for (int k = lo - 1; k >= start && scanned < LeaderScanMax; k--, scanned++) {
-            if (_entryFront[k] < tailS - LeaderScanWindow) {
+            if (_entryFront[k] < tailS - FollowerScanWindow) {
                 break;
             }
-            if (_entryFront[k] < tailS && _entryFront[k] > bestFront) {
+            if (_entryFront[k] <= tailS && _entryFront[k] > bestFront) {
                 bestFront = _entryFront[k];
             }
         }
         return float.IsNegativeInfinity(bestFront) ? float.PositiveInfinity : tailS - bestFront;
+    }
+
+    /// <summary>
+    /// Nearest <see cref="OccupancyKind.Obstacle"/> entry ahead of <paramref name="minS"/> on one lane.
+    /// Returns its tail (near edge) so a committing candidate can stop <c>minGap</c> before it. Unlike a
+    /// single per-lane scalar, obstacles already behind <paramref name="minS"/> never mask a later one.
+    /// <paramref name="includeBeforeMinS"/> keeps an obstacle whose front is at/just before the probe
+    /// (a straddling body must still clamp the advance to 0).
+    /// </summary>
+    public bool TryFindNextObstacleTail(int lane, float minS, bool includeBeforeMinS, out float tail) {
+        tail = float.PositiveInfinity;
+        if (lane < 0 || lane >= _lanes.LaneCount) {
+            return false;
+        }
+        int start = _laneStart[lane];
+        int count = _laneCount[lane];
+        if (count == 0) {
+            return false;
+        }
+        int lo = start;
+        int hi = start + count;
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            float front = _entryFront[mid];
+            bool before = includeBeforeMinS ? front < minS : front <= minS;
+            if (before) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        float bestTail = float.PositiveInfinity;
+        for (int k = lo; k < start + count; k++) {
+            // A long obstacle further ahead can have a smaller tail than the first obstacle in front of
+            // the probe. Keep scanning (like FindLeader) and return the minimum obstacle tail; entries
+            // whose front is beyond bestTail + maxEntryLength can no longer reach behind it.
+            if (_entryFront[k] > bestTail + _maxEntryLength) {
+                break;
+            }
+            if (_entryKind[k] == OccupancyKind.Obstacle && _entryTail[k] < bestTail) {
+                bestTail = _entryTail[k];
+            }
+        }
+        if (float.IsPositiveInfinity(bestTail)) {
+            return false;
+        }
+        tail = bestTail;
+        return true;
     }
 
     /// <summary>Per-junction occupancy counts (vehicles + obstacles). <paramref name="counts"/> is zeroed here.</summary>
@@ -391,6 +467,23 @@ public sealed class LaneOccupancy {
         for (int i = 0; i < EntryCount; i++) {
             int lane = _entryLane[i];
             int j = _lanes.LaneJunction[lane];
+            if (j >= 0) {
+                counts[j]++;
+            }
+        }
+    }
+
+    /// <summary>Per-junction obstacle counts only (projected player / wreck bodies inside the junction).</summary>
+    public void ComputeJunctionObstacleOccupancy(int[] counts) {
+        Array.Clear(counts, 0, _lanes.JunctionCount);
+        if (_lanes.JunctionCount == 0) {
+            return;
+        }
+        for (int i = 0; i < EntryCount; i++) {
+            if (_entryKind[i] != OccupancyKind.Obstacle) {
+                continue;
+            }
+            int j = _lanes.LaneJunction[_entryLane[i]];
             if (j >= 0) {
                 counts[j]++;
             }

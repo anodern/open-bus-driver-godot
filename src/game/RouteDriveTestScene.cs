@@ -781,6 +781,10 @@ public partial class RouteDriveTestScene : Node3D, IVehicleConsoleHost, IWorldCo
         }
 
         _controller.SetVehicleForDebug(newVehicle);
+        // The traffic director caches the player body for obstacles / spawn band / recovery queries;
+        // rebind it to the replacement or it keeps steering traffic around the freed old body.
+        _traffic?.SetPlayer(newVehicle);
+        _traffic?.Director?.SetPlayer(newVehicle);
         if (_vehicleCamera != null && GodotObject.IsInstanceValid(_vehicleCamera)) {
             _vehicleCamera.Target = newVehicle;
             _vehicleCamera.Profile = newVehicle.CameraProfile;
@@ -3236,6 +3240,11 @@ public partial class RouteDriveTestScene : Node3D, IVehicleConsoleHost, IWorldCo
                          $"(map='{_traffic.MapPath}')");
             return 1;
         }
+        if (!director.SpawnVehicles) {
+            GD.Print("RouteDriveTest self-test traffic: signals-only mode (BUSDRIVER_TRAFFIC=0); " +
+                     "AI vehicle assertions skipped, signal plans still active=" + director.SignalPlanCount);
+            return 0;
+        }
 
         if (!string.Equals(director.MapPath, _route.MapPath, StringComparison.OrdinalIgnoreCase)) {
             GD.PushError($"RouteDriveTest self-test traffic: lane graph map '{director.MapPath}' does not " +
@@ -3322,7 +3331,13 @@ public partial class RouteDriveTestScene : Node3D, IVehicleConsoleHost, IWorldCo
     }
 
     void HoldBusAt(RouteStopDefinition stop) {
-        _vehicle.GlobalPosition = ToGodot(stop.Position);
+        Vector3 target = ToGodot(stop.Position);
+        // Self-test teleports can jump kilometres between stops: release traffic chunk retention for the
+        // abandoned area so streaming does not keep the old map loaded (and re-lease live wreck ground).
+        if (_vehicle.GlobalPosition.DistanceTo(target) > 64f) {
+            _traffic?.NotifyPlayerTeleported();
+        }
+        _vehicle.GlobalPosition = target;
         _vehicle.Rotation = new Vector3(0f, Mathf.DegToRad(stop.ApproachHeadingDegrees), 0f);
         _vehicle.LinearVelocity = Vector3.Zero;
         _vehicle.AngularVelocity = Vector3.Zero;

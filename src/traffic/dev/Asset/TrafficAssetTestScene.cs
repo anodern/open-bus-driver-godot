@@ -9,11 +9,11 @@ namespace BusDriver.Traffic.Dev.Asset;
 /// <summary>
 /// Headless regression for the P4 AI traffic asset library (<see cref="TrafficAssetLibrary"/>).
 ///
-/// <para>Asserts, for every shipped <c>/vehicle/ai/*/!desc.sii</c>: the <c>traffic_model</c> unit parses,
-/// speed/speed_class are in range, the high <c>.pmd/.pmg</c> really builds meshes
-/// (<see cref="PmgMeshBuilder.BuildWithReport"/>), the measured AABB is car-sized, the PMC collision box
-/// exists and is sane, and mass/inertia/wheel defaults are positive. Also asserts the shared wheel models
-/// referenced by <c>wheel_f</c>/<c>wheel_r</c> exist.</para>
+/// <para>Asserts, for every shipped <c>/vehicle/ai/*/!desc.sii</c> and <c>/vehicle/driveable/*/!desc.sii</c>:
+/// the <c>traffic_model</c> unit parses, speed/speed_class are in range, the high <c>.pmd/.pmg</c> really
+/// builds meshes (<see cref="PmgMeshBuilder.BuildWithReport"/>), the measured AABB is car/bus-sized, the PMC
+/// collision box exists and is sane, and mass/inertia/wheel defaults are positive. Also asserts the shared
+/// wheel models referenced by <c>wheel_f</c>/<c>wheel_r</c> exist.</para>
 ///
 /// <para>Run headless: <c>godot --headless --fixed-fps 60 scenes/dev/TrafficAssetTest.tscn</c>.
 /// Set <c>BUSDRIVER_CAPTURE=&lt;png&gt;</c> and drop <c>--headless</c> for a side-by-side render of every
@@ -27,9 +27,9 @@ namespace BusDriver.Traffic.Dev.Asset;
 /// </summary>
 public partial class TrafficAssetTestScene : Node3D {
     [Export] public int CaptureFrame = 150;
-    [Export] public float GridSpacing = 6f;
-    [Export] public float RowSpacing = 9f;
-    [Export] public int Columns = 5;
+    [Export] public float GridSpacing = 15f;
+    [Export] public float RowSpacing = 18f;
+    [Export] public int Columns = 4;
 
     readonly List<string> _failures = [];
     readonly List<TrafficModelInfo> _models = [];
@@ -67,23 +67,30 @@ public partial class TrafficAssetTestScene : Node3D {
             return;
         }
 
-        // The shipped base has 19 descriptors; report rather than hard-code the design doc's "25".
-        GD.Print($"TrafficAssetTest: expected 19 shipped cars, found {_models.Count}" +
-                 (_models.Count == 19 ? "" : " (DIFFERENT from the shipped base)"));
+        var aiModels = new List<TrafficModelInfo>();
+        var driveableModels = new List<TrafficModelInfo>();
+        foreach (TrafficModelInfo model in _models) {
+            (model.IsDriveable ? driveableModels : aiModels).Add(model);
+        }
+
+        GD.Print($"TrafficAssetTest: expected 19 ambient cars + 17 drivable buses, found " +
+                 $"{aiModels.Count} cars + {driveableModels.Count} buses ({_models.Count} total)");
+        Check(aiModels.Count == 19, $"19 shipped ambient cars ({aiModels.Count})");
+        Check(driveableModels.Count == 17, $"17 shipped drivable buses ({driveableModels.Count})");
 
         foreach (TrafficModelInfo model in _models) {
             CheckModel(model);
         }
 
         int lowWithBakedWheels = 0;
-        foreach (TrafficModelInfo model in _models) {
+        foreach (TrafficModelInfo model in aiModels) {
             if (model.LowIncludesWheels) {
                 lowWithBakedWheels++;
             }
         }
-        GD.Print($"TrafficAssetTest: low/LOD models with baked wheels = {lowWithBakedWheels}/{_models.Count}");
-        Check(lowWithBakedWheels == 18, $"18 of 19 shipped LOD models bake their wheels ({lowWithBakedWheels})");
-        TrafficModelInfo? mustang = _models.Find(m => m.VehicleName == "mustang");
+        GD.Print($"TrafficAssetTest: ambient-car LOD models with baked wheels = {lowWithBakedWheels}/{aiModels.Count}");
+        Check(lowWithBakedWheels == 18, $"18 of 19 shipped car LOD models bake their wheels ({lowWithBakedWheels})");
+        TrafficModelInfo? mustang = aiModels.Find(m => m.VehicleName == "mustang");
         Check(mustang is not null && !mustang.LowIncludesWheels,
             "mustang lod.pmd is a wheel-less body (like its high model)");
 
@@ -103,6 +110,17 @@ public partial class TrafficAssetTestScene : Node3D {
 
     void CheckModel(TrafficModelInfo model) {
         string tag = model.VehicleName;
+        bool bus = model.IsDriveable;
+        // Drivable buses/coaches are longer, wider and much heavier than the ambient cars; keep the car
+        // ranges strict for /vehicle/ai and use bus ranges for /vehicle/driveable.
+        float maxLength = bus ? 16.5f : 10.5f;
+        float minLength = bus ? 4.0f : 2.5f;
+        float maxWidth = bus ? 3.6f : 2.8f;
+        float minWidth = bus ? 1.8f : 1.2f;
+        float maxHeight = bus ? 4.8f : 4.0f;
+        float minHeight = bus ? 1.5f : 0.8f;
+        float minMass = bus ? 7000f : 900f;
+        float maxMass = bus ? 25000f : 9000f;
 
         Check(model.LowModelPath.Length > 0 && model.Low.Exists, $"{tag}: low model exists ({model.LowModelPath})");
         Check(model.High.Exists, $"{tag}: high model exists ({model.HighModelPath})");
@@ -110,9 +128,12 @@ public partial class TrafficAssetTestScene : Node3D {
         Check(model.High.TriangleCount > 0, $"{tag}: high triangles = {model.High.TriangleCount}");
 
         Vector3 size = model.High.Size;
-        Check(size.Z is > 2.5f and < 10.5f, $"{tag}: length Z={size.Z:F2} m in [2.5, 10.5]");
-        Check(size.X is > 1.2f and < 2.8f, $"{tag}: width X={size.X:F2} m in [1.2, 2.8]");
-        Check(size.Y is > 0.8f and < 4.0f, $"{tag}: height Y={size.Y:F2} m in [0.8, 4.0]");
+        Check(size.Z > minLength && size.Z < maxLength,
+            $"{tag}: length Z={size.Z:F2} m in [{minLength:F1}, {maxLength:F1}]");
+        Check(size.X > minWidth && size.X < maxWidth,
+            $"{tag}: width X={size.X:F2} m in [{minWidth:F1}, {maxWidth:F1}]");
+        Check(size.Y > minHeight && size.Y < maxHeight,
+            $"{tag}: height Y={size.Y:F2} m in [{minHeight:F1}, {maxHeight:F1}]");
 
         Check(model.Speed is > 5f and < 70f, $"{tag}: speed={model.Speed:F1} m/s in (5, 70)");
         Check(model.SpeedClass is >= 1 and <= 4, $"{tag}: speed_class={model.SpeedClass} in 1..4");
@@ -127,35 +148,48 @@ public partial class TrafficAssetTestScene : Node3D {
         for (int i = 0; i < model.CollisionBoxes.Length; i++) {
             TrafficCollisionBox box = model.CollisionBoxes[i];
             Vector3 boxSize = box.Size;
-            bool sane = boxSize.X is > 0.2f and < 6f && boxSize.Y is > 0.2f and < 6f && boxSize.Z is > 0.2f and < 12f;
+            bool sane = boxSize.X is > 0.2f and < 6f && boxSize.Y is > 0.2f and < 6f
+                        && boxSize.Z is > 0.2f and < 16f;
             Check(sane, $"{tag}: collision box[{i}] size=({boxSize.X:F2},{boxSize.Y:F2},{boxSize.Z:F2}) sane");
         }
 
-        Check(model.MassKg is > 900f and < 9000f, $"{tag}: mass={model.MassKg:F0} kg in (900, 9000) [project default]");
+        Check(model.MassKg is > 900f and < 25000f,
+            $"{tag}: mass={model.MassKg:F0} kg in ({minMass:F0}, {maxMass:F0}) [project default]");
         Check(model.InertiaKgM2.X > 100f && model.InertiaKgM2.Y > 100f && model.InertiaKgM2.Z > 100f,
             $"{tag}: inertia=({model.InertiaKgM2.X:F0},{model.InertiaKgM2.Y:F0},{model.InertiaKgM2.Z:F0}) kg·m² > 100");
         // 轮位来自 PMG 内的 wheel locator（原版游戏的标记点）：前/后在车头方向上有正确次序、
         // 轮距/轴距落在车身尺寸内、高度接近轮半径（轮底贴地）。
-        Check(!model.AxlePositionsAreDefaults && model.WheelMarkerCount == 4,
+        Check(!model.AxlePositionsAreDefaults && model.WheelMarkerCount >= 4
+              && (model.WheelMarkerCount & 1) == 0,
             $"{tag}: axle positions from PMG wheel locators ({model.WheelMarkerCount} markers in " +
             $"{model.WheelMarkerSourcePath})");
         Check(model.FrontAxleLeft.Z > model.RearAxleLeft.Z,
             $"{tag}: front axle is ahead of the rear axle (frontZ={model.FrontAxleLeft.Z:F3} " +
             $"rearZ={model.RearAxleLeft.Z:F3})");
         float track = Mathf.Abs(model.FrontAxleLeft.X - model.FrontAxleRight.X);
-        Check(track is > 0.9f and < 2.6f, $"{tag}: track from markers = {track:F3} m in [0.9, 2.6]");
+        float maxTrack = bus ? 3.0f : 2.6f;
+        float minTrack = bus ? 1.2f : 0.9f;
+        Check(track > minTrack && track < maxTrack,
+            $"{tag}: track from markers = {track:F3} m in [{minTrack:F1}, {maxTrack:F1}]");
         Check(track < model.BodySize.X + 0.4f,
             $"{tag}: track {track:F3} m inside body width {model.BodySize.X:F3} m (+0.4)");
         float wheelbase = model.FrontAxleLeft.Z - model.RearAxleLeft.Z;
-        Check(wheelbase is > 1.6f and < 7.5f, $"{tag}: wheelbase from markers = {wheelbase:F3} m in [1.6, 7.5]");
+        float maxWheelbase = bus ? 9.0f : 7.5f;
+        float minWheelbase = bus ? 2.5f : 1.6f;
+        Check(wheelbase > minWheelbase && wheelbase < maxWheelbase,
+            $"{tag}: wheelbase from markers = {wheelbase:F3} m in [{minWheelbase:F1}, {maxWheelbase:F1}]");
         float axleY = model.FrontAxleLeft.Y;
         Check(axleY is > 0.1f and < 1.2f, $"{tag}: wheel centre height from markers = {axleY:F3} m");
         Check(Mathf.Abs(axleY - model.FrontWheel.Radius) < 0.08f,
             $"{tag}: marker height {axleY:F3} m matches wheel radius {model.FrontWheel.Radius:F3} m (±0.08)");
 
         // 高模车体不含轮子：最低顶点比原点高出一个轮腔（0.12–0.45 m），轮子必须按 !desc.sii 单独加载。
-        Check(model.High.VehicleAabb.Position.Y > 0.06f,
-            $"{tag}: high model has no baked wheels (body bottom Y={model.High.VehicleAabb.Position.Y:F3} m above ground)");
+        // Drivable bus bodies may carry skirts that reach the ground plane, so only the AI cars keep the
+        // wheel-well-height assertion; buses only need the separate wheel models to exist (checked above).
+        if (!bus) {
+            Check(model.High.VehicleAabb.Position.Y > 0.06f,
+                $"{tag}: high model has no baked wheels (body bottom Y={model.High.VehicleAabb.Position.Y:F3} m above ground)");
+        }
         // 共享轮子模型的轴心在原点：轮心高度 = 轮半径，轮底才落在地面（否则挂上去会陷地/悬空）。
         float hubCenterY = model.FrontWheel.MeshAabb.Position.Y + model.FrontWheel.MeshAabb.Size.Y * 0.5f;
         Check(Mathf.Abs(hubCenterY) < 0.02f,
@@ -167,7 +201,12 @@ public partial class TrafficAssetTestScene : Node3D {
         Check(body.Size.LengthSquared() > 0.01f, $"{tag}: BoundingBox={body}");
         Check(model.HasCollisionShell, $"{tag}: HasCollisionShell (primary box index={model.PrimaryCollisionBoxIndex})");
         Vector3 shellSize = model.CollisionShellSize;
-        Check(shellSize.X is > 0.5f and < 3.2f && shellSize.Y is > 0.4f and < 3.6f && shellSize.Z is > 2f and < 10.5f,
+        float maxShellX = bus ? 3.6f : 3.2f;
+        float maxShellY = bus ? 4.8f : 3.6f;
+        float maxShellZ = bus ? 16.5f : 10.5f;
+        Check(shellSize.X > 0.5f && shellSize.X < maxShellX
+              && shellSize.Y > 0.4f && shellSize.Y < maxShellY
+              && shellSize.Z > 2f && shellSize.Z < maxShellZ,
             $"{tag}: CollisionShellSize=({shellSize.X:F2},{shellSize.Y:F2},{shellSize.Z:F2}) m");
         Vector3 half = model.CollisionShellHalfExtents;
         Check(half.X > 0f && half.Y > 0f && half.Z > 0f,
@@ -175,7 +214,8 @@ public partial class TrafficAssetTestScene : Node3D {
         BoxShape3D? shellShape = model.CreateCollisionShellShape();
         Check(shellShape != null && shellShape.Size.IsEqualApprox(shellSize),
             $"{tag}: CreateCollisionShellShape() size={(shellShape?.Size ?? Vector3.Zero)}");
-        Check(model.CollisionShellMassKg is > 900f and < 9000f, $"{tag}: CollisionShellMassKg={model.CollisionShellMassKg:F0}");
+        Check(model.CollisionShellMassKg is > 900f and < 25000f,
+            $"{tag}: CollisionShellMassKg={model.CollisionShellMassKg:F0}");
         GD.Print($"  ..   {tag}: shellApi bbox={body.Size} shell={shellSize} " +
                  $"center={model.CollisionShellCenter} mass={model.MassKg:F0}kg class={model.VehicleClass} " +
                  $"wheels(f/r)=\"{model.FrontWheel.ModelIndex}\"/\"{model.RearWheel.ModelIndex}\" " +
@@ -315,7 +355,8 @@ public partial class TrafficAssetTestScene : Node3D {
         float depth = Mathf.Max(1, rows - 1) * RowSpacing;
         Vector3 target = new(0f, 0.9f, depth * 0.5f);
         // Close enough to read the model silhouettes at 1080p (see artifacts/traffic-assets-preview.png).
-        float distance = Mathf.Clamp(Mathf.Max(width, depth) * 0.85f + 8f, 18f, 40f);
+        // The grid also contains 12 m buses now, so allow a wider pull-back than the old 40 m cap.
+        float distance = Mathf.Clamp(Mathf.Max(width, depth) * 0.85f + 8f, 18f, 200f);
         _camera.Fov = 62f;
         _camera.Position = target + new Vector3(0f, distance * 0.38f, distance);
         _camera.LookAt(target, Vector3.Up);

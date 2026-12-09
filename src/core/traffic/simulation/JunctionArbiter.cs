@@ -35,13 +35,27 @@ public sealed class JunctionArbiter {
     private readonly int[] _holderCount;
     private readonly TrafficId[] _holderIds;
     private readonly int[] _holderMovements;
+    /// <summary>Signal port each holder entered by (two different ports of one junction always conflict).</summary>
+    private readonly int[] _holderPorts;
+    /// <summary>
+    /// Per holder: true once the holder's body actually entered the junction. A freshly granted holder
+    /// that is still approaching the entry lane is retained across ticks (see <see cref="ReleaseCleared"/>);
+    /// treating "not touching yet" as "cleared" released the permit on the next tick and made the car
+    /// brake/re-grant every 2 ticks.
+    /// </summary>
+    private readonly bool[] _holderEntered;
     private readonly bool[] _unknownOccupant;
-    private readonly bool[] _signalStop;
-    /// <summary>Junctions that received a signal entry this tick (i.e. are signalised).</summary>
-    private readonly bool[] _signalKnown;
+    /// <summary>Signal state per dense signal port (traffic lights key on ports, not physical junctions).</summary>
+    private readonly bool[] _portSignalStop;
+    private readonly bool[] _portSignalKnown;
     private readonly int[] _requestCount;
     private readonly int[] _requestStart;
     private int[] _requestSlots;
+    /// <summary>Exit-lane metres reserved by grants made earlier in the same <see cref="Arbitrate"/> pass.</summary>
+    private readonly float[] _exitReservedMeters;
+    private readonly int[] _exitReservedStamp;
+    private int _exitStamp;
+    private int[] _obstacleOccupantScratch = Array.Empty<int>();
 
     public int JunctionCount => _lanes.JunctionCount;
 
@@ -103,14 +117,20 @@ public sealed class JunctionArbiter {
         _holderCount = new int[count];
         _holderIds = new TrafficId[count * _maxHolders];
         _holderMovements = new int[count * _maxHolders];
+        _holderPorts = new int[count * _maxHolders];
+        _holderEntered = new bool[count * _maxHolders];
         _unknownOccupant = new bool[count];
-        _signalStop = new bool[count];
-        _signalKnown = new bool[count];
+        int portCount = Math.Max(1, lanes.SignalPortCount);
+        _portSignalStop = new bool[portCount];
+        _portSignalKnown = new bool[portCount];
         _requestCount = new int[count];
         _requestStart = new int[count + 1];
         _requestSlots = new int[Math.Max(256, Math.Min(lanes.LaneCount, 4096))];
+        _exitReservedMeters = new float[Math.Max(1, lanes.LaneCount)];
+        _exitReservedStamp = new int[Math.Max(1, lanes.LaneCount)];
         for (int i = 0; i < _holderIds.Length; i++) {
             _holderIds[i] = TrafficId.None;
+            _holderPorts[i] = -1;
         }
     }
 
@@ -119,10 +139,15 @@ public sealed class JunctionArbiter {
     public void Reset() {
         Array.Fill(_holderIds, TrafficId.None);
         Array.Clear(_holderMovements);
+        Array.Fill(_holderPorts, -1);
+        Array.Clear(_holderEntered);
         Array.Clear(_holderCount);
-        Array.Clear(_signalStop);
-        Array.Clear(_signalKnown);
+        Array.Clear(_portSignalStop);
+        Array.Clear(_portSignalKnown);
         Array.Clear(_unknownOccupant);
+        Array.Clear(_exitReservedMeters);
+        Array.Clear(_exitReservedStamp);
+        _exitStamp = 0;
         GrantCount = 0;
         DenialCount = 0;
         HeldCount = 0;
@@ -178,8 +203,8 @@ public sealed class JunctionArbiter {
 
     /// <summary>Reads the red/green state for every junction touched by <paramref name="input"/>.</summary>
     public void BeginTick(in TrafficTickInput input) {
-        Array.Clear(_signalStop);
-        Array.Clear(_signalKnown);
+        Array.Clear(_portSignalStop);
+        Array.Clear(_portSignalKnown);
         GrantCount = 0;
         DenialCount = 0;
         MaxConcurrentHolders = 0;
@@ -200,12 +225,12 @@ public sealed class JunctionArbiter {
         int count = Math.Min(input.SignalCount, input.Signals.Length);
         for (int i = 0; i < count; i++) {
             ref readonly JunctionSignal signal = ref input.Signals[i];
-            int index = FindJunction(signal.JunctionId);
-            if (index < 0) {
+            int port = _lanes.FindSignalPort(signal.JunctionId);
+            if (port < 0) {
                 continue;
             }
-            _signalStop[index] = signal.State == JunctionSignalState.Stop;
-            _signalKnown[index] = true;
+            _portSignalStop[port] = signal.State == JunctionSignalState.Stop;
+            _portSignalKnown[port] = true;
         }
     }
 
@@ -217,17 +242,67 @@ public sealed class JunctionArbiter {
         return index >= 0 ? index : -1;
     }
 
-    /// <summary>True when the junction is signalised (the tick input carried an entry for it).</summary>
-    public bool HasSignal(int junction) =>
-        junction >= 0 && junction < JunctionCount && _signalKnown[junction];
+    /// <summary>True when the lane departs a signal port that received a signal entry this tick.</summary>
+    public bool HasSignalLane(int lane) {
+        if ((uint)lane >= (uint)_lanes.LaneCount) {
+            return false;
+        }
+        int port = _lanes.LaneSignalPort[lane];
+        return port >= 0 && _portSignalKnown[port];
+    }
 
-    public bool IsStoppedBySignal(int junction) =>
-        junction >= 0 && junction < JunctionCount && _signalStop[junction];
+    /// <summary>True when the lane's signal port is red (stop).</summary>
+    public bool IsStoppedBySignalLane(int lane) {
+        if ((uint)lane >= (uint)_lanes.LaneCount) {
+            return false;
+        }
+        int port = _lanes.LaneSignalPort[lane];
+        return port >= 0 && _portSignalKnown[port] && _portSignalStop[port];
+    }
+
+    /// <summary>True when any signal port of the physical junction received state this tick.</summary>
+    public bool HasSignal(int junction) {
+        if (junction < 0 || junction >= JunctionCount) {
+            return false;
+        }
+        for (int port = 0; port < _lanes.SignalPortCount; port++) {
+            if (_lanes.SignalPortJunction[port] == junction && _portSignalKnown[port]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>True when any signal port of the physical junction is red (conservative diagnostic).</summary>
+    public bool IsStoppedBySignal(int junction) {
+        if (junction < 0 || junction >= JunctionCount) {
+            return false;
+        }
+        for (int port = 0; port < _lanes.SignalPortCount; port++) {
+            if (_lanes.SignalPortJunction[port] == junction && _portSignalKnown[port] && _portSignalStop[port]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool IsRequestStopped(in VehicleStore store, int slot) {
+        int intent = store.IntentSuccessor[slot];
+        return IsStoppedBySignalLane(intent);
+    }
 
     /// <summary>
     /// Drops permits whose holder has been removed, latched as an incident, or cleared the junction.
     /// Each holder is released independently, so one movement leaving never releases another.
     /// Must run before <see cref="Arbitrate"/> so vacated capacity can be granted in the same tick.
+    ///
+    /// <para><b>Approach retention</b>: a permit is granted up to
+    /// <see cref="TrafficSimSettings.JunctionRequestDistance"/> metres before the entry, so a holder is
+    /// normally granted while still on the approach lane. Releasing on "does not touch the junction yet"
+    /// dropped the permit on the very next tick (the car re-requested/got re-granted every 2 ticks,
+    /// braking between grants and breaking FIFO). A holder that has not entered is therefore retained
+    /// while its intent still points into this junction, it is within the request window and its port is
+    /// not red. Once it entered (<see cref="_holderEntered"/>) the old clear-on-leave rule applies.</para>
     /// </summary>
     public void ReleaseCleared(VehicleStore store, LaneOccupancy occupancy) {
         _ = occupancy;
@@ -238,28 +313,71 @@ public sealed class JunctionArbiter {
             for (int i = 0; i < count; i++) {
                 TrafficId id = _holderIds[baseIndex + i];
                 if (!id.IsValid) {
+                    _holderPorts[baseIndex + i] = -1;
+                    _holderEntered[baseIndex + i] = false;
                     continue;
                 }
-                bool keep = store.TryFind(id, out int slot)
-                            && store.State[slot] == TrafficEntityState.Active
-                            && TouchesJunction(store, slot, j);
+                bool exists = store.TryFind(id, out int slot) && store.State[slot] == TrafficEntityState.Active;
+                bool keep = false;
+                bool entered = _holderEntered[baseIndex + i];
+                if (exists) {
+                    if (TouchesJunction(store, slot, j)) {
+                        entered = true;
+                        keep = true;
+                    } else if (entered) {
+                        // Already inside and now fully cleared: release.
+                        keep = false;
+                        entered = false;
+                    } else {
+                        keep = ShouldRetainApproachingHolder(store, slot, j);
+                    }
+                }
                 if (keep) {
                     _holderIds[baseIndex + write] = id;
                     _holderMovements[baseIndex + write] = _holderMovements[baseIndex + i];
+                    // Compaction must move every per-holder column together. Leaving the port behind gave
+                    // the compacted holder its predecessor's port, so a same-port follower looked like a
+                    // cross-port movement and was denied as a conflict.
+                    _holderPorts[baseIndex + write] = _holderPorts[baseIndex + i];
+                    _holderEntered[baseIndex + write] = entered;
                     write++;
                 } else {
-                    if (store.TryFind(id, out int freed) && store.JunctionHeld[freed] == j) {
-                        store.JunctionHeld[freed] = -1;
-                        store.JunctionRequestTick[freed] = -1;
+                    _holderEntered[baseIndex + i] = false;
+                    if (exists && store.JunctionHeld[slot] == j) {
+                        store.JunctionHeld[slot] = -1;
+                        store.JunctionRequestTick[slot] = -1;
                     }
                 }
             }
             for (int i = write; i < count; i++) {
                 _holderIds[baseIndex + i] = TrafficId.None;
+                _holderPorts[baseIndex + i] = -1;
+                _holderEntered[baseIndex + i] = false;
             }
             _holderCount[j] = write;
         }
         RecountHolders();
+    }
+
+    /// <summary>
+    /// A granted holder that has not reached the junction keeps its permit while it is still committed to
+    /// this junction (intent successor points at it), inside the request window and not held at a red
+    /// stop line. Anything else (intent changed, drove away, red light) releases as before.
+    /// </summary>
+    private bool ShouldRetainApproachingHolder(VehicleStore store, int slot, int junction) {
+        int lane = store.FrontLane[slot];
+        if (lane < 0 || lane >= _lanes.LaneCount || _lanes.LaneJunction[lane] >= 0) {
+            return false;
+        }
+        int intent = store.IntentSuccessor[slot];
+        if (intent < 0 || intent >= _lanes.LaneCount || _lanes.LaneJunction[intent] != junction) {
+            return false;
+        }
+        if (IsStoppedBySignalLane(intent)) {
+            return false;
+        }
+        float remaining = _lanes.LaneLength[lane] - store.FrontS[slot];
+        return remaining <= _settings.JunctionRequestDistance + 2f;
     }
 
     private int[] _occupancyScratch = Array.Empty<int>();
@@ -274,15 +392,24 @@ public sealed class JunctionArbiter {
     private void RecountHolders() {
         int total = 0;
         int held = 0;
+        int maxConcurrent = 0;
         for (int j = 0; j < JunctionCount; j++) {
             int count = _holderCount[j];
             total += count;
             if (count > 0) {
                 held++;
             }
+            if (count > maxConcurrent) {
+                maxConcurrent = count;
+            }
         }
         HolderTotal = total;
         HeldCount = held;
+        // Also fold retained (approach) holders into the observed maximum: a permit kept while the car is
+        // still before the stop line is a live concurrent holder even on a tick that granted nothing new.
+        if (maxConcurrent > MaxConcurrentHolders) {
+            MaxConcurrentHolders = maxConcurrent;
+        }
     }
 
     /// <summary>True when the vehicle body currently covers at least one lane that belongs to the junction.</summary>
@@ -328,10 +455,21 @@ public sealed class JunctionArbiter {
             return;
         }
         occupancy.ComputeJunctionOccupancy(_occupantScratch());
+        if (_obstacleOccupantScratch.Length != Math.Max(1, JunctionCount)) {
+            _obstacleOccupantScratch = new int[Math.Max(1, JunctionCount)];
+        }
+        occupancy.ComputeJunctionObstacleOccupancy(_obstacleOccupantScratch);
 
         // Occupants that are not arbiter holders (e.g. a body committed by a spawn inside the junction)
         // cannot be reasoned about with the movement table, so the junction is blocked for this tick.
+        // Projected obstacles (player / wreck) inside the junction are equally invisible to the movement
+        // table: a car would otherwise be granted while the player sits in the middle of the crossing.
         Array.Clear(_unknownOccupant);
+        for (int j = 0; j < JunctionCount; j++) {
+            if (_obstacleOccupantScratch[j] > 0) {
+                _unknownOccupant[j] = true;
+            }
+        }
         for (int slot = 0; slot < store.Count; slot++) {
             if (store.State[slot] != TrafficEntityState.Active || store.JunctionHeld[slot] >= 0) {
                 continue;
@@ -357,7 +495,7 @@ public sealed class JunctionArbiter {
             if (store.State[slot] != TrafficEntityState.Active || store.JunctionHeld[slot] >= 0) {
                 continue;
             }
-            if (_signalStop[junction]) {
+            if (IsRequestStopped(store, slot)) {
                 continue;
             }
             _requestCount[junction]++;
@@ -381,13 +519,18 @@ public sealed class JunctionArbiter {
             if (store.State[slot] != TrafficEntityState.Active || store.JunctionHeld[slot] >= 0) {
                 continue;
             }
-            if (_signalStop[junction]) {
+            if (IsRequestStopped(store, slot)) {
                 continue;
             }
             _requestSlots[_requestStart[junction] + _requestCount[junction]] = slot;
             _requestCount[junction]++;
         }
 
+        _exitStamp++;
+        if (_exitStamp == int.MaxValue) {
+            Array.Clear(_exitReservedStamp);
+            _exitStamp = 1;
+        }
         for (int j = 0; j < JunctionCount; j++) {
             int start = _requestStart[j];
             int count = _requestCount[j];
@@ -396,36 +539,45 @@ public sealed class JunctionArbiter {
             }
             int holders = _holderCount[j];
             int baseIndex = j * _maxHolders;
-            bool green = _signalKnown[j] && !_signalStop[j];
             if (holders >= _maxHolders) {
                 DenialCount += count;
                 BusyDenials += count;
-                if (green) {
-                    GreenBusyDenials += count;
+                for (int k = 0; k < count; k++) {
+                    int slot = _requestSlots[start + k];
+                    if (HasSignalLane(store.IntentSuccessor[slot])) {
+                        GreenBusyDenials++;
+                    }
                 }
                 continue;
             }
             if (_unknownOccupant[j]) {
                 DenialCount += count;
                 UnknownOccupantDenials += count;
-                if (green) {
-                    GreenUnknownOccupantDenials += count;
+                for (int k = 0; k < count; k++) {
+                    int slot = _requestSlots[start + k];
+                    if (HasSignalLane(store.IntentSuccessor[slot])) {
+                        GreenUnknownOccupantDenials++;
+                    }
                 }
                 continue;
             }
             SortRequests(store, start, count);
+            _exitStamp++;
+            if (_exitStamp == int.MaxValue) {
+                Array.Clear(_exitReservedStamp);
+                _exitStamp = 1;
+            }
             for (int k = 0; k < count; k++) {
                 if (holders >= _maxHolders) {
                     int remaining = count - k;
                     DenialCount += remaining;
                     BusyDenials += remaining;
-                    if (green) {
-                        GreenBusyDenials += remaining;
-                    }
-                    break;
+                    continue;
                 }
                 int slot = _requestSlots[start + k];
-                if (!HasExitRoom(store, occupancy, slot)) {
+                int intent = store.IntentSuccessor[slot];
+                bool green = HasSignalLane(intent);
+                if (!HasExitRoom(store, occupancy, slot, j, out int exitLane)) {
                     DenialCount++;
                     ExitDenials++;
                     if (green) {
@@ -434,10 +586,11 @@ public sealed class JunctionArbiter {
                     continue;
                 }
                 int movement = -1;
+                int port = -1;
                 if (!_settings.WholeJunctionMutex) {
-                    int intent = store.IntentSuccessor[slot];
                     if ((uint)intent < (uint)_lanes.LaneCount && _lanes.LaneJunction[intent] == j) {
                         movement = _conflicts.LaneLocal[intent];
+                        port = _lanes.LaneSignalPort[intent];
                     }
                     if (movement < 0) {
                         // No movement table entry: conservatively treat the request as conflicting with
@@ -449,7 +602,7 @@ public sealed class JunctionArbiter {
                         }
                         continue;
                     }
-                    if (ConflictsWithHolders(baseIndex, holders, movement, out bool crossMovement)) {
+                    if (ConflictsWithHolders(baseIndex, holders, movement, port, out bool crossMovement)) {
                         ConflictDenials++;
                         DenialCount++;
                         if (green) {
@@ -466,6 +619,8 @@ public sealed class JunctionArbiter {
                 TrafficId id = store.GetId(slot);
                 _holderIds[baseIndex + holders] = id;
                 _holderMovements[baseIndex + holders] = movement;
+                _holderPorts[baseIndex + holders] = port;
+                _holderEntered[baseIndex + holders] = false;
                 holders++;
                 store.JunctionHeld[slot] = j;
                 store.JunctionRequestTick[slot] = -1;
@@ -473,6 +628,7 @@ public sealed class JunctionArbiter {
                 if (holders > 1) {
                     ConcurrentGrants++;
                 }
+                ReserveExit(exitLane, store.Length[slot] + Math.Max(0f, _settings.JunctionExitMargin));
             }
             _holderCount[j] = holders;
             if (holders > MaxConcurrentHolders) {
@@ -482,18 +638,18 @@ public sealed class JunctionArbiter {
         RecountHolders();
     }
 
-    private bool ConflictsWithHolders(int baseIndex, int holders, int movement, out bool crossMovement) {
+    private bool ConflictsWithHolders(int baseIndex, int holders, int movement, int port, out bool crossMovement) {
         int junction = baseIndex / _maxHolders;
         crossMovement = false;
         bool conflict = false;
         for (int i = 0; i < holders; i++) {
             int holderMovement = _holderMovements[baseIndex + i];
-            // Same entry movement = the holder is the vehicle directly ahead on this path. Following is
-            // governed by the leader/occupancy constraint (and the exit-room check), not by the crossing
-            // conflict table: the table marks every movement as conflicting with itself, so treating it as
-            // a conflict made each car wait for the car ahead to clear the whole junction - the "AI stops
-            // at a green light" bug (measured: 42 925 / 42 925 conflict denials were same-movement).
-            if (holderMovement == movement) {
+            int holderPort = _holderPorts[baseIndex + i];
+            // Same entry movement + same signal port = the holder is the vehicle directly ahead on this
+            // path. Following is governed by the leader/occupancy constraint (and the exit-room check),
+            // not by the crossing conflict table. A different port (even with the same local lane index
+            // in another prefab) is never exempt: opposite approaches must mutually exclude.
+            if (holderMovement == movement && holderPort == port) {
                 continue;
             }
 
@@ -533,23 +689,59 @@ public sealed class JunctionArbiter {
         return store.Id[a] < store.Id[b];
     }
 
-    /// <summary>Full-vehicle + margin room on the exit lane after the junction connector.</summary>
-    private bool HasExitRoom(VehicleStore store, LaneOccupancy occupancy, int slot) {
+    /// <summary>
+    /// Full-vehicle + margin room on the road lane after the junction connector. The connector chain is
+    /// followed until a lane that leaves the physical junction (<c>LaneJunction != j</c>), because the
+    /// prefab may have several connector segments before the actual exit. Grants made earlier in the same
+    /// <see cref="Arbitrate"/> pass reserve their vehicle length on the exit lane, so two cars cannot be
+    /// released into a one-car exit in one tick.
+    /// </summary>
+    private bool HasExitRoom(VehicleStore store, LaneOccupancy occupancy, int slot, int junction,
+        out int exitLane) {
+        exitLane = -1;
         int connector = store.IntentSuccessor[slot];
         if (connector < 0) {
             return false;
         }
-        int exit = _lanes.ChooseSuccessor(connector, -1);
-        float required = store.Length[slot] + Math.Max(0f, _settings.JunctionExitMargin);
-        if (exit < 0) {
-            return _lanes.IsSink(connector);
+        int cur = connector;
+        for (int depth = 0; depth < Math.Max(1, _settings.MaxSuccessorDepth); depth++) {
+            if (cur < 0 || cur >= _lanes.LaneCount) {
+                return false;
+            }
+            if (_lanes.LaneJunction[cur] != junction) {
+                exitLane = cur;
+                break;
+            }
+            int next = _lanes.ChooseSuccessor(cur, -1);
+            if (next < 0) {
+                // Connector chain ends at a sink: no road exit to protect.
+                return _lanes.IsSink(cur);
+            }
+            cur = next;
         }
+        if (exitLane < 0) {
+            return false;
+        }
+        float required = store.Length[slot] + Math.Max(0f, _settings.JunctionExitMargin);
+        float reserved = _exitReservedStamp[exitLane] == _exitStamp ? _exitReservedMeters[exitLane] : 0f;
+        float probe = required + reserved;
         float free = occupancy.FreeDistanceAhead(
-            exit,
+            exitLane,
             0f,
-            _lanes.ChooseSuccessor(exit, -1),
+            -1,
             Math.Max(1, _settings.MaxSuccessorDepth),
-            required);
-        return free >= required - 1e-3f;
+            probe);
+        return free - reserved >= required - 1e-3f;
+    }
+
+    private void ReserveExit(int exitLane, float meters) {
+        if ((uint)exitLane >= (uint)_exitReservedMeters.Length) {
+            return;
+        }
+        if (_exitReservedStamp[exitLane] != _exitStamp) {
+            _exitReservedStamp[exitLane] = _exitStamp;
+            _exitReservedMeters[exitLane] = 0f;
+        }
+        _exitReservedMeters[exitLane] += MathF.Max(0f, meters);
     }
 }

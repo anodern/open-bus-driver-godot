@@ -42,6 +42,12 @@ public sealed class TrafficGraphAuditResult {
     public int UnmarkedInteriorSegments;
     public int JunctionsWithUnmarkedInteriorSegments;
 
+    // Signal-port identity: entry connectors carry a dense port id (light gating), interior connectors
+    // and road lanes must not.
+    public int DistinctSignalPorts;
+    public int ConnectorsWithSignalPort;
+    public int SignalPortsWithoutJunction;
+
     // Coverage / usability evidence for P4 (impl-plan §3).
     public int EnabledLanes;
     public int LargestComponentLanes;
@@ -74,6 +80,8 @@ public sealed class TrafficGraphAuditResult {
         Console.WriteLine($"junctionInterior connectorWithJunctionId={ConnectorsWithJunctionId} " +
                           $"interiorSegments={InteriorConnectorSegments} unmarkedInterior={UnmarkedInteriorSegments} " +
                           $"junctionsWithUnmarkedInterior={JunctionsWithUnmarkedInteriorSegments}");
+        Console.WriteLine($"signalPorts distinct={DistinctSignalPorts} connectors={ConnectorsWithSignalPort} " +
+                          $"withoutJunction={SignalPortsWithoutJunction}");
         Console.WriteLine($"enabledLanes={EnabledLanes} largestComponent={LargestComponentLanes} " +
                           $"largestNonEmptyComponent={LargestNonEmptyComponentLanes} ({LargestNonEmptyComponentShare:P1} of lanes) " +
                           $"forbiddenDeadEnds={ForbiddenDeadEndLanes} spawnableLanes={SpawnableLanes}");
@@ -101,8 +109,8 @@ public static class TrafficGraphAudit {
         ArgumentNullException.ThrowIfNull(graph);
         var result = new TrafficGraphAuditResult { Pass = true, Lanes = graph.LaneCount };
         var junctionLaneCounts = new Dictionary<int, int>();
-        var unmarkedInteriorJunctions = new HashSet<int>();
-        ReadOnlySpan<Lane> lanes = graph.Lanes;
+        var signalPorts = new HashSet<int>();
+        var unmarkedInteriorJunctions = new HashSet<int>();        ReadOnlySpan<Lane> lanes = graph.Lanes;
         ReadOnlySpan<LaneSample> samples = graph.Samples;
         ReadOnlySpan<int> successors = graph.Successors;
         ReadOnlySpan<int> predecessors = graph.Predecessors;
@@ -132,6 +140,18 @@ public static class TrafficGraphAudit {
                 }
             } else if (lane.JunctionId >= 0) {
                 result.Fail($"road lane {i}: JunctionId {lane.JunctionId} must be -1");
+            }
+
+            if (lane.SignalPortId >= 0) {
+                if (lane.Kind != LaneKind.Connector) {
+                    result.Fail($"road lane {i}: SignalPortId {lane.SignalPortId} must be -1");
+                } else {
+                    result.ConnectorsWithSignalPort++;
+                    signalPorts.Add(lane.SignalPortId);
+                    if (lane.JunctionId < 0) {
+                        result.SignalPortsWithoutJunction++;
+                    }
+                }
             }
 
             if (!(lane.Length > 0f) || !float.IsFinite(lane.Length)) {
@@ -434,7 +454,78 @@ public static class TrafficGraphAudit {
             result.Fail($"build reported {report.AmbiguousPorts} ambiguous ports");
         }
 
+        if (graph.RecomputeVersion() != graph.Version) {
+            result.Fail($"graph version {graph.Version} does not cover its content " +
+                        $"(recomputed {graph.RecomputeVersion()}); stale-change detector");
+        }
+
+        // Exact build-report ↔ baked-graph reconciliation (only when the caller supplied a real bake report;
+        // synthetic fixtures pass an empty report).
+        if (report.TotalLanes > 0) {
+            if (report.TotalLanes != graph.LaneCount) {
+                result.Fail($"build report lanes={report.TotalLanes} != graph {graph.LaneCount}");
+            }
+            if (report.TotalSamples != samples.Length) {
+                result.Fail($"build report samples={report.TotalSamples} != graph {samples.Length}");
+            }
+            if (report.RoadLanes != result.RoadLanes) {
+                result.Fail($"build report roadLanes={report.RoadLanes} != graph {result.RoadLanes}");
+            }
+            if (report.ConnectorLanes != result.ConnectorLanes) {
+                result.Fail($"build report connectorLanes={report.ConnectorLanes} != graph {result.ConnectorLanes}");
+            }
+            if (report.ForbiddenRoadLanes + report.ForbiddenConnectorLanes != result.ForbiddenLanes) {
+                result.Fail($"build report forbidden={report.ForbiddenRoadLanes + report.ForbiddenConnectorLanes} " +
+                            $"!= graph {result.ForbiddenLanes}");
+            }
+            if (report.AmbiguousInteriorJunctions != 0 || report.InteriorConnectorsUnresolved != 0) {
+                result.Fail($"build left {report.AmbiguousInteriorJunctions} ambiguous / " +
+                            $"{report.InteriorConnectorsUnresolved} unresolved interior connectors");
+            }
+            if (report.SignalPlans != graph.SignalPlans.Length) {
+                result.Fail($"build report signalPlans={report.SignalPlans} != graph {graph.SignalPlans.Length}");
+            }
+            int lightTotal = 0;
+            int portTotal = 0;
+            for (int p = 0; p < graph.SignalPlans.Length; p++) {
+                TrafficSignalPlan plan = graph.SignalPlans[p];
+                lightTotal += plan.Lights.Length;
+                portTotal += plan.SignalPortIds.Length;
+                if (plan.GroupCount <= 0) {
+                    result.Fail($"signal plan {p}: GroupCount {plan.GroupCount} must be > 0");
+                }
+                for (int i = 0; i < plan.JunctionGroups.Length; i++) {
+                    int group = plan.JunctionGroups[i];
+                    if (group < 0 || group >= plan.GroupCount) {
+                        result.Fail($"signal plan {p}: port group {group} outside [0,{plan.GroupCount})");
+                    }
+                    if (!signalPorts.Contains(plan.SignalPortIds[i])) {
+                        result.Fail($"signal plan {p}: port {plan.SignalPortIds[i]} has no connector lane");
+                    }
+                }
+                for (int i = 0; i < plan.Lights.Length; i++) {
+                    int group = plan.Lights[i].Group;
+                    if (group < 0 || group >= plan.GroupCount) {
+                        result.Fail($"signal plan {p}: light group {group} outside [0,{plan.GroupCount})");
+                    }
+                }
+            }
+            if (lightTotal != report.SignalLights) {
+                result.Fail($"build report signalLights={report.SignalLights} != graph {lightTotal}");
+            }
+            if (portTotal != report.SignalJunctions) {
+                result.Fail($"build report signalJunctions={report.SignalJunctions} != graph {portTotal}");
+            }
+        }
+
         result.DistinctJunctions = junctionLaneCounts.Count;
+        result.DistinctSignalPorts = signalPorts.Count;
+        if (result.SignalPortsWithoutJunction > 0) {
+            result.Fail($"{result.SignalPortsWithoutJunction} signal ports have no physical junction");
+        }
+        if (report.SignalPorts > 0 && report.SignalPorts != result.DistinctSignalPorts) {
+            result.Fail($"build report signal ports={report.SignalPorts} != graph {result.DistinctSignalPorts}");
+        }
         result.JunctionsWithUnmarkedInteriorSegments = unmarkedInteriorJunctions.Count;
         foreach (int junctionLaneCount in junctionLaneCounts.Values) {
             if (junctionLaneCount > result.MaxJunctionLanes) {
@@ -444,6 +535,10 @@ public static class TrafficGraphAudit {
 
         if (report.Junctions > 0 && report.Junctions != result.DistinctJunctions) {
             result.Fail($"build report junctions={report.Junctions} != graph distinct junctions={result.DistinctJunctions}");
+        }
+
+        if (report.MaxJunctionLanes > 0 && report.MaxJunctionLanes != result.MaxJunctionLanes) {
+            result.Fail($"build report maxJunctionLanes={report.MaxJunctionLanes} != graph {result.MaxJunctionLanes}");
         }
 
         if (result.UnmarkedInteriorSegments > 0) {

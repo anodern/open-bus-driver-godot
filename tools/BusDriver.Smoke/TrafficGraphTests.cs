@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using BusDriver.Core;
 using BusDriver.Core.fs;
 using BusDriver.Core.traffic.graph;
@@ -30,16 +31,19 @@ static class TrafficGraphTests {
         RunTest("synthetic/arc-length-lookup", ArcLengthLookup);
         RunTest("synthetic/degenerate-frame-rejected", DegenerateFrameRejected);
         RunTest("synthetic/find-nearest-lane", FindNearestLane);
+        RunTest("synthetic/find-nearest-vertical-and-threads", FindNearestVerticalAndThreads);
         RunTest("synthetic/version-stable", VersionStable);
         RunTest("synthetic/audit-passes", SyntheticAuditPasses);
         RunTest("synthetic/graph-source-adapter", GraphSourceAdapter);
         RunTest("realmap/bake-and-audit", RealMapBakeAndAudit);
+        RunTest("realmap/profile-override", RealMapProfileOverride);
         RunTest("realmap/junction-identity", RealMapJunctionIdentity);
         RunTest("realmap/forbidden-rules", RealMapForbiddenRules);
         RunTest("realmap/no-silent-ambiguity", RealMapNoSilentAmbiguity);
         RunTest("realmap/one-way-conclusive", RealMapOneWayConclusive);
         RunTest("realmap/signal-plans", RealMapSignalPlans);
         RunTest("synthetic/signal-controller-cycle", SignalControllerCycle);
+        RunTest("synthetic/double-id-contract", DoubleIdContract);
 
         Console.WriteLine($"checks={_checks} failures={_failures} skipped={_skipped}");
         Console.WriteLine(_failures == 0 ? "TrafficGraphTests PASS" : "TrafficGraphTests FAIL");
@@ -88,7 +92,8 @@ static class TrafficGraphTests {
         int junctionId = -1,
         bool aiForbidden = false,
         uint lookId = Lane.NoLook,
-        sbyte lateralSide = 0) {
+        sbyte lateralSide = 0,
+        int signalPortId = -1) {
         int sampleCount = Math.Max(2, (int)MathF.Ceiling(length) + 1);
         var samples = new LaneSample[sampleCount];
         for (int i = 0; i < sampleCount; i++) {
@@ -96,7 +101,8 @@ static class TrafficGraphTests {
             samples[i] = new LaneSample(GraphMath.Add(start, GraphMath.Mul(direction, s)), direction, s);
         }
 
-        return builder.AddLane(kind, samples, width, speed, junctionId, aiForbidden, -1, -1, -1f, lookId, lateralSide);
+        return builder.AddLane(kind, samples, width, speed, junctionId, aiForbidden, -1, -1, -1f, lookId,
+            lateralSide, signalPortId);
     }
 
     static TrafficGraphBuildReport EmptyReport() => new();
@@ -244,6 +250,33 @@ static class TrafficGraphTests {
         Check(graph.TryGetSamples(lane, out ReadOnlySpan<LaneSample> baked) && baked.Length == 2, "samples still readable");
     }
 
+    static void FindNearestVerticalAndThreads() {
+        var builder = new TrafficLaneGraphBuilder();
+        int ground = AddStraightLane(builder, LaneKind.Road, new Vec3(0f, 0f, 0f), new Vec3(0f, 0f, 1f), 100f);
+        int deck = AddStraightLane(builder, LaneKind.Road, new Vec3(0f, 10f, 0f), new Vec3(0f, 0f, 1f), 100f);
+        TrafficLaneGraph graph = builder.Build();
+        Check(graph.FindNearestLane(new Vec3(0f, 0.3f, 50f), 5f) == ground, "default vertical filter picks ground lane");
+        Check(graph.FindNearestLane(new Vec3(0f, 10.3f, 50f), 5f) == deck, "default vertical filter picks elevated lane");
+        Check(graph.FindNearestLane(new Vec3(0f, 5f, 50f), 5f) == -1, "default vertical filter rejects a 5 m gap");
+        int unfiltered = graph.FindNearestLane(new Vec3(0f, 5f, 50f), 6f, upAxisFilter: 0);
+        Check(unfiltered != -1,
+            $"upAxisFilter=0 disables vertical filtering (found={unfiltered})");
+
+        int failures = 0;
+        Parallel.For(0, 16, worker => {
+            for (int i = 0; i < 200; i++) {
+                bool onGround = (i & 1) == 0;
+                Vec3 query = new(0f, onGround ? 0.3f : 10.3f, 50f);
+                int found = graph.FindNearestLane(query, 5f);
+                if (found != (onGround ? ground : deck)) {
+                    System.Threading.Interlocked.Increment(ref failures);
+                }
+            }
+        });
+        Check(failures == 0, $"parallel FindNearestLane is thread-safe (mismatches={failures})");
+    }
+
+
     static void FindNearestLane() {
         var builder = new TrafficLaneGraphBuilder();
         int lane = AddStraightLane(builder, LaneKind.Road, Vec3.Zero, new Vec3(0f, 0f, 1f), 30f);
@@ -266,6 +299,18 @@ static class TrafficGraphTests {
         Check(first.Version == second.Version, "version deterministic");
         Check(first.LaneCount == second.LaneCount, "lane count deterministic");
         Check(first.Lanes[0].Id == 0 && second.Lanes[0].Id == 0, "lane ids stable");
+
+        // Topology-only change: the old hash only covered CSR counts (not the edge targets), so adding a
+        // successor between two lanes with identical counts kept the version unchanged.
+        var builder = new TrafficLaneGraphBuilder();
+        int a = AddStraightLane(builder, LaneKind.Road, Vec3.Zero, new Vec3(0f, 0f, 1f), 10f);
+        int b = AddStraightLane(builder, LaneKind.Road, new Vec3(0f, 0f, 10f), new Vec3(0f, 0f, 1f), 10f);
+        TrafficLaneGraph noEdge = builder.Build();
+        builder.AddSuccessor(a, b);
+        TrafficLaneGraph withEdge = builder.Build();
+        Check(noEdge.Version != withEdge.Version, "topology change changes the content version");
+        Check(noEdge.RecomputeVersion() == noEdge.Version && withEdge.RecomputeVersion() == withEdge.Version,
+            "recomputed version equals the baked version");
     }
 
     static void SyntheticAuditPasses() {
@@ -287,7 +332,7 @@ static class TrafficGraphTests {
         int b = AddStraightLane(builder, LaneKind.Road, new Vec3(0f, 0f, 10f), new Vec3(0f, 0f, 1f), 10f);
         builder.AddSuccessor(a, b);
         TrafficLaneGraph graph = builder.Build();
-        var source = new TrafficGraphSource(graph);
+        var source = new TrafficLaneGraphSource(graph);
         Check(source.Version == graph.Version, "adapter version forwarded");
         Check(source.LaneCount == graph.LaneCount, "adapter lane count forwarded");
         source.GetLane(a, out SourceLane info);
@@ -352,6 +397,59 @@ static class TrafficGraphTests {
         Check(audit.BrokenSuccessorLinks == 0, "every successor link is geometrically continuous");
         Check(audit.SuccessorGapMax <= TrafficGraphBuilder.LinkContinuityTolerance, "successor gap max within tolerance");
         Check(result.Report.BrokenLinksDropped == 0, "no link needed dropping after the orientation fix");
+
+        // Forbidden propagation fixpoint: an enabled connector may not lead *only* into forbidden lanes
+        // (the old two-pass version left longer chains enabled).
+        int deadEndEnabled = 0;
+        int connectorInheritedHighway = 0;
+        for (int i = 0; i < result.Graph.LaneCount; i++) {
+            Lane lane = result.Graph.Lanes[i];
+            if (lane.Kind != LaneKind.Connector) {
+                continue;
+            }
+            if (lane.SpeedLimit > TrafficRoadProfiles.CitySpeedLimit + 0.1f) {
+                connectorInheritedHighway++;
+            }
+            if (lane.AiForbidden || lane.SuccessorCount == 0) {
+                continue;
+            }
+            bool anyEnabled = false;
+            for (int s = 0; s < lane.SuccessorCount; s++) {
+                int next = result.Graph.Successors[lane.SuccessorStart + s];
+                if (!result.Graph.Lanes[next].AiForbidden) {
+                    anyEnabled = true;
+                    break;
+                }
+            }
+            if (!anyEnabled) {
+                deadEndEnabled++;
+            }
+        }
+        Check(deadEndEnabled == 0, $"every enabled connector has an enabled continuation ({deadEndEnabled} dead ends)");
+        Check(connectorInheritedHighway > 0,
+            $"connectors inherit their road's limit (highway connectors={connectorInheritedHighway})");
+        Check(Cache.GetPdd((uint)Cache.GetPddCount()) == null, "GetPdd rejects an out-of-range prefab index");
+    }
+
+    static void RealMapProfileOverride() {
+        TrafficGraphBuildResult? baseline = RealGraph();
+        if (baseline == null || _mbd == null) {
+            Skip("real map not mounted");
+            return;
+        }
+        int baselineLook4 = baseline.Report.LanesPerLook[4];
+        if (baselineLook4 == 0) {
+            Skip("real map has no look-4 road");
+            return;
+        }
+
+        TrafficRoadProfile[] overrides = TrafficRoadProfiles.All.ToArray();
+        overrides[4] = new TrafficRoadProfile(4, 0, false, 0f, false, "test override: disable look 4");
+        TrafficGraphBuildResult overridden = TrafficGraphBuilder.Build(_mbd, overrides);
+        Check(overridden.Report.LanesPerLook[4] == 0,
+            $"Build(mbd, profiles) honours the passed profile table (look4 lanes={overridden.Report.LanesPerLook[4]})");
+        Check(overridden.Graph.LaneCount < baseline.Graph.LaneCount,
+            $"disabling a look removes its lanes (override={overridden.Graph.LaneCount} < base={baseline.Graph.LaneCount})");
     }
 
     static void RealMapJunctionIdentity() {
@@ -386,12 +484,14 @@ static class TrafficGraphTests {
         Check(result.Report.ConnectorsWithoutJunction
               == result.Report.ConnectorLanes - connectorWithJunction, "unmarked connectors match the report");
 
-        // Defect C (task-12): the junction id must be propagated to the interior connector segments, otherwise
-        // the P2 whole-junction mutex cannot see vehicles on merged interior geometry.
-        Check(result.Report.InteriorConnectorsMarked > 1000, "interior connector segments received a junction id");
+        // Defect C (task-12): every interior connector segment must carry the physical junction id, otherwise
+        // the P2 arbitration cannot see vehicles on merged interior geometry. With the double-id model the
+        // id is assigned when the connector is built, so the propagation pass has nothing left to fill.
         Check(audit.UnmarkedInteriorSegments == 0, "every interior connector segment carries a junction id");
         Check(audit.JunctionsWithUnmarkedInteriorSegments == 0, "no junction has unmarked interior segments");
-        Check(result.Report.AmbiguousInteriorJunctions <= 200, "interior junction ambiguity is bounded and counted");
+        Check(audit.ConnectorsWithSignalPort > 0, "entry connectors carry dense signal port ids");
+        Check(result.Report.AmbiguousInteriorJunctions == 0,
+            $"physical junction ids eliminate interior ambiguity ({result.Report.AmbiguousInteriorJunctions})");
         Check(result.Report.InteriorConnectorsUnresolved <= 32, "few connector chains are unreachable from a port");
 
         // Regression on the sim-core repro (junction 280, merge at lane 1695/1700): every segment of the
@@ -504,8 +604,8 @@ static class TrafficGraphTests {
                 continue;
             }
 
-            for (int i = 0; i < plan.JunctionIds.Length; i++) {
-                if (!seenJunctions.Add(plan.JunctionIds[i])) {
+            for (int i = 0; i < plan.SignalPortIds.Length; i++) {
+                if (!seenJunctions.Add(plan.SignalPortIds[i])) {
                     duplicateJunction++;
                 }
 
@@ -515,7 +615,7 @@ static class TrafficGraphTests {
 
                 bool junctionExists = false;
                 for (int lane = 0; lane < graph.LaneCount; lane++) {
-                    if (graph.Lanes[lane].JunctionId == plan.JunctionIds[i]) {
+                    if (graph.Lanes[lane].SignalPortId == plan.SignalPortIds[i]) {
                         junctionExists = true;
                         break;
                     }
@@ -536,9 +636,34 @@ static class TrafficGraphTests {
         }
 
         Check(badGroup == 0, $"every junction group is within the plan group count ({badGroup} bad)");
-        Check(badJunction == 0, $"every plan junction exists on a connector lane ({badJunction} bad)");
-        Check(duplicateJunction == 0, $"each junction belongs to exactly one plan ({duplicateJunction} dupes)");
+        Check(badJunction == 0, $"every plan signal port exists on a connector lane ({badJunction} bad)");
+        Check(duplicateJunction == 0, $"each signal port belongs to exactly one plan ({duplicateJunction} dupes)");
         Check(badLight == 0, $"every light head has a valid group/position ({badLight} bad)");
+
+        // Sparse authored phase ids ({0,4} etc.) must be compressed: every dense group 0..K-1 must own at
+        // least one port, otherwise the controller spends a full phase showing red to every approach.
+        int sparsePlans = 0;
+        for (int p = 0; p < graph.SignalPlans.Length; p++) {
+            TrafficSignalPlan plan = graph.SignalPlans[p];
+            var present = new bool[plan.GroupCount];
+            for (int i = 0; i < plan.JunctionGroups.Length; i++) {
+                int group = plan.JunctionGroups[i];
+                if (group >= 0 && group < present.Length) {
+                    present[group] = true;
+                }
+            }
+            for (int g = 0; g < present.Length; g++) {
+                if (!present[g]) {
+                    sparsePlans++;
+                    break;
+                }
+            }
+        }
+        Check(sparsePlans == 0, $"every dense phase group has at least one port ({sparsePlans} sparse plans)");
+        Check(report.SignalUnmatchedLights == 0,
+            $"every light head matched a port ({report.SignalUnmatchedLights} unmatched)");
+        Check(report.SignalPortGroupConflicts == 0,
+            $"ports carry a single authored phase group ({report.SignalPortGroupConflicts} conflicts)");
 
         // Every signalised port must have a light head of its own phase group (shipped data: exactly one).
         int junctionWithoutLight = 0;
@@ -578,20 +703,87 @@ static class TrafficGraphTests {
         // junction id must be present there or the signal would silently never reach the arbiter.
         var laneTable = LaneTable.Build(new TrafficLaneGraphSource(graph));
         int missingInLaneTable = 0;
+        int missingIntersection = 0;
         for (int p = 0; p < graph.SignalPlans.Length; p++) {
             TrafficSignalPlan plan = graph.SignalPlans[p];
-            for (int j = 0; j < plan.JunctionIds.Length; j++) {
-                if (Array.BinarySearch(laneTable.JunctionSourceId, 0, laneTable.JunctionCount,
-                        plan.JunctionIds[j]) < 0) {
+            if (Array.BinarySearch(laneTable.JunctionSourceId, 0, laneTable.JunctionCount,
+                    plan.IntersectionId) < 0) {
+                missingIntersection++;
+            }
+            for (int j = 0; j < plan.SignalPortIds.Length; j++) {
+                if (Array.BinarySearch(laneTable.SignalPortSourceId, 0, laneTable.SignalPortCount,
+                        plan.SignalPortIds[j]) < 0) {
                     missingInLaneTable++;
                 }
             }
         }
         Check(missingInLaneTable == 0,
-            $"every plan junction id is known to the sim LaneTable ({missingInLaneTable} missing)");
+            $"every plan signal port is known to the sim LaneTable ({missingInLaneTable} missing)");
+        Check(missingIntersection == 0,
+            $"every plan physical intersection is known to the sim LaneTable ({missingIntersection} missing)");
         Console.WriteLine($"    signals plans={report.SignalPlans} junctions={report.SignalJunctions} " +
-                          $"lights={report.SignalLights} maxGroups={report.SignalMaxGroups} " +
-                          $"laneTableJunctions={laneTable.JunctionCount}");
+                          $"lights={report.SignalLights} ports={report.SignalPorts} maxGroups={report.SignalMaxGroups} " +
+                          $"laneTableJunctions={laneTable.JunctionCount} laneTablePorts={laneTable.SignalPortCount}");
+    }
+
+    /// <summary>
+    /// Double-id contract: all curves of one prefab placement share a physical junction id (arbiter),
+    /// while each signalised port keeps its own dense signal-port id (lights). The old model used the port
+    /// pair as the junction id, so opposite approaches of one crossing were invisible to each other.
+    /// </summary>
+    static void DoubleIdContract() {
+        var builder = new TrafficLaneGraphBuilder();
+        int approachA = AddStraightLane(builder, LaneKind.Road, new Vec3(0f, 0f, -20f), new Vec3(0f, 0f, 1f), 20f);
+        int connectorA = AddStraightLane(builder, LaneKind.Connector, new Vec3(0f, 0f, 0f), new Vec3(0f, 0f, 1f),
+            10f, junctionId: 7, signalPortId: 10);
+        int exitA = AddStraightLane(builder, LaneKind.Road, new Vec3(0f, 0f, 10f), new Vec3(0f, 0f, 1f), 20f);
+        builder.AddSuccessor(approachA, connectorA);
+        builder.AddSuccessor(connectorA, exitA);
+
+        int approachB = AddStraightLane(builder, LaneKind.Road, new Vec3(-20f, 0f, 0f), new Vec3(1f, 0f, 0f), 20f);
+        int connectorB = AddStraightLane(builder, LaneKind.Connector, new Vec3(0f, 0f, 0f), new Vec3(1f, 0f, 0f),
+            10f, junctionId: 7, signalPortId: 11);
+        int exitB = AddStraightLane(builder, LaneKind.Road, new Vec3(10f, 0f, 0f), new Vec3(1f, 0f, 0f), 20f);
+        builder.AddSuccessor(approachB, connectorB);
+        builder.AddSuccessor(connectorB, exitB);
+
+        builder.AddSignalPlan(new TrafficSignalPlan {
+            PlacementOrigin = 3,
+            IntersectionId = 7,
+            SignalPortIds = [10, 11],
+            JunctionGroups = [0, 1],
+            GroupCount = 2,
+            Lights = [
+                new TrafficSignalLight { Group = 0, Position = new Vec3(0f, 0f, 0f), Direction = new Vec3(0f, 0f, -1f) },
+                new TrafficSignalLight { Group = 1, Position = new Vec3(0f, 0f, 0f), Direction = new Vec3(-1f, 0f, 0f) },
+            ],
+        });
+        TrafficLaneGraph graph = builder.Build();
+        LaneTable table = LaneTable.Build(new TrafficLaneGraphSource(graph));
+        Check(graph.Lanes[connectorA].JunctionId == graph.Lanes[connectorB].JunctionId,
+            "one placement shares one physical junction id");
+        Check(graph.Lanes[connectorA].SignalPortId != graph.Lanes[connectorB].SignalPortId,
+            "signal ports stay distinct inside one physical junction");
+        Check(table.LaneJunction[connectorA] == table.LaneJunction[connectorB],
+            "LaneTable groups both ports into one physical junction");
+        Check(table.LaneSignalPort[connectorA] != table.LaneSignalPort[connectorB],
+            "LaneTable keeps separate signal ports");
+        Check(table.SignalPortCount == 2 && table.JunctionCount == 1,
+            $"dense maps: ports={table.SignalPortCount} junctions={table.JunctionCount}");
+        Check(table.SignalPortJunction[table.LaneSignalPort[connectorA]] == table.LaneJunction[connectorA] &&
+              table.SignalPortJunction[table.LaneSignalPort[connectorB]] == table.LaneJunction[connectorB],
+            "every signal port maps back to its physical junction");
+
+        var controller = new TrafficSignalController(graph.SignalPlans, 10f, 1f, 0.5f);
+        controller.Update(1f);
+        JunctionSignalState portA = SignalStateOf(controller, 10);
+        JunctionSignalState portB = SignalStateOf(controller, 11);
+        Check(portA == JunctionSignalState.Allow && portB == JunctionSignalState.Stop,
+            $"physical junction carries per-port red/green (A={portA}, B={portB})");
+        TrafficGraphAuditResult audit = TrafficGraphAudit.Run(graph, EmptyReport());
+        Check(audit.DistinctJunctions == 1 && audit.DistinctSignalPorts == 2,
+            $"audit reports 1 physical junction / 2 signal ports (j={audit.DistinctJunctions}, " +
+            $"p={audit.DistinctSignalPorts})");
     }
 
     static void SignalControllerCycle() {

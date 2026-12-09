@@ -21,6 +21,7 @@
     <Compile Remove="..\..\src\core\fs\SiiPlacementParser.cs" />
     <Compile Remove="..\..\src\core\fs\SiiVehicleCoordinates.cs" />
     <Compile Remove="..\..\src\core\fs\SiiCameraUnitResolver.cs" />
+    <Compile Remove="..\..\src\core\fs\SiiSoundGroupResolver.cs" />
     <Compile Remove="..\..\src\core\fs\units\**\*.cs" />
     <Compile Include="..\..\src\core\fs\units\IUnit.cs" Link="core\fs\units\IUnit.cs" />
     <Compile Include="..\..\src\core\fs\units\Unit.cs" Link="core\fs\units\Unit.cs" />
@@ -34,6 +35,11 @@
     <Compile Include="..\..\src\core\fs\units\HighScoreData.cs" Link="core\fs\units\HighScoreData.cs" />
     <Compile Include="..\..\src\core\fs\units\HighScoreDataTable.cs" Link="core\fs\units\HighScoreDataTable.cs" />
     <Compile Include="..\..\src\core\fs\units\TrafficModelUnit.cs" Link="core\fs\units\TrafficModelUnit.cs" />
+    <!-- Main-menu background units (menu_scene_data / driver_recorder) consumed by src/core/menu;
+         BusDriver.Smoke already links them and they are engine-free. -->
+    <Compile Include="..\..\src\core\fs\units\MenuSceneData.cs" Link="core\fs\units\MenuSceneData.cs" />
+    <Compile Include="..\..\src\core\fs\units\DriverRecorder.cs" Link="core\fs\units\DriverRecorder.cs" />
+    <Compile Include="..\..\src\core\fs\units\DriverRecorderEntry.cs" Link="core\fs\units\DriverRecorderEntry.cs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="System.Text.Encoding.CodePages" Version="10.0.0" />

@@ -83,6 +83,8 @@ public partial class WorldChunkManager : Node {
 
     /// <summary>Loaded map document (null before metadata load); read-only for map/minimap layers.</summary>
     public MbdFile? Map => _mbd;
+    /// <summary>Read-only access to the already-parsed MBD so traffic can reuse it instead of re-reading.</summary>
+    public MbdFile? LoadedMbd => _mbd;
     /// <summary>Number of chunks described by the map metadata (loaded or not).</summary>
     public int TotalChunkCount => _chunks.Count;
 

@@ -35,8 +35,10 @@ public sealed class LaneTable {
     public bool[] LaneAiForbidden = Array.Empty<bool>();
     public int[] LaneSourceOrigin = Array.Empty<int>();
     public int[] LaneSourcePddNode = Array.Empty<int>();
-    /// <summary>Index into the junction arrays, or -1 for lanes that do not belong to a junction.</summary>
+    /// <summary>Index into the physical-junction arrays, or -1 for lanes that do not belong to a junction.</summary>
     public int[] LaneJunction = Array.Empty<int>();
+    /// <summary>Index into the signal-port arrays, or -1 when the lane departs no signalised port.</summary>
+    public int[] LaneSignalPort = Array.Empty<int>();
     /// <summary>True when the lane has usable geometry and may be spawned on.</summary>
     public bool[] LaneUsable = Array.Empty<bool>();
 
@@ -62,6 +64,12 @@ public sealed class LaneTable {
     // Junction map (unique sorted source junction ids).
     public int JunctionCount;
     public int[] JunctionSourceId = Array.Empty<int>();
+
+    // Signal-port map (unique sorted source port ids; physical junction index per port).
+    public int SignalPortCount;
+    public int[] SignalPortSourceId = Array.Empty<int>();
+    /// <summary>Physical junction index each signal port belongs to, or -1.</summary>
+    public int[] SignalPortJunction = Array.Empty<int>();
 
     // Spatial grid (CSR over XZ cells).
     private float _minX;
@@ -113,6 +121,7 @@ public sealed class LaneTable {
             LaneSourceOrigin = new int[n],
             LaneSourcePddNode = new int[n],
             LaneJunction = new int[n],
+            LaneSignalPort = new int[n],
             LaneUsable = new bool[n],
             LaneSampleStart = new int[n],
             LaneSampleCount = new int[n],
@@ -120,10 +129,14 @@ public sealed class LaneTable {
 
         // Pass 1: lane metadata + sample totals.
         int totalSamples = 0;
+        bool hasExplicitSignalPorts = false;
         var laneSource = new SourceLane[n];
         for (int i = 0; i < n; i++) {
             source.GetLane(i, out SourceLane info);
             laneSource[i] = info;
+            if (info.SignalPortId >= 0) {
+                hasExplicitSignalPorts = true;
+            }
             t.LaneKind[i] = (byte)info.Kind;
             t.LaneLength[i] = float.IsFinite(info.Length) && info.Length > 0f ? info.Length : 0f;
             t.LaneWidth[i] = float.IsFinite(info.Width) && info.Width > 0f ? info.Width : 3.0f;
@@ -188,6 +201,7 @@ public sealed class LaneTable {
         t.BuildSuccessors(source, n);
         t.BuildPredecessors(n);
         t.BuildJunctions(laneSource, n);
+        t.BuildSignalPorts(laneSource, n, hasExplicitSignalPorts);
         t.BuildProcessOrder(n);
         t.BuildGrid(n);
 
@@ -309,6 +323,68 @@ public sealed class LaneTable {
             int idx = Array.BinarySearch(JunctionSourceId, 0, count, id);
             LaneJunction[i] = idx >= 0 ? idx : -1;
         }
+    }
+
+    /// <summary>
+    /// Builds the signal-port map. Entry connectors carry an explicit dense port id (per prefab placement
+    /// and PDD port node). Legacy/synthetic sources that only set <see cref="SourceLane.JunctionId"/>
+    /// fall back to that id, which keeps old synthetic tests signal-capable.
+    /// </summary>
+    private void BuildSignalPorts(SourceLane[] lanes, int n, bool hasExplicitSignalPorts) {
+        var ids = new int[n];
+        int count = 0;
+        for (int i = 0; i < n; i++) {
+            int id = lanes[i].SignalPortId;
+            // Legacy/synthetic sources (no explicit ports anywhere) fall back to the junction id. When
+            // the graph does provide ports, interior connectors intentionally stay port-less: falling
+            // back there would alias physical junction ids onto unrelated signal port ids.
+            if (id < 0 && !hasExplicitSignalPorts && lanes[i].JunctionId >= 0) {
+                id = lanes[i].JunctionId;
+            }
+            if (id < 0) {
+                continue;
+            }
+            bool dup = false;
+            for (int k = 0; k < count; k++) {
+                if (ids[k] == id) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                ids[count++] = id;
+            }
+        }
+        Array.Sort(ids, 0, count);
+        SignalPortCount = count;
+        SignalPortSourceId = new int[count];
+        SignalPortJunction = new int[count];
+        Array.Copy(ids, SignalPortSourceId, count);
+        Array.Fill(SignalPortJunction, -1);
+        for (int i = 0; i < n; i++) {
+            int id = lanes[i].SignalPortId;
+            if (id < 0 && !hasExplicitSignalPorts && lanes[i].JunctionId >= 0) {
+                id = lanes[i].JunctionId;
+            }
+            if (id < 0) {
+                LaneSignalPort[i] = -1;
+                continue;
+            }
+            int idx = Array.BinarySearch(SignalPortSourceId, 0, count, id);
+            LaneSignalPort[i] = idx >= 0 ? idx : -1;
+            if (idx >= 0) {
+                SignalPortJunction[idx] = LaneJunction[i];
+            }
+        }
+    }
+
+    /// <summary>Dense signal-port index for a source (graph) signal-port id, or -1.</summary>
+    public int FindSignalPort(int sourceSignalPortId) {
+        if (SignalPortCount == 0) {
+            return -1;
+        }
+        int index = Array.BinarySearch(SignalPortSourceId, 0, SignalPortCount, sourceSignalPortId);
+        return index >= 0 ? index : -1;
     }
 
     /// <summary>

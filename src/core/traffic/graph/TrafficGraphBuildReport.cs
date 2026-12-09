@@ -23,6 +23,8 @@ public sealed class TrafficGraphBuildReport {
     public int DuplicateConnectors;
     public int UnmatchedPorts;
     public int AmbiguousPorts;
+    /// <summary>Offset road lanes whose inner edge folded back through itself (lane disabled).</summary>
+    public int OffsetCurveFoldbacks;
     public int ContinuationLinks;
     public int AmbiguousContinuations;
     public int ForbiddenRoadLanes;
@@ -53,8 +55,20 @@ public sealed class TrafficGraphBuildReport {
     /// <summary>Signalised junctions (prefab port nodes) covered by the plans.</summary>
     public int SignalJunctions;
 
+    /// <summary>Distinct dense signal-port ids carried by entry connector lanes.</summary>
+    public int SignalPorts;
+
     /// <summary>Largest number of phase groups on one plan (authored 0/2/4 → 1..3).</summary>
     public int SignalMaxGroups;
+
+    /// <summary>Plans whose authored phase ids were sparse and got compressed to a dense 0..K-1 range.</summary>
+    public int SignalGroupCompressions;
+
+    /// <summary>Prefab ports whose incoming lane curves disagree on the authored lightTime phase group.</summary>
+    public int SignalPortGroupConflicts;
+
+    /// <summary>Light heads that could not be matched to any signalised port (never silently dropped).</summary>
+    public int SignalUnmatchedLights;
 
     /// <summary>Distinct physical junctions (dense ids) carried by connector lanes.</summary>
     public int Junctions;
@@ -131,11 +145,13 @@ public sealed class TrafficGraphBuildReport {
         Console.WriteLine($"  forbiddenReason connector: noPort={ConnectorForbiddenNoPort} " +
                           $"continuationAmbiguous={ConnectorForbiddenContinuationAmbiguous} propagated={ConnectorForbiddenPropagated} " +
                           $"duplicate={ConnectorForbiddenDuplicate} other={ConnectorForbiddenOther}");
-        Console.WriteLine($"ports unmatched={UnmatchedPorts} ambiguous={AmbiguousPorts} duplicateConnectors={DuplicateConnectors} continuations={ContinuationLinks} ambiguousContinuations={AmbiguousContinuations}");
+        Console.WriteLine($"ports unmatched={UnmatchedPorts} ambiguous={AmbiguousPorts} duplicateConnectors={DuplicateConnectors} continuations={ContinuationLinks} ambiguousContinuations={AmbiguousContinuations} offsetFoldbacks={OffsetCurveFoldbacks}");
         Console.WriteLine($"oneWay forward={OneWayForward} backward={OneWayBackward} unverified={OneWayUnverified} ambiguous={OneWayAmbiguous}");
         Console.WriteLine($"junctions={Junctions} maxJunctionLanes={MaxJunctionLanes} connectorsWithoutJunction={ConnectorsWithoutJunction}");
         Console.WriteLine($"signals plans={SignalPlans} junctions={SignalJunctions} lights={SignalLights} " +
-                          $"maxGroups={SignalMaxGroups}");
+                          $"ports={SignalPorts} maxGroups={SignalMaxGroups} " +
+                          $"compressed={SignalGroupCompressions} groupConflicts={SignalPortGroupConflicts} " +
+                          $"unmatchedLights={SignalUnmatchedLights}");
         Console.WriteLine($"junctionInterior propagated={InteriorConnectorsMarked} ambiguous={AmbiguousInteriorJunctions} unresolved={InteriorConnectorsUnresolved}");
         Console.WriteLine($"linkContinuity brokenLinksDropped={BrokenLinksDropped} brokenLinkMaxGap={BrokenLinkMaxGap:F2}");
         for (int i = 0; i < LanesPerLook.Length; i++) {

@@ -45,7 +45,6 @@ public sealed class TrafficSignalController {
     readonly float _greenSeconds = DefaultGreenSeconds;
     readonly float _yellowSeconds = DefaultYellowSeconds;
     readonly float _allRedSeconds = DefaultAllRedSeconds;
-    readonly float _cycleSeconds = 1f;
     readonly JunctionSignal[] _signals = [];
     readonly int[] _junctionCounts = [];
 
@@ -67,8 +66,6 @@ public sealed class TrafficSignalController {
         }
 
         _signals = new JunctionSignal[total];
-        float slot = _greenSeconds + _yellowSeconds + _allRedSeconds;
-        _cycleSeconds = MathF.Max(0.001f, slot);
     }
 
     /// <summary>Number of prefab intersections with a signal plan.</summary>
@@ -131,7 +128,7 @@ public sealed class TrafficSignalController {
                 t += cycle;
             }
 
-            int activeGroup = (int)(t / slot);
+            int activeGroup = Math.Clamp((int)(t / slot), 0, groupCount - 1);
             float inSlot = t - activeGroup * slot;
             bool green = inSlot < _greenSeconds;
             for (int i = 0; i < junctionCount; i++) {
@@ -173,7 +170,7 @@ public sealed class TrafficSignalController {
             t += cycle;
         }
 
-        int activeGroup = (int)(t / slot);
+        int activeGroup = Math.Clamp((int)(t / slot), 0, groupCount - 1);
         float inSlot = t - activeGroup * slot;
         if (group != activeGroup) {
             return TrafficLightState.Red;
@@ -197,29 +194,7 @@ public sealed class TrafficSignalController {
             return TrafficLightState.Red;
         }
 
-        int groupCount = Math.Max(1, plan.GroupCount);
-        if (groupCount <= 1) {
-            return TrafficLightState.Green;
-        }
-
-        float slot = _greenSeconds + _yellowSeconds + _allRedSeconds;
-        float cycle = slot * groupCount;
-        float t = timeSeconds % cycle;
-        if (t < 0f) {
-            t += cycle;
-        }
-
-        int activeGroup = (int)(t / slot);
-        float inSlot = t - activeGroup * slot;
-        int group = plan.Lights[lightIndex].Group;
-        if (group != activeGroup) {
-            return TrafficLightState.Red;
-        }
-
-        if (inSlot < _greenSeconds) {
-            return TrafficLightState.Green;
-        }
-
-        return inSlot < _greenSeconds + _yellowSeconds ? TrafficLightState.Yellow : TrafficLightState.Red;
+        // Single source of truth: the head follows the state of its configured phase group.
+        return GetGroupState(planIndex, plan.Lights[lightIndex].Group, timeSeconds);
     }
 }

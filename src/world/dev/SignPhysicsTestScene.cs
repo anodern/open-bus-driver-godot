@@ -38,6 +38,22 @@ public partial class SignPhysicsTestScene : Node3D {
             return;
         }
 
+        // Static (non-fall) signs must land on the dedicated StaticProp layer with no outgoing mask, so the
+        // AI shell/player see them as obstacles while Road|Terrain wheel/ground probes ignore them.
+        int staticColliders = 0;
+        int badStaticLayer = 0;
+        foreach (Node child in GetChildren()) {
+            CountStaticSignColliders(child, ref staticColliders, ref badStaticLayer);
+        }
+        GD.Print($"SignPhysicsTest: staticColliders={staticColliders} badStaticLayer={badStaticLayer}");
+        if (staticColliders == 0 || badStaticLayer > 0) {
+            GD.PrintErr($"SignPhysicsTest: static sign collision layer/mask wrong " +
+                        $"(colliders={staticColliders} bad={badStaticLayer}, expected layer=" +
+                        $"{WorldPhysicsLayers.StaticProp} mask=0)");
+            GetTree().Quit(1);
+            return;
+        }
+
         // Let the rigid bodies settle on the road surface.
         for (int i = 0; i < 90; i++) {
             await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
@@ -200,6 +216,18 @@ public partial class SignPhysicsTestScene : Node3D {
         }
         foreach (var child in node.GetChildren()) {
             CountRigidBodies(child, ref count, ref sleeping);
+        }
+    }
+
+    static void CountStaticSignColliders(Node node, ref int count, ref int badLayer) {
+        if (node is StaticBody3D body && node.Name.ToString().StartsWith("collision_", StringComparison.Ordinal)) {
+            count++;
+            if (body.CollisionLayer != WorldPhysicsLayers.StaticProp || body.CollisionMask != 0) {
+                badLayer++;
+            }
+        }
+        foreach (var child in node.GetChildren()) {
+            CountStaticSignColliders(child, ref count, ref badLayer);
         }
     }
 

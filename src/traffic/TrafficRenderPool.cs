@@ -58,6 +58,11 @@ public partial class TrafficRenderPool : Node3D {
     /// 见 <see cref="TrafficModelInfo.LowIncludesWheels"/>，否则会出现八个轮子。
     /// </summary>
     [Export] public bool BuildWheels = true;
+    /// <summary>
+    /// Share one body mesh/material prototype per (model, LOD) and duplicate the node per car. Disable for
+    /// the A/B benchmark that measures the per-car PMD parse/material cost this replaces.
+    /// </summary>
+    [Export] public bool ShareMeshPrototypes = true;
     /// <summary>调试：所有车强制显示近档高模（忽略距离分级），供取证截图拍摄"正常模型 + 车轮"。</summary>
     [Export] public bool ForceNearTier;
 
@@ -74,6 +79,14 @@ public partial class TrafficRenderPool : Node3D {
     public int HighMeshBuildCount { get; private set; }
     public int LowMeshBuildCount { get; private set; }
     public int MeshBuildErrors { get; private set; }
+    /// <summary>Shared mesh prototypes built per (model path, high/low); one per model, not one per car.</summary>
+    public int MeshPrototypeCount { get; private set; }
+    /// <summary>Car body nodes created by duplicating an existing shared prototype.</summary>
+    public int MeshPrototypeReuseCount { get; private set; }
+    /// <summary>Number of PMD/PMG body parses (prototype builds, or one per car when sharing is disabled).</summary>
+    public int BodyMeshParseCount { get; private set; }
+    /// <summary>Wall time spent parsing body PMD/PMG files and compiling their materials.</summary>
+    public float BodyMeshParseMs { get; private set; }
     /// <summary>已挂到车上的轮子节点总数。</summary>
     public int WheelNodeCount { get; private set; }
     /// <summary>轮子 PMD 原型构建次数（按 轮模型+左右 缓存）。</summary>
@@ -136,16 +149,41 @@ public partial class TrafficRenderPool : Node3D {
     private readonly Dictionary<int, CarVisual> _visuals = new();
     private readonly Dictionary<string, Stack<CarVisual>> _freeByModel = new();
     private readonly Dictionary<string, TrafficModelInfo> _modelByName = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>
+    /// Shared body prototypes keyed by "modelPath|high": built once with <see cref="PmgMeshBuilder"/> and
+    /// duplicated per car. <see cref="Node.Duplicate"/> shares the ArrayMesh and Material resources, so a
+    /// 120-car pool no longer re-parses the PMD/PMG or recompiles one material set per car.
+    /// </summary>
+    private readonly Dictionary<string, Node3D> _meshPrototypes = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _meshPrototypeFailures = new(StringComparer.Ordinal);
     private readonly TrafficWheelVisuals _wheels;
     private readonly List<CarVisual> _updateScratch = new();
     private readonly float[] _updateMsRing = new float[256];
     private int _updateMsCount;
     private int _updateMsNext;
     private bool _configured;
+    private float _tickInterval = 1f / 30f;
+    private TrafficPhysicsBridge? _physicsBridge;
 
     public TrafficRenderPool() {
         _wheels = new TrafficWheelVisuals(this);
     }
+
+    /// <summary>
+    /// 同步渲染插值间隔与 Director 的 tick 率（默认 30 Hz）。所有已存在/新建车都使用同一个值。
+    /// </summary>
+    public void SetTickInterval(float seconds) {
+        _tickInterval = Mathf.Clamp(seconds, 0.005f, 0.5f);
+        foreach (CarVisual visual in _visuals.Values) {
+            visual.TickInterval = _tickInterval;
+        }
+    }
+
+    /// <summary>
+    /// 事故车在渲染帧里直接读取物理壳的实时位姿（60/120 Hz），不再等 Director 的 30 Hz 直写，
+    /// 消除残骸视觉撕裂；贴地抬升按每帧探测到的地面高度重算。
+    /// </summary>
+    public void SetPhysicsBridge(TrafficPhysicsBridge? bridge) => _physicsBridge = bridge;
 
     public void Configure(IReadOnlyList<TrafficModelInfo> models) {
         _modelByName.Clear();
@@ -183,11 +221,20 @@ public partial class TrafficRenderPool : Node3D {
         visual.PrevRotation = transform.Basis.GetRotationQuaternion();
         visual.TargetRotation = visual.PrevRotation;
         visual.PoseAge = 0f;
+        visual.TickInterval = _tickInterval;
         visual.BlendActive = false;
         visual.BlendRemaining = 0f;
         visual.FrontWheelAngle = 0f;
         visual.RearWheelAngle = 0f;
         visual.HasLastWheelPosition = false;
+        // 池化复用：累计角归零后，轮节点四元数也必须回到 BaseRotation（上一辆车最后一次滚动角
+        // 残留在节点上，会让复用后的第一帧轮圈朝向错误，也会干扰滚动方向/轴向诊断）。
+        for (int i = 0; i < visual.Wheels.Count; i++) {
+            TrafficWheelVisuals.MountedWheel wheel = visual.Wheels[i];
+            if (IsInstanceValid(wheel.Node)) {
+                wheel.Node.Quaternion = wheel.BaseRotation;
+            }
+        }
         // Wheels are attached lazily when the car first enters the near tier (see SetTier): only near cars
         // show the high model, and only the high model needs the separately loaded wheel visuals.
         SetTier(visual, Tier.Hidden, asset);
@@ -229,6 +276,13 @@ public partial class TrafficRenderPool : Node3D {
         ReleasedNodeCount++;
         Stack<CarVisual> stack = GetFreeStack(visual.ModelName);
         if (stack.Count >= Math.Max(0, MaxFreePerModel)) {
+            // The visual is leaving the pool for good: the wheel nodes (4 per near car) go with it, so the
+            // accounting must drop them too. Only zeroing on Clear() leaked WheelNodeCount in long runs.
+            WheelNodeCount = Math.Max(0, WheelNodeCount - visual.Wheels.Count);
+            visual.Wheels.Clear();
+            visual.WheelsRoot = null;
+            visual.HighNode = null;
+            visual.LowNode = null;
             visual.Root.QueueFree();
             return;
         }
@@ -246,6 +300,11 @@ public partial class TrafficRenderPool : Node3D {
             }
         }
         _freeByModel.Clear();
+        foreach (Node3D prototype in _meshPrototypes.Values) {
+            prototype.QueueFree();
+        }
+        _meshPrototypes.Clear();
+        _meshPrototypeFailures.Clear();
         _wheels.Clear();
         WheelNodeCount = 0;
         WheelSpinNodeUpdates = 0;
@@ -275,6 +334,9 @@ public partial class TrafficRenderPool : Node3D {
         var root = new Node3D { Name = $"Traffic_{modelName}" };
         AddChild(root);
         CreatedNodeCount++;
+        // Do not mark this empty root: MarkDisabled only affects GeometryInstance3D descendants that exist
+        // at call time. The body/wheel prototypes mark their own built nodes once (see BuildMeshDirect /
+        // GetMeshPrototype and TrafficWheelVisuals.GetPrototype).
         return new CarVisual { ModelName = modelName, Root = root };
     }
 
@@ -299,6 +361,7 @@ public partial class TrafficRenderPool : Node3D {
         visual.TargetRotation = rotation;
         visual.HasPose = true;
         visual.PoseAge = 0f;
+        visual.TickInterval = _tickInterval;
         UpdateTierByDistance(visual, asset, distanceToPlayer);
     }
 
@@ -447,9 +510,9 @@ public partial class TrafficRenderPool : Node3D {
             visual.WheelsRoot.Visible = showWheels;
         }
 
-        // Traffic cars are dynamic: keep body + wheels out of the SDFGI SDF so they do not leave a
-        // ghost occluder behind after moving (see DynamicGi).
-        DynamicGi.MarkDisabled(visual.Root);
+        // Traffic cars are dynamic: the SDFGI marking happened once when the root / prototype was created,
+        // not on every tier transition.
+
     }
 
     private TrafficModelInfo? ResolveModel(string modelName) =>
@@ -558,28 +621,167 @@ public partial class TrafficRenderPool : Node3D {
         if (string.IsNullOrEmpty(path)) {
             return null;
         }
-        try {
-            Node3D node = PmgMeshBuilder.BuildWithReport(path, false, out PmgMeshBuilder.BuildReport report, 0, false);
+
+        Node3D? node;
+        if (ShareMeshPrototypes) {
+            Node3D? prototype = GetMeshPrototype(path, high);
+            if (prototype is null) {
+                return null;
+            }
+            // Duplicate reuses the prototype's ArrayMesh and every Material resource; only the scene nodes
+            // are instance state. This is the whole point of the prototype: 120 cars -> 2 PMD parses/model.
+            node = (Node3D)prototype.Duplicate();
+            MeshPrototypeReuseCount++;
+        } else {
+            node = BuildMeshDirect(path, out PmgMeshBuilder.BuildReport report);
             if (node is null) {
-                MeshBuildErrors++;
                 return null;
             }
             if (report.MeshBuildErrors > 0) {
                 MeshBuildErrors += report.MeshBuildErrors;
             }
-            node.Name = high ? "High" : "Low";
-            node.RotationDegrees = new Vector3(0f, ModelYawDegrees, 0f);
-            visual.Root.AddChild(node);
-            if (high) {
-                HighMeshBuildCount++;
-            } else {
-                LowMeshBuildCount++;
-            }
-            return node;
+        }
+        node.Name = high ? "High" : "Low";
+        node.RotationDegrees = new Vector3(0f, ModelYawDegrees, 0f);
+        node.Visible = true;
+        visual.Root.AddChild(node);
+        if (high) {
+            HighMeshBuildCount++;
+        } else {
+            LowMeshBuildCount++;
+        }
+        return node;
+    }
+
+    /// <summary>Per-car PMD parse path for the A/B benchmark (no shared prototype).</summary>
+    private Node3D? BuildMeshDirect(string path, out PmgMeshBuilder.BuildReport report) {
+        report = default;
+        var watch = Stopwatch.StartNew();
+        Node3D? node;
+        try {
+            node = PmgMeshBuilder.BuildWithReport(path, false, out report, 0, false);
         } catch (Exception e) {
+            watch.Stop();
+            BodyMeshParseMs += (float)watch.Elapsed.TotalMilliseconds;
+            BodyMeshParseCount++;
             MeshBuildErrors++;
             GD.PushWarning($"TrafficRenderPool: mesh build failed {path}: {e.Message}");
             return null;
+        }
+        watch.Stop();
+        BodyMeshParseMs += (float)watch.Elapsed.TotalMilliseconds;
+        BodyMeshParseCount++;
+        if (node is null || report.VisualMeshInstances == 0) {
+            MeshBuildErrors++;
+            return null;
+        }
+        // Dynamic traffic leaves a moving SDF ghost; mark the built body node exactly once. The shared
+        // prototype path marks its prototype once in GetMeshPrototype.
+        DynamicGi.MarkDisabled(node);
+        return node;
+    }
+
+    /// <summary>
+    /// Builds (once) the shared hidden body prototype for one (model path, LOD) pair. The prototype stays a
+    /// child of the pool; every car receives a <see cref="Node.Duplicate"/> whose Mesh/Material references
+    /// point at the same resources.
+    /// </summary>
+    private Node3D? GetMeshPrototype(string path, bool high) {
+        string key = high ? path + "|H" : path + "|L";
+        if (_meshPrototypes.TryGetValue(key, out Node3D? cached)) {
+            return cached;
+        }
+        if (_meshPrototypeFailures.Contains(key)) {
+            return null;
+        }
+        try {
+            var watch = Stopwatch.StartNew();
+            Node3D? node = PmgMeshBuilder.BuildWithReport(path, false, out PmgMeshBuilder.BuildReport report, 0, false);
+            watch.Stop();
+            BodyMeshParseMs += (float)watch.Elapsed.TotalMilliseconds;
+            BodyMeshParseCount++;
+            if (node is null || report.VisualMeshInstances == 0) {
+                MeshBuildErrors++;
+                _meshPrototypeFailures.Add(key);
+                return null;
+            }
+            if (report.MeshBuildErrors > 0) {
+                MeshBuildErrors += report.MeshBuildErrors;
+            }
+            node.Name = key;
+            node.Visible = false;
+            AddChild(node);
+            DynamicGi.MarkDisabled(node);
+            _meshPrototypes[key] = node;
+            MeshPrototypeCount++;
+            return node;
+        } catch (Exception e) {
+            MeshBuildErrors++;
+            _meshPrototypeFailures.Add(key);
+            GD.PushWarning($"TrafficRenderPool: mesh prototype failed {path}: {e.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// World-space centre of the <b>actually rendered</b> body geometry AABB (union of every
+    /// <see cref="MeshInstance3D"/> in the body node). Using the rendered meshes instead of the asset
+    /// metadata is what makes this assertion catch a model→shell 180° mirror: metadata alone mirrors with
+    /// the shell and would still look consistent.
+    /// </summary>
+    public bool TryGetVisualBodyCenter(int serialId, out Vector3 center) {
+        center = default;
+        if (!TryGetVisualBodyNode(serialId, out Node3D? body)) {
+            return false;
+        }
+        bool hasPoint = false;
+        Vector3 min = Vector3.Zero;
+        Vector3 max = Vector3.Zero;
+        AccumulateMeshBounds(body!, body!.GlobalTransform, ref hasPoint, ref min, ref max);
+        if (!hasPoint) {
+            return false;
+        }
+        center = (min + max) * 0.5f;
+        return true;
+    }
+
+    private bool TryGetVisualBodyNode(int serialId, out Node3D? body) {
+        body = null;
+        if (!_visuals.TryGetValue(serialId, out CarVisual? visual)) {
+            return false;
+        }
+        body = visual.Tier == Tier.Mid ? visual.LowNode : visual.HighNode;
+        body ??= visual.HighNode ?? visual.LowNode;
+        return body is not null && IsInstanceValid(body);
+    }
+
+    private static void AccumulateMeshBounds(Node node, Transform3D world, ref bool hasPoint,
+        ref Vector3 min, ref Vector3 max) {
+        if (node is MeshInstance3D { Mesh: not null } mesh) {
+            Aabb aabb = mesh.Mesh.GetAabb();
+            for (int sx = -1; sx <= 1; sx += 2) {
+                for (int sy = -1; sy <= 1; sy += 2) {
+                    for (int sz = -1; sz <= 1; sz += 2) {
+                        var corner = new Vector3(
+                            sx < 0 ? aabb.Position.X : aabb.End.X,
+                            sy < 0 ? aabb.Position.Y : aabb.End.Y,
+                            sz < 0 ? aabb.Position.Z : aabb.End.Z);
+                        Vector3 point = world * corner;
+                        if (!hasPoint) {
+                            min = point;
+                            max = point;
+                            hasPoint = true;
+                        } else {
+                            min = new Vector3(Mathf.Min(min.X, point.X), Mathf.Min(min.Y, point.Y), Mathf.Min(min.Z, point.Z));
+                            max = new Vector3(Mathf.Max(max.X, point.X), Mathf.Max(max.Y, point.Y), Mathf.Max(max.Z, point.Z));
+                        }
+                    }
+                }
+            }
+        }
+        foreach (Node child in node.GetChildren()) {
+            Transform3D childWorld = child is Node3D child3D ? world * child3D.Transform : world;
+            AccumulateMeshBounds(child, childWorld, ref hasPoint, ref min, ref max);
         }
     }
 
@@ -598,16 +800,25 @@ public partial class TrafficRenderPool : Node3D {
         }
         for (int i = 0; i < _updateScratch.Count; i++) {
             CarVisual visual = _updateScratch[i];
-            if (!visual.HasPose || visual.DrivenByPhysics) {
+            if (visual.DrivenByPhysics) {
+                // Accident shell: read the live physics transform every render frame (60/120 Hz), not the
+                // 30 Hz Director write. This removes the visible half-rate tearing while sliding/tumbling.
+                if (_physicsBridge is not null && _physicsBridge.TryGetState(visual.SerialId, out TrafficShellState state)) {
+                    var live = new Transform3D(TrafficDirector.QuaternionToBasis(state.Rotation), state.Position);
+                    bool hasGround = _physicsBridge.TryProbeWreckGround(state.Position, out float groundY);
+                    visual.Root.GlobalTransform = hasGround ? LiftWreckToWheelPlane(visual, live, groundY) : live;
+                }
+                continue;
+            }
+            if (!visual.HasPose) {
                 continue;
             }
             visual.PoseAge += dt;
             float interval = Mathf.Max(0.005f, visual.TickInterval);
-            float alpha = Mathf.Clamp(visual.PoseAge / interval, 0f, 1f);
+            // Extrapolate at most one extra interval when a 30 Hz pose arrives late; the old clamp to 1
+            // made the whole maxAlpha branch dead code (alpha could never exceed 1).
             float maxAlpha = Mathf.Clamp(MaxExtrapolationSeconds / interval + 1f, 1f, 2f);
-            if (alpha > maxAlpha) {
-                alpha = maxAlpha;
-            }
+            float alpha = Mathf.Clamp(visual.PoseAge / interval, 0f, maxAlpha);
             Vector3 position = visual.PrevPosition.Lerp(visual.TargetPosition, alpha);
             Quaternion rotation = visual.PrevRotation.Slerp(visual.TargetRotation, alpha);
             if (visual.BlendActive) {
@@ -694,7 +905,9 @@ public partial class TrafficRenderPool : Node3D {
     public string Describe() {
         return $"render(active={ActiveVisualCount} near={NearCount} mid={MidCount} hidden={HiddenCount} " +
                $"created={CreatedNodeCount} reused={ReusedNodeCount} released={ReleasedNodeCount} " +
-               $"meshes=h{HighMeshBuildCount}/l{LowMeshBuildCount} errors={MeshBuildErrors} " +
+               $"meshes=h{HighMeshBuildCount}/l{LowMeshBuildCount} " +
+               $"protos={MeshPrototypeCount}/reuse={MeshPrototypeReuseCount} " +
+               $"parse={BodyMeshParseCount}/{BodyMeshParseMs:F2}ms errors={MeshBuildErrors} " +
                $"wheels(nodes={WheelNodeCount} protos={WheelPrototypeBuildCount} errors={WheelBuildErrors} " +
                $"spinNodes={WheelSpinNodeUpdates}) " +
                $"updateMs(p95/last)={GetUpdateP95Ms():F3}/{LastUpdateMs:F3})";

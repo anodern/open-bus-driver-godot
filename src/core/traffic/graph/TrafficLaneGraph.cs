@@ -16,7 +16,7 @@ public sealed class TrafficLaneGraph {
     readonly int[] _predecessors;
     readonly LaneSpatialIndex _index;
     readonly TrafficSignalPlan[] _signalPlans;
-    readonly int[] _queryBuffer = new int[QueryBufferSize];
+    [ThreadStatic] private static int[]? _queryBufferThread;
     readonly int _version;
 
     internal TrafficLaneGraph(Lane[] lanes, LaneSample[] samples, int[] successors, int[] predecessors,
@@ -27,7 +27,7 @@ public sealed class TrafficLaneGraph {
         _predecessors = predecessors;
         _index = index;
         _signalPlans = signalPlans ?? Array.Empty<TrafficSignalPlan>();
-        _version = ComputeVersion(lanes, samples);
+        _version = ComputeVersion(lanes, samples, successors, predecessors, _signalPlans);
     }
 
     /// <summary>
@@ -36,16 +36,22 @@ public sealed class TrafficLaneGraph {
     /// monotonic build counter: two different maps may still collide (32-bit), so use it only as a
     /// change detector for the same source data.
     /// </summary>
-    static int ComputeVersion(Lane[] lanes, LaneSample[] samples) {
+    static int ComputeVersion(Lane[] lanes, LaneSample[] samples, int[] successors, int[] predecessors,
+        TrafficSignalPlan[] signalPlans) {
         uint hash = 2166136261u;
         Mix(ref hash, (uint)lanes.Length);
         Mix(ref hash, (uint)samples.Length);
+        Mix(ref hash, (uint)successors.Length);
+        Mix(ref hash, (uint)predecessors.Length);
+        Mix(ref hash, (uint)signalPlans.Length);
         for (int i = 0; i < lanes.Length; i++) {
             ref readonly Lane lane = ref lanes[i];
             Mix(ref hash, (uint)lane.Kind);
             Mix(ref hash, (uint)(lane.LookId + 1));
             Mix(ref hash, (uint)(lane.JunctionId + 1));
+            Mix(ref hash, (uint)(lane.SignalPortId + 1));
             Mix(ref hash, (uint)(lane.SourceOrigin + 1));
+            Mix(ref hash, (uint)(lane.SourcePddNode + 1));
             Mix(ref hash, (uint)lane.FirstSample);
             Mix(ref hash, (uint)lane.SampleCount);
             Mix(ref hash, (uint)(lane.SuccessorStart + 1));
@@ -54,13 +60,19 @@ public sealed class TrafficLaneGraph {
             Mix(ref hash, (uint)lane.PredecessorCount);
             Mix(ref hash, (uint)(lane.LeftLane + 1));
             Mix(ref hash, (uint)(lane.RightLane + 1));
+            Mix(ref hash, (uint)lane.LateralSide);
             Mix(ref hash, lane.AiForbidden ? 1u : 0u);
             Mix(ref hash, BitConverter.SingleToUInt32Bits(lane.Length));
             Mix(ref hash, BitConverter.SingleToUInt32Bits(lane.Width));
             Mix(ref hash, BitConverter.SingleToUInt32Bits(lane.SpeedLimit));
+            Mix(ref hash, BitConverter.SingleToUInt32Bits(lane.StopLineS));
+            Mix(ref hash, BitConverter.SingleToUInt32Bits(lane.MaxAbsCurvature));
         }
 
-        for (int i = 0; i < samples.Length; i += 4) {
+        // Every sample (position + forward + s) and every CSR edge value: the old hash sampled only every
+        // fourth sample and hashed successor/predecessor *counts* but not their targets, so a topology-only
+        // rebuild could keep a stale version and consumers would never reload.
+        for (int i = 0; i < samples.Length; i++) {
             ref readonly LaneSample sample = ref samples[i];
             Mix(ref hash, BitConverter.SingleToUInt32Bits(sample.S));
             Mix(ref hash, BitConverter.SingleToUInt32Bits(sample.Position.x));
@@ -71,10 +83,33 @@ public sealed class TrafficLaneGraph {
             Mix(ref hash, BitConverter.SingleToUInt32Bits(sample.Forward.z));
         }
 
-        if (samples.Length > 0) {
-            ref readonly LaneSample last = ref samples[samples.Length - 1];
-            Mix(ref hash, BitConverter.SingleToUInt32Bits(last.Position.x));
-            Mix(ref hash, BitConverter.SingleToUInt32Bits(last.Position.z));
+        for (int i = 0; i < successors.Length; i++) {
+            Mix(ref hash, (uint)successors[i]);
+        }
+        for (int i = 0; i < predecessors.Length; i++) {
+            Mix(ref hash, (uint)predecessors[i]);
+        }
+
+        for (int p = 0; p < signalPlans.Length; p++) {
+            TrafficSignalPlan plan = signalPlans[p];
+            Mix(ref hash, (uint)(plan.PlacementOrigin + 1));
+            Mix(ref hash, (uint)(plan.IntersectionId + 1));
+            Mix(ref hash, (uint)plan.GroupCount);
+            for (int i = 0; i < plan.SignalPortIds.Length; i++) {
+                Mix(ref hash, (uint)(plan.SignalPortIds[i] + 1));
+                Mix(ref hash, (uint)(plan.JunctionGroups[i] + 1));
+            }
+            for (int i = 0; i < plan.Lights.Length; i++) {
+                TrafficSignalLight light = plan.Lights[i];
+                Mix(ref hash, BitConverter.SingleToUInt32Bits(light.Position.x));
+                Mix(ref hash, BitConverter.SingleToUInt32Bits(light.Position.y));
+                Mix(ref hash, BitConverter.SingleToUInt32Bits(light.Position.z));
+                Mix(ref hash, BitConverter.SingleToUInt32Bits(light.Direction.x));
+                Mix(ref hash, BitConverter.SingleToUInt32Bits(light.Direction.y));
+                Mix(ref hash, BitConverter.SingleToUInt32Bits(light.Direction.z));
+                Mix(ref hash, (uint)(light.Group + 1));
+                Mix(ref hash, (uint)(light.StyleIndex + 1));
+            }
         }
 
         int version = (int)(hash & 0x7FFFFFFF);
@@ -88,6 +123,13 @@ public sealed class TrafficLaneGraph {
 
     /// <summary>Content hash of the baked graph (see remarks on <see cref="ComputeVersion"/>).</summary>
     public int Version => _version;
+
+    /// <summary>
+    /// Recomputes the content hash from the live tables. The audit compares it with <see cref="Version"/>
+    /// to prove the version really covers the whole graph (topology, every sample and every signal plan).
+    /// </summary>
+    public int RecomputeVersion() =>
+        ComputeVersion(_lanes, _samples, _successors, _predecessors, _signalPlans);
 
     public int LaneCount => _lanes.Length;
 
@@ -217,21 +259,28 @@ public sealed class TrafficLaneGraph {
     }
 
     /// <summary>
-    /// Nearest lane centreline within <paramref name="maxDistance"/> metres. Zero allocation (uses an
-    /// internal query buffer, so not thread-safe). <paramref name="upAxisFilter"/> &gt; 0 additionally
-    /// rejects candidates whose vertical distance exceeds that many metres (0 disables the filter); this
-    /// is what keeps elevated and ground roads apart. Ties resolve to the smaller lane id.
+    /// Nearest lane centreline within <paramref name="maxDistance"/> metres. Zero allocation on the caller
+    /// side: the query buffer is thread-static, and the spatial index serialises its visited-stamp access,
+    /// so concurrent lookups (streaming worker + main thread) are safe. <paramref name="upAxisFilter"/>
+    /// &gt; 0 rejects candidates whose vertical distance exceeds that many metres (default 4 m, which
+    /// separates an overpass deck from the road underneath); 0 disables the filter. Ties resolve to the
+    /// smaller lane id.
     /// </summary>
-    public int FindNearestLane(Vec3 worldPosition, float maxDistance, int upAxisFilter = 0) {
+    public int FindNearestLane(Vec3 worldPosition, float maxDistance, float upAxisFilter = 4f) {
         if (!GraphMath.IsFinite(worldPosition) || maxDistance <= 0f || _lanes.Length == 0) {
             return -1;
         }
 
-        int candidateCount = _index.Query(worldPosition, maxDistance, _queryBuffer);
+        int[] queryBuffer = _queryBufferThread;
+        if (queryBuffer is null || queryBuffer.Length < Math.Min(QueryBufferSize, _lanes.Length)) {
+            queryBuffer = new int[Math.Max(QueryBufferSize, _lanes.Length)];
+            _queryBufferThread = queryBuffer;
+        }
+        int candidateCount = _index.Query(worldPosition, maxDistance, queryBuffer);
         float bestDistanceSq = maxDistance * maxDistance;
         int best = -1;
         for (int i = 0; i < candidateCount; i++) {
-            int laneId = _queryBuffer[i];
+            int laneId = queryBuffer[i];
             ref readonly Lane lane = ref _lanes[laneId];
             int first = lane.FirstSample;
             int last = first + lane.SampleCount - 1;

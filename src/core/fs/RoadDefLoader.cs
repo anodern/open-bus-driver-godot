@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using BusDriver.Core;
 
 namespace BusDriver.Core.fs;
@@ -72,16 +73,18 @@ public static class RoadDefLoader {
                 continue;
             }
             _looks[i] = new RoadLookData {
-                roadSize = float.Parse(parts[0].Trim()),
-                roadOffset = float.Parse(parts[1].Trim()),
-                textureLeft = float.Parse(parts[2].Trim()),
-                textureRight = float.Parse(parts[3].Trim()),
+                // road.def is authored with '.' decimal separators: never parse with the machine culture
+                // (a comma-decimal locale would read 4.5 as 45 and shift every lane centre).
+                roadSize = float.Parse(parts[0].Trim(), CultureInfo.InvariantCulture),
+                roadOffset = float.Parse(parts[1].Trim(), CultureInfo.InvariantCulture),
+                textureLeft = float.Parse(parts[2].Trim(), CultureInfo.InvariantCulture),
+                textureRight = float.Parse(parts[3].Trim(), CultureInfo.InvariantCulture),
                 doubleWLine = bool.Parse(parts[4].Trim()),
-                whiteStyle = int.Parse(parts[5].Trim()),
-                centerLine = int.Parse(parts[6].Trim()),
+                whiteStyle = int.Parse(parts[5].Trim(), CultureInfo.InvariantCulture),
+                centerLine = int.Parse(parts[6].Trim(), CultureInfo.InvariantCulture),
                 useWhiteHalf = bool.Parse(parts[7].Trim()),
-                laneCountLeft = int.Parse(parts[8].Trim()),
-                laneCountRight = int.Parse(parts[9].Trim()),
+                laneCountLeft = int.Parse(parts[8].Trim(), CultureInfo.InvariantCulture),
+                laneCountRight = int.Parse(parts[9].Trim(), CultureInfo.InvariantCulture),
                 oneWay = bool.Parse(parts[10].Trim()),
                 name = parts[11].Trim(),
             };

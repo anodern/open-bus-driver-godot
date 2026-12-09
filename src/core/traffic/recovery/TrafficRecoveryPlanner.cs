@@ -39,7 +39,9 @@ public struct RecoveryPrimitive {
 /// 事故车"回到车道"的运动学机动轨迹：若干前进/倒车圆弧段 + 预采样的位姿序列。
 ///
 /// <para>由 <see cref="TrafficRecoveryPlanner"/> 生成、TrafficDirector 逐 tick 执行（运动学壳按
-/// <see cref="SampleAt"/> 取位姿下发命令）。不含高度：执行方在每个采样点用地面射线探测贴合路面。</para>
+/// <see cref="SampleAt"/> 取位姿下发命令）。高程按累计弧长在起点与目标 Y 之间线性插值写入每个采样点：
+/// 高海拔道路（如 bus1 的 76 m）恢复时不会再整段瞬移到 y=0。执行方仍会在每个采样点用地面射线贴合
+/// 真实路面（插值 Y 是探测的起点/兜底，不是最终高度）。</para>
 /// </summary>
 public sealed class RecoveryTrajectory {
     public RecoveryPrimitive[] Primitives { get; internal set; } = Array.Empty<RecoveryPrimitive>();
@@ -47,18 +49,24 @@ public sealed class RecoveryTrajectory {
     /// <summary>所有段的行驶距离之和（米）。</summary>
     public float TotalDistance { get; internal set; }
 
-    /// <summary>采样步长（米）。</summary>
+    /// <summary>规划代价（米当量）；成功时等于最优目标节点的累计代价。</summary>
+    public float Cost { get; internal set; }
+
+    /// <summary>名义采样步长（米）。实际弧长以 <see cref="SampleS"/> 为准。</summary>
     public float SampleStep { get; internal set; } = 0.25f;
     public int SampleCount { get; internal set; }
     public Vec3[] SamplePositions { get; internal set; } = Array.Empty<Vec3>();
     public Vec3[] SampleForwards { get; internal set; } = Array.Empty<Vec3>();
     public RecoveryGear[] SampleGears { get; internal set; } = Array.Empty<RecoveryGear>();
+    /// <summary>每个采样点的真实累计弧长（米，单调不减，首 0、末 TotalDistance）。</summary>
+    public float[] SampleS { get; internal set; } = Array.Empty<float>();
 
     public bool IsEmpty => Count <= 0 || TotalDistance <= 0f;
 
     /// <summary>
-    /// 按轨迹弧长取位姿（线性插值采样点）。<paramref name="distance"/> 会被夹取到 [0, TotalDistance]；
-    /// <paramref name="gear"/> 返回该位置所在段的行进方向（执行方据此决定速度符号）。
+    /// 按轨迹弧长取位姿（在 <see cref="SampleS"/> 上二分 + 线性插值，支持非整数倍步长）。
+    /// <paramref name="distance"/> 会被夹取到 [0, TotalDistance]；<paramref name="gear"/> 返回该位置
+    /// 所在段的行进方向（执行方据此决定速度符号）。
     /// </summary>
     public void SampleAt(float distance, out Vec3 position, out Vec3 forward, out RecoveryGear gear) {
         if (SampleCount <= 0) {
@@ -68,21 +76,46 @@ public sealed class RecoveryTrajectory {
             return;
         }
         float d = Math.Clamp(distance, 0f, MathF.Max(0f, TotalDistance));
-        int i0 = (int)(d / MathF.Max(1e-4f, SampleStep));
-        if (i0 < 0) {
-            i0 = 0;
-        }
-        if (i0 >= SampleCount - 1) {
-            position = SamplePositions[SampleCount - 1];
-            forward = SampleForwards[SampleCount - 1];
-            gear = SampleGears[SampleCount - 1];
+        int last = SampleCount - 1;
+        if (SampleS.Length != SampleCount) {
+            // Defensive fallback for hand-built trajectories (tests): assume uniform spacing.
+            int index = Math.Clamp((int)(d / MathF.Max(1e-4f, SampleStep)), 0, last);
+            float stepT = (d - index * SampleStep) / MathF.Max(1e-4f, SampleStep);
+            LerpSample(index, Math.Min(index + 1, last), Math.Clamp(stepT, 0f, 1f),
+                out position, out forward, out gear);
             return;
         }
-        int i1 = i0 + 1;
-        float t = Math.Clamp((d - i0 * SampleStep) / MathF.Max(1e-4f, SampleStep), 0f, 1f);
+        if (d <= SampleS[0] || last == 0) {
+            position = SamplePositions[0];
+            forward = SampleForwards[0];
+            gear = SampleGears[0];
+            return;
+        }
+        if (d >= SampleS[last]) {
+            position = SamplePositions[last];
+            forward = SampleForwards[last];
+            gear = SampleGears[last];
+            return;
+        }
+        int lo = 0;
+        int hi = last;
+        while (lo + 1 < hi) {
+            int mid = (lo + hi) >> 1;
+            if (SampleS[mid] <= d) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        float span = SampleS[hi] - SampleS[lo];
+        float t = span > 1e-6f ? Math.Clamp((d - SampleS[lo]) / span, 0f, 1f) : 0f;
+        LerpSample(lo, hi, t, out position, out forward, out gear);
+    }
+
+    private void LerpSample(int i0, int i1, float t, out Vec3 position, out Vec3 forward, out RecoveryGear gear) {
         Vec3 a = SamplePositions[i0];
         Vec3 b = SamplePositions[i1];
-        position = new Vec3(a.x + (b.x - a.x) * t, 0f, a.z + (b.z - a.z) * t);
+        position = new Vec3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t);
         Vec3 fa = SampleForwards[i0];
         Vec3 fb = SampleForwards[i1];
         float fx = fa.x + (fb.x - fa.x) * t;
@@ -135,8 +168,9 @@ public sealed class RecoveryPlannerOptions {
 /// (网格单元, 朝向分箱, 挡位) 判重，连续位姿不量化，所以同一格内不同细位姿只会保留更优的一条。
 /// 启发函数 = 平面距离 + 0.8 × 朝向差，属于加权 A*（不追求严格最优，只求实用与确定性）。</para>
 ///
-/// <para><b>不做的事</b>：不检查障碍物（调用方在执行前后用物理形状查询逐段验收），不处理高度
-/// （调用方按地面射线贴地），不申请/占用车道（完成后由核侧 RejoinRequest 交还模拟）。</para>
+/// <para><b>不做的事</b>：默认不检查障碍物（调用方可传 <c>isPoseBlocked</c> 回调逐段过滤），高程只在
+/// 起点/目标 Y 之间按弧长线性插值（执行方仍用地面射线贴合真实路面），不申请/占用车道（完成后由核侧
+/// RejoinRequest 交还模拟）。</para>
 /// </summary>
 public static class TrafficRecoveryPlanner {
     /// <summary>默认前轮最大转角（≈35.5°，公交/客车常见值）。</summary>
@@ -148,10 +182,20 @@ public static class TrafficRecoveryPlanner {
     /// <summary>用默认参数规划一条从 <paramref name="start"/> 到 <paramref name="goal"/> 的机动轨迹。</summary>
     public static bool TryPlan(in RecoveryPose start, in RecoveryPose goal, float wheelbase,
                                float maxSteerRadians, out RecoveryTrajectory trajectory) =>
-        TryPlan(start, goal, wheelbase, maxSteerRadians, null, out trajectory);
+        TryPlan(start, goal, wheelbase, maxSteerRadians, null, null, out trajectory);
 
     public static bool TryPlan(in RecoveryPose start, in RecoveryPose goal, float wheelbase,
                                float maxSteerRadians, RecoveryPlannerOptions? options,
+                               out RecoveryTrajectory trajectory) =>
+        TryPlan(start, goal, wheelbase, maxSteerRadians, options, null, out trajectory);
+
+    /// <summary>
+    /// 规划一条机动轨迹。<paramref name="isPoseBlocked"/> 可选（默认 null，不改变既有调用方行为）：
+    /// 每个候选弧段的中点与终点都会调用 <c>(x, z, heading)</c>，返回 true 即视为被障碍挡住并跳过该分支。
+    /// </summary>
+    public static bool TryPlan(in RecoveryPose start, in RecoveryPose goal, float wheelbase,
+                               float maxSteerRadians, RecoveryPlannerOptions? options,
+                               Func<float, float, float, bool>? isPoseBlocked,
                                out RecoveryTrajectory trajectory) {
         options ??= new RecoveryPlannerOptions();
         float step = MathF.Max(0.4f, options.StepMeters);
@@ -165,7 +209,10 @@ public static class TrafficRecoveryPlanner {
             return true;
         }
 
-        int capacity = Math.Max(16, options.MaxExpandedNodes);
+        // Node pool must survive the 6-way branching of a real search: sizing it to exactly
+        // MaxExpandedNodes saturates within a few dozen expansions and AddNode(-1) used to overwrite
+        // the best goal node, turning a feasible plan into a hard failure.
+        int capacity = Math.Max(64, options.MaxExpandedNodes * 4);
         var nodeX = new float[capacity];
         var nodeZ = new float[capacity];
         var nodeH = new float[capacity];
@@ -196,9 +243,18 @@ public static class TrafficRecoveryPlanner {
         int expanded = 0;
 
         while (openCount > 0) {
-            int current = Pop(openHeap, openF, ref openCount);
+            int current = Pop(openHeap, openF, ref openCount, out float poppedF);
+            if (poppedF >= bestGoalCost) {
+                // Weighted A*: once even the most optimistic open node cannot beat the incumbent goal,
+                // the search is finished (no better plan can be produced).
+                break;
+            }
             if (nodeCost[current] >= bestGoalCost) {
                 continue;
+            }
+            long currentKey = CellKey(nodeX[current], nodeZ[current], nodeH[current], nodeGear[current], options);
+            if (bestCost.TryGetValue(currentKey, out float currentBest) && nodeCost[current] > currentBest + 1e-4f) {
+                continue;   // stale heap entry: a cheaper node with this discretised pose was expanded already
             }
             if (expanded >= options.MaxExpandedNodes) {
                 break;
@@ -225,17 +281,32 @@ public static class TrafficRecoveryPlanner {
                     float x = nodeX[current];
                     float z = nodeZ[current];
                     float h = nodeH[current];
+                    float midX = x;
+                    float midZ = z;
+                    float midH = h;
+                    IntegrateArc(ref midX, ref midZ, ref midH, sign * step * 0.5f, tanSteer, wheelbaseSafe);
                     IntegrateArc(ref x, ref z, ref h, sign * step, tanSteer, wheelbaseSafe);
+                    if (isPoseBlocked is not null && (isPoseBlocked(midX, midZ, midH) || isPoseBlocked(x, z, h))) {
+                        continue;
+                    }
 
-                    float cost = nodeCost[current] + PrimitiveCost(step, gear, steerRadians, nodeGear[current], options);
+                    // A resting start does not shift into reverse: no gear-switch penalty on the very
+                    // first arc (the car was never in a driving gear).
+                    float cost = nodeCost[current] + PrimitiveCost(step, gear, steerRadians, nodeGear[current],
+                        options, nodeParent[current] < 0);
                     if (cost >= bestGoalCost) {
                         continue;
                     }
                     if (TryAccept(x, z, h, goal, options)) {
-                        bestGoalCost = cost;
-                        bestGoalNode = AddNode(nodeX, nodeZ, nodeH, nodeCost, nodeParent, nodeGear, nodeSteer,
+                        int goalNode = AddNode(nodeX, nodeZ, nodeH, nodeCost, nodeParent, nodeGear, nodeSteer,
                             nodeDepth, ref nodeCount, capacity, x, z, h, cost, current, gear, steerRadians,
                             nodeDepth[current] + 1);
+                        // Only a stored node can be reconstructed: when the pool is exhausted the
+                        // incumbent best goal must not be clobbered with -1.
+                        if (goalNode >= 0) {
+                            bestGoalCost = cost;
+                            bestGoalNode = goalNode;
+                        }
                         continue;
                     }
 
@@ -243,12 +314,12 @@ public static class TrafficRecoveryPlanner {
                     if (bestCost.TryGetValue(key, out float existing) && existing <= cost) {
                         continue;
                     }
-                    bestCost[key] = cost;
                     int child = AddNode(nodeX, nodeZ, nodeH, nodeCost, nodeParent, nodeGear, nodeSteer, nodeDepth,
                         ref nodeCount, capacity, x, z, h, cost, current, gear, steerRadians, nodeDepth[current] + 1);
                     if (child < 0) {
                         continue;
                     }
+                    bestCost[key] = cost;
                     Push(child, cost + Heuristic(x, z, h, goal), openHeap, openF, ref openCount);
                 }
             }
@@ -259,7 +330,7 @@ public static class TrafficRecoveryPlanner {
             return false;
         }
         trajectory = Reconstruct(bestGoalNode, nodeX, nodeZ, nodeH, nodeParent, nodeGear, nodeSteer,
-            start, step, options, wheelbaseSafe, tanMax);
+            start, goal, step, options, wheelbaseSafe, tanMax, bestGoalCost);
         return true;
     }
 
@@ -273,12 +344,12 @@ public static class TrafficRecoveryPlanner {
     }
 
     private static float PrimitiveCost(float distance, RecoveryGear gear, float steerRadians,
-                                       RecoveryGear previousGear, RecoveryPlannerOptions options) {
+                                       RecoveryGear previousGear, RecoveryPlannerOptions options, bool restingStart) {
         float cost = distance * (gear == RecoveryGear.Reverse ? options.ReverseCostFactor : 1f);
         if (steerRadians != 0f) {
             cost += options.SteerCostFactor * distance;
         }
-        if (previousGear != gear) {
+        if (!restingStart && previousGear != gear) {
             cost += options.GearSwitchCostMeters;
         }
         return cost;
@@ -357,8 +428,9 @@ public static class TrafficRecoveryPlanner {
         }
     }
 
-    private static int Pop(int[] heap, float[] fScore, ref int count) {
+    private static int Pop(int[] heap, float[] fScore, ref int count, out float f) {
         int result = heap[0];
+        f = fScore[0];
         count--;
         if (count > 0) {
             heap[0] = heap[count];
@@ -384,8 +456,9 @@ public static class TrafficRecoveryPlanner {
 
     private static RecoveryTrajectory Reconstruct(int goalNode, float[] nodeX, float[] nodeZ, float[] nodeH,
                                                   int[] nodeParent, RecoveryGear[] nodeGear, float[] nodeSteer,
-                                                  in RecoveryPose start, float step, RecoveryPlannerOptions options,
-                                                  float wheelbase, float tanMax) {
+                                                  in RecoveryPose start, in RecoveryPose goal, float step,
+                                                  RecoveryPlannerOptions options,
+                                                  float wheelbase, float tanMax, float cost) {
         var chain = new List<int>(32);
         for (int node = goalNode; node >= 0; node = nodeParent[node]) {
             chain.Add(node);
@@ -426,14 +499,20 @@ public static class TrafficRecoveryPlanner {
         var positions = new Vec3[capacity];
         var forwards = new Vec3[capacity];
         var gears = new RecoveryGear[capacity];
+        var arcLengths = new float[capacity];
         int sampleCount = 0;
         float x = start.Position.x;
         float z = start.Position.z;
         float h = NormalizeAngle(start.Heading);
-        positions[sampleCount] = new Vec3(x, 0f, z);
+        float startY = start.Position.y;
+        float goalY = goal.Position.y;
+        float totalSafe = MathF.Max(total, 1e-4f);
+        positions[sampleCount] = new Vec3(x, startY, z);
         forwards[sampleCount] = new Vec3(MathF.Sin(h), 0f, MathF.Cos(h));
         gears[sampleCount] = merged.Count > 0 ? merged[0].Gear : RecoveryGear.Forward;
+        arcLengths[sampleCount] = 0f;
         sampleCount++;
+        float arc = 0f;
 
         for (int i = 0; i < merged.Count; i++) {
             RecoveryPrimitive primitive = merged[i];
@@ -446,30 +525,46 @@ public static class TrafficRecoveryPlanner {
             float signedChunk = primitive.Gear == RecoveryGear.Forward ? chunkDistance : -chunkDistance;
             for (int k = 0; k < chunks; k++) {
                 IntegrateArc(ref x, ref z, ref h, signedChunk, tanSteer, wheelbase);
+                arc += chunkDistance;
                 if (sampleCount < capacity) {
-                    positions[sampleCount] = new Vec3(x, 0f, z);
+                    float y = startY + (goalY - startY) * Math.Clamp(arc / totalSafe, 0f, 1f);
+                    positions[sampleCount] = new Vec3(x, y, z);
                     forwards[sampleCount] = new Vec3(MathF.Sin(h), 0f, MathF.Cos(h));
                     gears[sampleCount] = primitive.Gear;
+                    arcLengths[sampleCount] = arc;
                     sampleCount++;
                 }
             }
-            // 浮点累计误差收敛到规划节点（端点精确），避免最后 rejoin 位姿偏差。
+            // 浮点累计误差收敛到规划节点（端点精确），避免最后 rejoin 位姿偏差；高程仍按弧长插值。
             x = nodeX[endNode];
             z = nodeZ[endNode];
             h = nodeH[endNode];
-            positions[sampleCount - 1] = new Vec3(x, 0f, z);
-            forwards[sampleCount - 1] = new Vec3(MathF.Sin(h), 0f, MathF.Cos(h));
+            if (sampleCount > 0) {
+                float y = startY + (goalY - startY) * Math.Clamp(arc / totalSafe, 0f, 1f);
+                positions[sampleCount - 1] = new Vec3(x, y, z);
+                forwards[sampleCount - 1] = new Vec3(MathF.Sin(h), 0f, MathF.Cos(h));
+                arcLengths[sampleCount - 1] = arc;
+            }
+        }
+
+        // 端点精确落在目标高程上（total 与最后累计弧长的浮点差不应留下几厘米的 Y 误差）。
+        if (sampleCount > 0) {
+            var end = positions[sampleCount - 1];
+            positions[sampleCount - 1] = new Vec3(end.x, goalY, end.z);
+            arcLengths[sampleCount - 1] = total;
         }
 
         return new RecoveryTrajectory {
             Primitives = merged.ToArray(),
             Count = merged.Count,
             TotalDistance = total,
+            Cost = cost,
             SampleStep = sampleStep,
             SampleCount = sampleCount,
             SamplePositions = Shrink(positions, sampleCount),
             SampleForwards = Shrink(forwards, sampleCount),
             SampleGears = Shrink(gears, sampleCount),
+            SampleS = Shrink(arcLengths, sampleCount),
         };
     }
 
@@ -487,11 +582,13 @@ public static class TrafficRecoveryPlanner {
             Primitives = Array.Empty<RecoveryPrimitive>(),
             Count = 0,
             TotalDistance = 0f,
+            Cost = 0f,
             SampleStep = options.SampleStepMeters,
             SampleCount = 1,
             SamplePositions = new[] { start.Position },
             SampleForwards = new[] { start.Forward },
             SampleGears = new[] { RecoveryGear.Forward },
+            SampleS = new[] { 0f },
         };
     }
 

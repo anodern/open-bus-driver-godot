@@ -6,6 +6,7 @@ using BusDriver.Core.fs;
 using BusDriver.Core.traffic.graph;
 using BusDriver.Core.traffic.recovery;
 using BusDriver.Core.traffic.simulation;
+using BusDriver.Vehicle;
 using BusDriver.World;
 using Godot;
 using Vec3 = BusDriver.Core.Vec3;
@@ -41,6 +42,11 @@ public partial class TrafficDirector : Node3D {
     // ------------------------------------------------------------------ exports
 
     [Export] public bool Enabled = true;
+    /// <summary>
+    /// 是否生成/模拟 AI 车辆。false 时仍初始化车道图、红绿灯控制器、灯杆渲染与评分接口，
+    /// 只是不生成车、不推进车流模拟（<c>BUSDRIVER_TRAFFIC=0</c> 的“只留红绿灯”模式）。
+    /// </summary>
+    [Export] public bool SpawnVehicles = true;
 
     [Export] public string MapPath = "/map/bus1.mbd";
 
@@ -252,6 +258,8 @@ public partial class TrafficDirector : Node3D {
         public bool Released;
         /// <summary>事故车持有的区块保留租约（防止物理壳下方的区块被流式卸载，导致车辆掉进虚空）。</summary>
         public WorldChunkManager.PhysicsRegionLease? Lease;
+        /// <summary>租约获取时的事故车位置；位移超过 <see cref="IncidentLeaseRefreshMeters"/> 时刷新租约。</summary>
+        public Vector3 LeaseCenter;
 
         // --- 事故恢复状态机（B 方案：运动学回车道 → rejoin 交还模拟） ---
         /// <summary>锁存后经过的秒数（恢复延时/兜底回收用）。</summary>
@@ -270,20 +278,37 @@ public partial class TrafficDirector : Node3D {
         public float RecoveryBlockedSeconds;
         /// <summary>rejoin 已提交、等核在下一 tick 把实体改回 Active（期间保持 Incident 语义，避免视觉回跳）。</summary>
         public bool RejoinPending;
+        /// <summary>rejoin 提交后等待核接受的 tick 数；超时说明请求被拒（NaN/路口内/重叠），必须重试。</summary>
+        public int RejoinPendingTicks;
         /// <summary>恢复完成后的视觉混合剩余时间（秒）。</summary>
         public float RecoveryBlendRemaining;
         /// <summary>rejoin 交还后的车道 / 纵向位置（供断言/诊断）。</summary>
         public int RecoveryLane = -1;
         public float RecoveryS;
+
+        // --- 30 Hz target → 60/120 Hz shell substep interpolation (shortest quaternion angular velocity) ---
+        /// <summary>Last target rotation actually sent to the shell (false = never sent).</summary>
+        public bool HasPrevTargetRotation;
+        public Quaternion PrevTargetRotation = Quaternion.Identity;
     }
 
     private readonly Dictionary<int, CarState> _cars = new();
     private readonly List<int> _carScratch = new();
     /// <summary>lane → 生成该 lane 上车辆的 serial id（每 lane 只生成 1 辆）。</summary>
     private readonly Dictionary<int, int> LaneOccupants = new();
-    /// <summary>最小纵向/横向间距（米）：生成与壳命令都按 OBB 检查，避免"出生即接触"被判事故。</summary>
-    private const float MinSpawnLongitudinalGap = 6.5f;
-    private const float MinSpawnLateralGap = 2.4f;
+    /// <summary>最小纵向/横向间距余量（米）：动态车长/车宽之外再留的净空。</summary>
+    private const float SpawnLongitudinalPadding = 0.35f;
+    private const float SpawnLateralPadding = 0.15f;
+    /// <summary>
+    /// Extra longitudinal clearance used by the spawn picker so the core's <c>DefaultMinGap</c> (2 m) is
+    /// already satisfied at candidate time. Without it a long bus could pass the OBB check with a 0.35 m
+    /// gap and then be rejected by <see cref="TrafficWorld.Spawn"/> (counted as noSpace).
+    /// </summary>
+    private const float SpawnCoreGapPadding = 3.0f;
+    /// <summary>事故车位移超过该距离就刷新区块保留租约（米）。</summary>
+    private const float IncidentLeaseRefreshMeters = 32f;
+    /// <summary>本 tick 所有活跃事故车的位置（建壳交互域 = 玩家 + 事故车并集）。</summary>
+    private readonly List<Vector3> _incidentPositions = new();
     private int _spawnLaneRoot = -1;
     /// <summary>最后一次"玩家在路网上"的位置；玩家离开路网时用它维持车流（不把车全回收）。</summary>
     private Vector3 _lastRoadPlayerPosition;
@@ -303,6 +328,8 @@ public partial class TrafficDirector : Node3D {
     private float _simTime;
     private List<TrafficModelInfo> _assets = [];
     private TrafficModelInfo[] _assetByName = [];
+    private int[] _assetWeightCumulative = [];
+    private int _assetWeightTotal;
 
     private Node3D? _playerNode;
     private Camera3D? _camera;
@@ -319,6 +346,8 @@ public partial class TrafficDirector : Node3D {
     private readonly RejoinRequest[] _rejoins = new RejoinRequest[16];
     private readonly List<TrafficId> _despawnQueue = new();
     private int _rejoinCount;
+    /// <summary>本 tick 已尝试规划恢复机动的车数（限 1 辆/帧，避免连环事故同帧主线程尖峰）。</summary>
+    private int _recoveryPlansThisTick;
     private readonly List<IncidentRequest> _pendingIncidents = new();
 
     private float _accumulator;
@@ -359,6 +388,40 @@ public partial class TrafficDirector : Node3D {
         Initialize();
     }
 
+    public override void _ExitTree() {
+        // Scene reloads / mission switches used to leave the shell container, render nodes and chunk
+        // subscriptions alive until process exit. Shutdown is idempotent.
+        Shutdown();
+    }
+
+    /// <summary>
+    /// Teleport / map switch hook: drop every retention lease (old ones become no-ops) so the streaming
+    /// manager can unload the abandoned area, then re-lease the ground under still-live wrecks.
+    /// </summary>
+    public void NotifyTeleport() {
+        if (_chunks is not null && IsInstanceValid(_chunks)) {
+            _chunks.ResetTrafficStreaming();
+        }
+        foreach (KeyValuePair<int, CarState> pair in _cars) {
+            CarState car = pair.Value;
+            if (car.Lease is not null) {
+                car.Lease = null;   // MarkStale already made Dispose a no-op
+            }
+        }
+        if (_bridge is null) {
+            return;
+        }
+        foreach (KeyValuePair<int, CarState> pair in _cars) {
+            CarState car = pair.Value;
+            if (car.Released || !car.Incident || !car.HasShell) {
+                continue;
+            }
+            if (_bridge.TryGetState(car.Id.Id, out TrafficShellState state)) {
+                AcquireIncidentLease(car, state.Position);
+            }
+        }
+    }
+
     private bool ApplyEnvironmentGates() {
         if (_envChecked) {
             return Enabled;
@@ -366,7 +429,16 @@ public partial class TrafficDirector : Node3D {
         _envChecked = true;
         string flag = OS.GetEnvironment("BUSDRIVER_TRAFFIC");
         if (!string.IsNullOrEmpty(flag)) {
-            Enabled = flag.Trim() == "1" || flag.Trim().Equals("true", StringComparison.OrdinalIgnoreCase);
+            bool on = flag.Trim() == "1" || flag.Trim().Equals("true", StringComparison.OrdinalIgnoreCase);
+            if (on) {
+                Enabled = true;
+                SpawnVehicles = true;
+            } else {
+                // Signals/renderer/rule tracking must survive BUSDRIVER_TRAFFIC=0: only the AI vehicles
+                // (spawn + simulation) are switched off.
+                Enabled = true;
+                SpawnVehicles = false;
+            }
         }
         string max = OS.GetEnvironment("BUSDRIVER_TRAFFIC_MAX");
         if (!string.IsNullOrEmpty(max) && int.TryParse(max, out int parsed) && parsed > 0) {
@@ -379,7 +451,7 @@ public partial class TrafficDirector : Node3D {
         }
         if (!Enabled && !_loggedDisabled) {
             _loggedDisabled = true;
-            GD.Print("TrafficDirector: disabled (BUSDRIVER_TRAFFIC != 1); scene keeps its original behaviour");
+            GD.Print("TrafficDirector: disabled (Enabled=false); scene keeps its original behaviour");
         }
         return Enabled;
     }
@@ -416,7 +488,15 @@ public partial class TrafficDirector : Node3D {
                     GD.PushError("TrafficDirector: base not mounted: " + baseMessage);
                     return false;
                 }
-                var mbd = new MbdFile(MapPath);
+                MbdFile mbd;
+                if (_chunks is not null &&
+                    string.Equals(_chunks.MapPath, MapPath, StringComparison.OrdinalIgnoreCase)) {
+                    // Reuse the chunk manager's parsed map instead of reading/parsing the whole MBD twice.
+                    _chunks.LoadMapMetadata();
+                    mbd = _chunks.LoadedMbd ?? new MbdFile(MapPath);
+                } else {
+                    mbd = new MbdFile(MapPath);
+                }
                 RoadDefLoader.EnsureLoaded();
                 Cache.PreLoadPrefabDef();
                 TrafficGraphBuildResult result = TrafficGraphBuilder.Build(mbd);
@@ -435,6 +515,7 @@ public partial class TrafficDirector : Node3D {
             for (int i = 0; i < _assets.Count; i++) {
                 _assetByName[i] = _assets[i];
             }
+            BuildAssetWeightTable();
 
             var worldWatch = Stopwatch.StartNew();
             _junctionConflictClearance = ResolveJunctionConflictClearance();
@@ -470,16 +551,22 @@ public partial class TrafficDirector : Node3D {
             BuildSpawnLaneTable();
 
             if (_renderPool is null) {
-                _renderPool = new TrafficRenderPool { Name = "TrafficRenderPool" };
+                _renderPool = new TrafficRenderPool {
+                    Name = "TrafficRenderPool",
+                    // A/B knob for the prototype-sharing benchmark: 1 = old per-car PMD parse path.
+                    ShareMeshPrototypes = OS.GetEnvironment("BUSDRIVER_TRAFFIC_NO_PROTOSHARE") != "1",
+                };
                 AddChild(_renderPool);
                 _renderPool.Configure(_assets);
             }
+            _renderPool.SetTickInterval(1f / Math.Max(1f, TickRate));
 
             if (CreatePhysicsShells && _bridge is null) {
                 _bridge = new TrafficPhysicsBridge { Name = "TrafficPhysicsBridge" };
                 AddChild(_bridge);
                 _bridge.ShellLatched += OnShellLatched;
             }
+            _renderPool.SetPhysicsBridge(_bridge);
 
             if (_chunks is not null) {
                 _chunks.ChunkBeforeUnload += OnChunkBeforeUnload;
@@ -497,6 +584,49 @@ public partial class TrafficDirector : Node3D {
             _world = null;
             return false;
         }
+    }
+
+    /// <summary>
+    /// Spawn weight table from <see cref="TrafficModelInfo.AllowedCount"/> (the original data's per-model
+    /// population cap). Models without the field get weight 1; an all-zero/invalid table falls back to a
+    /// uniform draw. Selecting uniformly made rare models (ambulance, fire truck) as common as sedans.
+    /// </summary>
+    private void BuildAssetWeightTable() {
+        _assetWeightCumulative = new int[_assets.Count];
+        long total = 0;
+        for (int i = 0; i < _assets.Count; i++) {
+            TrafficModelInfo asset = _assets[i];
+            int weight = asset.HasAllowedCount ? Math.Max(0, asset.AllowedCount) : 1;
+            total += weight;
+            _assetWeightCumulative[i] = total > int.MaxValue ? int.MaxValue : (int)total;
+        }
+        _assetWeightTotal = (int)Math.Min(total, int.MaxValue);
+        if (_assetWeightTotal <= 0) {
+            _assetWeightCumulative = new int[_assets.Count];
+            for (int i = 0; i < _assets.Count; i++) {
+                _assetWeightCumulative[i] = i + 1;
+            }
+            _assetWeightTotal = _assets.Count;
+        }
+    }
+
+    private TrafficModelInfo PickAsset() {
+        if (_assets.Count == 1 || _assetWeightTotal <= 0) {
+            return _assets[Mathf.Clamp(_random.Next(Math.Max(1, _assets.Count)), 0, _assets.Count - 1)];
+        }
+        int roll = _random.Next(_assetWeightTotal);
+        // First cumulative weight strictly greater than the roll (cumulative values are upper bounds).
+        int lo = 0;
+        int hi = _assetWeightCumulative.Length - 1;
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (_assetWeightCumulative[mid] <= roll) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return _assets[lo];
     }
 
     /// <summary>
@@ -619,10 +749,17 @@ public partial class TrafficDirector : Node3D {
         }
         _accumulator += (float)delta;
         float step = 1f / Math.Max(1f, TickRate);
-        int guard = 0;
-        while (_accumulator >= step && guard++ < 6) {
+        int steps = 0;
+        // Cap catch-up at 4 ticks: a long frame (chunk load, hitch) must not spiral into an unbounded
+        // catch-up loop. The truncated remainder is dropped so the simulation stays real-time.
+        while (_accumulator >= step && steps < 4) {
             _accumulator -= step;
-            TickOnce(step);
+            steps++;
+            bool last = _accumulator < step || steps == 4;
+            TickOnce(step, updateRender: last);
+        }
+        if (_accumulator > step) {
+            _accumulator = step;
         }
     }
 
@@ -688,9 +825,23 @@ public partial class TrafficDirector : Node3D {
 
     // ------------------------------------------------------------------ tick
 
-    private void TickOnce(float dt) {
+    private void TickOnce(float dt, bool updateRender = true) {
         TrafficWorld world = _world!;
         _tickCounter++;
+        _recoveryPlansThisTick = 0;
+
+        if (!SpawnVehicles) {
+            // 红绿灯 / 灯杆渲染保留，AI 车辆生成与模拟停用。Rule tracker 读同一个 controller/SimTime。
+            _input.SignalCount = 0;
+            if (_signalController is { SignalCount: > 0 }) {
+                _simTime += dt;
+                _signalController.Update(_simTime);
+            }
+            _signalRenderer?.UpdateView(PlayerPosition, _simTime, dt);
+            LastTickMs = 0f;
+            TickCount++;
+            return;
+        }
 
         // 1) 聚合并下发事故锁存（桥接事件 → 核 IncidentRequest）。
         int incidentCount = FillIncidents();
@@ -744,8 +895,8 @@ public partial class TrafficDirector : Node3D {
         }
 
         // 5) 位姿 → 渲染池 + 壳命令 + 距离回收统计。
-        SyncCars(dt, player);
-        _signalRenderer?.UpdateView(player, _simTime);
+        SyncCars(dt, player, updateRender);
+        _signalRenderer?.UpdateView(player, _simTime, dt);
 
         // 6) 生成。
         TrySpawn(player, dt);
@@ -756,13 +907,26 @@ public partial class TrafficDirector : Node3D {
     /// （实测 z≈315 m 处最近车道已在 4.8 km 外），此时若继续按距离回收会把车流清空。
     /// 离开路网后按最后一次在路网的位置维持车流，并暂停距离回收，等玩家回到路上再恢复。
     /// </summary>
+    /// <summary>
+    /// Nearest-lane query for the current anchor. Vehicles use the default 4 m vertical filter (keeps an
+    /// overpass and the road below apart); a free camera has no road height, so it searches the XZ plane
+    /// without the vertical filter (MapTest/MapDriveTest camera fallback).
+    /// </summary>
+    private int FindNearestLaneForAnchor(in Vec3 position, float maxDistance) {
+        if (_laneGraph is null) {
+            return -1;
+        }
+        float verticalFilter = _playerBody is Camera3D ? 0f : 4f;
+        return _laneGraph.FindNearestLane(position, maxDistance, verticalFilter);
+    }
+
     private void UpdatePlayerRoadAnchor(Vector3 player) {
         if (_laneGraph is null) {
             _playerOnRoadThisTick = true;
             return;
         }
         var playerVec = new Vec3(player.X, player.Y, player.Z);
-        int lane = _laneGraph.FindNearestLane(playerVec, 60f);
+        int lane = FindNearestLaneForAnchor(playerVec, 60f);
         _playerOnRoadThisTick = lane >= 0;
         if (lane >= 0) {
             _lastRoadPlayerPosition = player;
@@ -774,7 +938,7 @@ public partial class TrafficDirector : Node3D {
         // MapDriveTest 的桥面本身不在车道图里，但旁边 ~111 m 处有路，把车流放在那里
         // 玩家仍然看得到；找不到路才真正退化为"维持原锚点"。
         if (!_hasRoadAnchor || (PlayerOffGraphTicks % 15) == 0) {
-            int fallback = _laneGraph.FindNearestLane(playerVec, 2000f);
+            int fallback = FindNearestLaneForAnchor(playerVec, 2000f);
             if (fallback >= 0) {
                 LaneTable lanes = _world!.Lanes;
                 float mid = lanes.LaneLength[fallback] * 0.5f;
@@ -826,27 +990,120 @@ public partial class TrafficDirector : Node3D {
         if (!SpawnPlayerObstacle || _playerBody is not PhysicsBody3D body || !IsInstanceValid(body)) {
             return 0;
         }
+        int count = WriteObstacle(body, 0, kind: 0);
+        // An articulated trailer is its own rigid body: one OBB for the tractor alone leaves the trailer
+        // invisible to the core, so AI drives through (or brakes far too late for) the towed unit.
+        if (count < _obstacles.Length) {
+            count += WriteAttachedTrailerObstacles(body, count);
+        }
+        return count;
+    }
+
+    /// <summary>
+    /// Fills the obstacle entry for one physics body. A vehicle preset with zero (or degenerate) authored
+    /// <see cref="VehiclePreset.BodyColliderExtents"/> falls back to <see cref="PlayerHalfExtents"/> instead
+    /// of emitting a zero-size box (which the projector then cannot intersect).
+    /// </summary>
+    private int WriteObstacle(PhysicsBody3D body, int index, int kind) {
+        if (index < 0 || index >= _obstacles.Length || !IsInstanceValid(body)) {
+            return 0;
+        }
         Vector3 position = body.GlobalPosition;
         Basis basis = body.GlobalBasis;
-        Vector3 forward = -basis.Z;
+        // Vehicle local +Z is forward (AGENTS.md); using -Z pointed the obstacle box backwards, so AI
+        // braked for the bus's tail as if it were its nose.
+        Vector3 forward = basis.Z;
         Vector3 velocity = body is RigidBody3D rigid ? rigid.LinearVelocity : Vector3.Zero;
-        Vector3 center = position + basis.Y * PlayerHalfExtents.Y;
-        Vector3 extents = new(Mathf.Abs(PlayerHalfExtents.X), Mathf.Abs(PlayerHalfExtents.Y),
-            Mathf.Abs(PlayerHalfExtents.Z));
-        _obstacles[0] = ObstacleSnapshot.Create(
+        Vector3 extents;
+        Vector3 offset;
+        if (body is VehicleController vehicle && vehicle.Preset != null) {
+            Vector3 half = vehicle.Preset.BodyColliderExtents;
+            if (Mathf.Abs(half.X) < 1e-3f || Mathf.Abs(half.Y) < 1e-3f || Mathf.Abs(half.Z) < 1e-3f) {
+                extents = new(Mathf.Abs(PlayerHalfExtents.X), Mathf.Abs(PlayerHalfExtents.Y),
+                    Mathf.Abs(PlayerHalfExtents.Z));
+                offset = new Vector3(0f, extents.Y, 0f);
+            } else {
+                // Real body collider (ETS2 14 m coach included), not the scene's fallback numbers.
+                extents = new(Mathf.Abs(half.X), Mathf.Abs(half.Y), Mathf.Abs(half.Z));
+                offset = vehicle.Preset.BodyColliderOffset;
+            }
+        } else {
+            extents = new(Mathf.Abs(PlayerHalfExtents.X), Mathf.Abs(PlayerHalfExtents.Y),
+                Mathf.Abs(PlayerHalfExtents.Z));
+            offset = new Vector3(0f, extents.Y, 0f);
+        }
+        Vector3 center = position + basis * offset;
+        _obstacles[index] = ObstacleSnapshot.Create(
             new Vec3(center.X, center.Y, center.Z),
             new Vec3(forward.X, forward.Y, forward.Z),
             extents.Z, extents.X, extents.Y,
             new Vec3(velocity.X, velocity.Y, velocity.Z));
-        _obstacles[0].Kind = 0;
+        _obstacles[index].Kind = kind;
         return 1;
     }
 
-    private void SyncCars(float dt, Vector3 player) {
+    /// <summary>Adds one obstacle per currently coupled trailer, scanning the tow vehicle's child tree.</summary>
+    private int WriteAttachedTrailerObstacles(Node root, int index) {
+        int count = 0;
+        for (int i = 0; i < root.GetChildCount() && index + count < _obstacles.Length; i++) {
+            Node child = root.GetChild(i);
+            if (child is TrailerHitchModule { CoupledTrailer: { } trailer } && IsInstanceValid(trailer)) {
+                count += WriteObstacle(trailer, index + count, kind: 1);
+                continue;
+            }
+            if (child is VehicleController) {
+                // Another vehicle's own subtree is not part of this tow unit.
+                continue;
+            }
+            count += WriteAttachedTrailerObstacles(child, index + count);
+        }
+        return count;
+    }
+
+    /// <summary>Player body speed (m/s) used to widen the interaction domain while moving fast.</summary>
+    private float PlayerLinearSpeed() {
+        return _playerBody is RigidBody3D { } body && IsInstanceValid(body) ? body.LinearVelocity.Length() : 0f;
+    }
+
+    /// <summary>Live incident wreck positions (shell-owned) for the "player ∪ wrecks" interaction domain.</summary>
+    private void CollectIncidentPositions() {
+        _incidentPositions.Clear();
+        if (_bridge is null) {
+            return;
+        }
+        foreach (KeyValuePair<int, CarState> pair in _cars) {
+            CarState car = pair.Value;
+            if (car.Released || !car.Incident || !car.HasShell) {
+                continue;
+            }
+            if (_bridge.TryGetState(car.Id.Id, out TrafficShellState state)) {
+                _incidentPositions.Add(state.Position);
+            }
+        }
+    }
+
+    private float NearestIncidentDistance(Vector3 point) {
+        float best = float.PositiveInfinity;
+        for (int i = 0; i < _incidentPositions.Count; i++) {
+            float distance = XzDistance(point, _incidentPositions[i]);
+            if (distance < best) {
+                best = distance;
+            }
+        }
+        return best;
+    }
+
+    private void SyncCars(float dt, Vector3 player, bool updateRender = true) {
         ReadOnlySpan<PoseSnapshot> poses = _world!.Poses;
         // 回收参考点：玩家在路网上就是玩家；否则是"锚定到最近路网"的车流中心。
         // 这样玩家开出车道图覆盖范围时车流仍然正常回收/重生（而不是被冻结或清空）。
         Vector3 recycleCenter = SpawnBandCenter(player);
+        // Interaction domain = union of the player and every active wreck, widened by a relative-speed
+        // margin (a fast bus must get a shell on the car it is about to reach, not only at 60 m).
+        float speedMargin = Mathf.Min(40f, PlayerLinearSpeed() * 0.8f);
+        float shellEnterRadius = ShellEnterRadius + speedMargin;
+        float shellExitRadius = ShellExitRadius + speedMargin;
+        CollectIncidentPositions();
         for (int i = 0; i < poses.Length; i++) {
             PoseSnapshot pose = poses[i];
             if (!_cars.TryGetValue(pose.Id, out CarState? car) || car.Released) {
@@ -865,14 +1122,24 @@ public partial class TrafficDirector : Node3D {
                 car.IncidentSeconds += dt;
                 // 事故车：位姿由物理壳决定，Director 不下发普通命令（恢复机动除外）。
                 if (_bridge is not null && _bridge.TryGetState(pose.Id, out TrafficShellState state)) {
+                    // A wreck can slide/tumble far from where it latched: refresh the chunk-retention lease
+                    // every 32 m so the ground under its *current* position stays loaded.
+                    if (car.Lease is not null
+                        && (state.Position - car.LeaseCenter).LengthSquared() > IncidentLeaseRefreshMeters * IncidentLeaseRefreshMeters) {
+                        RefreshIncidentLease(car, state.Position);
+                    }
                     if (!car.RejoinPending) {
                         // 壳盒不含轮子，落地后刚体原点沉到路面下方一个轮腔；把探测到的地面交给渲染池，
                         // 由它把模型连续抬回轮平面（否则轮胎/车体陷进地面）。
-                        bool hasGround = _bridge.TryProbeWreckGround(state.Position, out float groundY);
-                        _renderPool?.ApplyShellTransform(pose.Id,
-                            new Transform3D(QuaternionToBasis(state.Rotation), state.Position), hasGround, groundY);
-                        UpdateIncidentRecovery(car, pose, state, dt);
+                        if (updateRender) {
+                            bool hasGround = _bridge.TryProbeWreckGround(state.Position, out float groundY);
+                            _renderPool?.ApplyShellTransform(pose.Id,
+                                new Transform3D(QuaternionToBasis(state.Rotation), state.Position), hasGround, groundY);
+                        }
                     }
+                    // rejoin 等待期间也要推进状态机：它负责 RejoinPending 超时重试与 45 s 兜底回收
+                    // （旧写法在 pending 时整段跳过，核一旦拒收就永久卡死）。
+                    UpdateIncidentRecovery(car, pose, state, dt);
                 }
                 // rejoin 已被核接受（flags 清掉 CollisionTakeover）→ 事故车回到普通车流。
                 if (car.RejoinPending && (pose.Flags & TrafficPoseFlags.CollisionTakeover) == 0) {
@@ -895,26 +1162,49 @@ public partial class TrafficDirector : Node3D {
                 continue;
             }
 
-            _renderPool?.SyncPose(pose, car.Asset, distance);
+            // Lane-occupant bookkeeping follows the committed front lane, not just the spawn lane: cars
+            // cross seams all the time, and a stale owner entry both blocked valid spawns and let two cars
+            // be spawned onto one lane.
+            if (_world.TryGetFrontLane(pose.Id, out int frontLane) && frontLane != car.Lane) {
+                if (car.Lane >= 0 && LaneOccupants.TryGetValue(car.Lane, out int oldOwner)
+                    && oldOwner == car.Id.Id) {
+                    LaneOccupants.Remove(car.Lane);
+                }
+                car.Lane = frontLane;
+                if (frontLane >= 0 && !LaneOccupants.ContainsKey(frontLane)) {
+                    LaneOccupants[frontLane] = car.Id.Id;
+                }
+            }
+
+            if (updateRender) {
+                _renderPool?.SyncPose(pose, car.Asset, distance);
+            }
 
             // 物理壳：交互域内的车才有壳；未锁存时逐 tick 下发目标位姿。
             if (_bridge is not null && CreatePhysicsShells) {
-                if (!car.HasShell && distance <= ShellEnterRadius
-                    && IsSpacingClearAgainstCars(position, forward, pose.Id)) {
-                    AcquireShell(car, pose);
-                } else if (car.HasShell && distance > ShellExitRadius) {
+                bool acquiredThisTick = false;
+                float interactionDistance = Mathf.Min(distance, NearestIncidentDistance(position));
+                if (!car.HasShell && interactionDistance <= shellEnterRadius
+                    && IsSpacingClearAgainstCars(position, forward, pose.Id,
+                        car.Asset.BodySize.Z, car.Asset.BodySize.X)) {
+                    acquiredThisTick = AcquireShell(car, pose);
+                } else if (car.HasShell && interactionDistance > shellExitRadius) {
                     ReleaseShell(car);
                 }
-                if (car.HasShell) {
-                    var target = new TrafficPoseSnapshot(position, RotationFrom(forward, up).GetRotationQuaternion(),
-                        forward * pose.Speed,
-                        Vector3.Zero);
-                    // 运动学壳互不重叠：与其它车的目标位姿太近就跳过本 tick 下发，
-                    // 否则 Jolt 会把"自己开上来的车"当成接触 → 误锁存。
-                    if (!IsSpacingClearAgainstCars(position, forward, pose.Id)) {
-                        OverlapCommandSkips++;
-                    } else if (_bridge.TryApplyPoseCommand(pose.Id, car.ShellGeneration, target)) {
+                // 本 tick 刚建壳时不要再用车道位姿覆盖它：AcquireShell 已按地面解算把壳落位，
+                // 同 tick 的 TryApplyPoseCommand 会把贴地结果覆盖回车道原点（沉地/悬空抖一下）。
+                // 已持壳的车**绝不**因为间距检查而跳发命令：那会让壳停在旧位姿，形成一堵隐形墙。
+                if (car.HasShell && !acquiredThisTick) {
+                    Quaternion targetRotation = RotationFrom(forward, up).GetRotationQuaternion();
+                    Vector3 angularVelocity = car.HasPrevTargetRotation
+                        ? ShortestAngularVelocity(car.PrevTargetRotation, targetRotation, dt)
+                        : Vector3.Zero;
+                    var target = new TrafficPoseSnapshot(position, targetRotation,
+                        forward * pose.Speed, angularVelocity, dt);
+                    if (_bridge.TryApplyPoseCommand(pose.Id, car.ShellGeneration, target)) {
                         CommandsAccepted++;
+                        car.PrevTargetRotation = targetRotation;
+                        car.HasPrevTargetRotation = true;
                     } else if (_bridge.IsPhysicsOwned(pose.Id)) {
                         car.Incident = true;
                         // 壳已被物理接管但 ShellLatched 事件还没派发到（或只是命令被拒）：
@@ -931,7 +1221,13 @@ public partial class TrafficDirector : Node3D {
                 continue;
             }
             if (pose.Speed < 0.2f) {
-                car.StuckSeconds += dt;
+                // Waiting at a red signal is not a traffic jam: never count it toward the stuck recycle
+                // (a 20 s red would otherwise recycle a queue that is behaving perfectly).
+                if ((pose.Flags & TrafficPoseFlags.WaitingAtSignal) != 0) {
+                    car.StuckSeconds = 0f;
+                } else {
+                    car.StuckSeconds += dt;
+                }
                 if (car.StuckSeconds > StuckDespawnSeconds && recycleDistance > ShellExitRadius) {
                     StuckRecycles++;
                     RequestRecycle(pose.Id, chunkUnload: false);
@@ -958,21 +1254,52 @@ public partial class TrafficDirector : Node3D {
             return;
         }
         if (car.RejoinPending) {
+            // RejoinPending 防卡死：核侧对非法/重叠/路口内的请求会直接拒收（状态留在 Incident），
+            // 旧实现只在 flags 被清时退出 pending，被拒就永远等下去。超过 2 tick 视为被拒并重试。
+            car.RejoinPendingTicks++;
+            if (car.RejoinPendingTicks > 2) {
+                int waitedTicks = car.RejoinPendingTicks;
+                car.RejoinPending = false;
+                car.RejoinPendingTicks = 0;
+                car.RecoverAttempts++;
+                RecoveryPlanFailures++;
+                // The manoeuvre exited physics takeover; if the rejoin was rejected the shell is still
+                // kinematic with zero gravity and the last 2 m/s command. Re-enter the default integrator
+                // or it hangs in place forever (the same zero-gravity statue as a failed abort).
+                if (_bridge is not null && !_bridge.IsPhysicsOwned(pose.Id)
+                    && _bridge.TryReenterPhysicsOwned(pose.Id, car.ShellGeneration)) {
+                    GD.Print($"TrafficDirector: rejoin retry re-entered physics takeover id={pose.Id} " +
+                             $"(velocities zeroed, gravity restored)");
+                }
+                GD.Print($"TrafficDirector: rejoin not accepted id={pose.Id} after " +
+                         $"{waitedTicks} ticks -> retry (attempts={car.RecoverAttempts})");
+            }
             return;   // 等核在下一 tick 接受 rejoin
         }
 
-        if (car.Recovery is not null) {
-            ExecuteRecovery(car, pose, dt);
+        // 兜底回收必须先于所有"条件不满足就 return"的门槛：翻车（up.Y < 0.85）以前在下面提前返回，
+        // 永远到不了 attempts>=3 的分支，45 s 兜底对它完全失效（永久残骸）。
+        bool rolledOver = (state.Rotation * Vector3.Up).Y < 0.85f;
+        bool attemptsExhausted = car.RecoverAttempts >= RecoverMaxAttempts;
+        float giveUpAfter = MathF.Max(0f, RecoverGiveUpDespawnSeconds);
+        if (car.IncidentSeconds >= giveUpAfter
+            && (attemptsExhausted || rolledOver || car.IncidentSeconds >= giveUpAfter * 1.5f)) {
+            RecoveryGiveUpRecycles++;
+            GD.Print($"TrafficDirector: recovery gave up id={pose.Id} attempts={car.RecoverAttempts} " +
+                     $"incident={car.IncidentSeconds:F0}s rolledOver={rolledOver} " +
+                     $"(limit={giveUpAfter:F0}s) -> recycle wreck");
+            RequestRecycle(pose.Id, chunkUnload: false);
             return;
         }
 
-        if (car.RecoverAttempts >= RecoverMaxAttempts) {
-            if (car.IncidentSeconds >= RecoverGiveUpDespawnSeconds) {
-                RecoveryGiveUpRecycles++;
-                GD.Print($"TrafficDirector: recovery gave up id={pose.Id} attempts={car.RecoverAttempts} " +
-                         $"incident={car.IncidentSeconds:F0}s -> recycle wreck");
-                RequestRecycle(pose.Id, chunkUnload: false);
-            }
+        if (car.Recovery is not null && rolledOver) {
+            // A plan may have been created on the tick before the rollover reached the shell's live basis.
+            // Rolled wrecks are never auto-righted: abort and let the give-up timeout recycle it.
+            AbortRecovery(car, pose.Id, "wreck rolled over before manoeuvre");
+            return;
+        }
+        if (car.Recovery is not null) {
+            ExecuteRecovery(car, pose, dt);
             return;
         }
 
@@ -988,13 +1315,17 @@ public partial class TrafficDirector : Node3D {
         if (state.LastOwnedBlockedFrame >= 0 && physicsFrame - state.LastOwnedBlockedFrame < clearFrames) {
             return;   // 最近还被别的车/建筑顶着，先等
         }
-        if ((state.Rotation * Vector3.Up).Y < 0.85f) {
-            return;   // 翻车/侧躺不自动恢复
+        if (rolledOver) {
+            return;   // 翻车不自动扶正：等上面的兜底回收
+        }
+        if (_recoveryPlansThisTick >= 1) {
+            return;   // 单帧最多规划 1 辆
         }
         TryBeginRecovery(car, pose, state);
     }
 
     private void TryBeginRecovery(CarState car, in PoseSnapshot pose, in TrafficShellState state) {
+        _recoveryPlansThisTick++;
         int lane = car.IncidentLane >= 0 ? car.IncidentLane : pose.LaneId;
         if (lane < 0 || lane >= _world!.Lanes.LaneCount) {
             FailRecoveryAttempt(car, pose.Id, $"no usable incident lane (lane={lane})");
@@ -1039,8 +1370,13 @@ public partial class TrafficDirector : Node3D {
         }
 
         float wheelbase = Mathf.Max(2f, car.Asset.BodySize.Z * 0.55f);
+        // 障碍感知：把规划出的每个弧段中点/终点交给物理形状查询（复用 IsRecoveryPoseClear 的判据：
+        // 建筑/车辆/其它交通壳算阻挡，路面与 terrain_* 地面不算）。按 (x,z,heading) 粗量化缓存，
+        // 避免同一网格被不同父节点重复查询；真正执行时仍逐 tick 用完整位姿复核。
+        Func<float, float, float, bool>? isPoseBlocked = BuildRecoveryObstacleCheck(
+            car, pose.Id, startPosition, new Vector3(goalPosition.x, goalPosition.y, goalPosition.z));
         if (!TrafficRecoveryPlanner.TryPlan(startPose, goalPose, wheelbase,
-                TrafficRecoveryPlanner.DefaultMaxSteerRadians, out RecoveryTrajectory trajectory)) {
+                TrafficRecoveryPlanner.DefaultMaxSteerRadians, null, isPoseBlocked, out RecoveryTrajectory trajectory)) {
             FailRecoveryAttempt(car, pose.Id, "planner found no manoeuvre");
             return;
         }
@@ -1062,6 +1398,44 @@ public partial class TrafficDirector : Node3D {
         GD.Print($"TrafficDirector: recovery planned id={pose.Id} {car.Asset.VehicleName} lane={lane} " +
                  $"lateral={lateral:F1} m distance={trajectory.TotalDistance:F1} m " +
                  $"segments={trajectory.Count} attempts={car.RecoverAttempts}");
+    }
+
+    /// <summary>
+    /// 规划阶段的障碍回调：每个候选位姿用 <see cref="TrafficPhysicsBridge.IsRecoveryPoseClear"/> 判一次。
+    /// 高程按候选点到目标的水平进度在起/终 Y 之间插值（与轨迹自身的高程插值一致），避免在 76 m 高架
+    /// 上把形状查询放到 y=0 的地面层。返回 null 表示没有桥接（纯核心测试用）。
+    /// </summary>
+    private Func<float, float, float, bool>? BuildRecoveryObstacleCheck(CarState car, int shellId,
+                                                                       Vector3 start, Vector3 goal) {
+        if (_bridge is null) {
+            return null;
+        }
+        float spanX = goal.X - start.X;
+        float spanZ = goal.Z - start.Z;
+        float spanSq = spanX * spanX + spanZ * spanZ;
+        float startY = start.Y;
+        float goalY = goal.Y;
+        var cache = new Dictionary<long, bool>(256);
+        return (x, z, heading) => {
+            int cellX = Mathf.RoundToInt(x * 2f);
+            int cellZ = Mathf.RoundToInt(z * 2f);
+            int bin = Mathf.Clamp(Mathf.RoundToInt(heading / Mathf.Tau * 16f), -16, 16);
+            long key = ((long)(cellX & 0x3FFFF) << 40) | ((long)(cellZ & 0x3FFFF) << 12) | (long)(bin + 32);
+            if (cache.TryGetValue(key, out bool cached)) {
+                return cached;
+            }
+            float t = 0f;
+            if (spanSq > 1e-4f) {
+                t = Mathf.Clamp(((x - start.X) * spanX + (z - start.Z) * spanZ) / spanSq, 0f, 1f);
+            }
+            float y = startY + (goalY - startY) * t;
+            Vector3 forward = new(Mathf.Sin(heading), 0f, Mathf.Cos(heading));
+            var snapshot = new TrafficPoseSnapshot(new Vector3(x, y, z),
+                RotationFrom(forward, Vector3.Up).GetRotationQuaternion(), Vector3.Zero, Vector3.Zero);
+            bool blocked = !_bridge.IsRecoveryPoseClear(car.Asset, snapshot, shellId, out _);
+            cache[key] = blocked;
+            return blocked;
+        };
     }
 
     private void ExecuteRecovery(CarState car, in PoseSnapshot pose, float dt) {
@@ -1113,13 +1487,18 @@ public partial class TrafficDirector : Node3D {
             new Transform3D(RotationFrom(forward, Vector3.Up), position), true, position.Y);
     }
 
-    /// <summary>机动执行时采样点的地面高度（路平面）；探测失败退回计划平面高度。</summary>
+    /// <summary>
+    /// 机动执行时采样点的地面高度（路平面）；探测失败退回计划平面高度（已含插值高程，不再写死 0）。
+    /// </summary>
     private float stateGroundY(in Vec3 sample, float fallback) {
         if (_bridge is null) {
             return fallback;
         }
-        var probe = new Vector3(sample.x, fallback + 1f, sample.z);
-        return _bridge.TryProbeWreckGround(probe, out float groundY) ? groundY : fallback;
+        // Probe from the planned plane itself: the explicit extents below already lift the ray by 1.5 m
+        // and sweep 3.5 m down. Passing `fallback + 1.5f` here lifted it twice (3.0 m above the road, so
+        // a low bridge or a sloped lane could miss the ground and fall back to the plan height).
+        var probe = new Vector3(sample.x, fallback, sample.z);
+        return _bridge.TryProbeWreckGround(probe, 1.5f, 3.5f, out float groundY) ? groundY : fallback;
     }
 
     private void CompleteRecovery(CarState car, in PoseSnapshot pose) {
@@ -1131,7 +1510,16 @@ public partial class TrafficDirector : Node3D {
         }
         trajectory.SampleAt(trajectory.TotalDistance, out Vec3 endPosition, out _, out _);
         LaneTable lanes = _world!.Lanes;
+        // 用贴地后的真实终点做投影：采样 Y 只是起点/目标之间的插值，实际路面可能有坡度。
         Vec3 endVec = endPosition;
+        if (_bridge is not null) {
+            // Same as stateGroundY: pass the planned plane and let the explicit up/down extents do the
+            // lifting once (the old `endPosition.y + 1.5f` plus `upMeters: 1.5f` probed 3.0 m above).
+            var probe = new Vector3(endPosition.x, endPosition.y, endPosition.z);
+            if (_bridge.TryProbeWreckGround(probe, 1.5f, 3.5f, out float groundY)) {
+                endVec = new Vec3(endPosition.x, groundY, endPosition.z);
+            }
+        }
         if (!lanes.TryProject(lane, endVec, out float s, out _, out _)) {
             AbortRecovery(car, pose.Id, "end pose does not project onto lane");
             return;
@@ -1140,16 +1528,22 @@ public partial class TrafficDirector : Node3D {
         if (_bridge!.IsPhysicsOwned(pose.Id)) {
             _bridge.TryExitPhysicsOwned(pose.Id, car.ShellGeneration);
         }
-        if (_rejoinCount < _rejoins.Length) {
-            _rejoins[_rejoinCount++] = new RejoinRequest {
-                Id = car.Id,
-                LaneId = lane,
-                S = s,
-                Speed = 0f,
-            };
+        if (_rejoinCount >= _rejoins.Length) {
+            // 请求缓冲已满：不清轨迹、不设 RejoinPending，保持机动完成态，下个 tick 再重发。
+            // （旧实现会静默丢弃请求并进入 pending，永远等不到核接受。）
+            GD.Print($"TrafficDirector: rejoin buffer full id={pose.Id}; retrying next tick " +
+                     $"(capacity={_rejoins.Length})");
+            return;
         }
+        _rejoins[_rejoinCount++] = new RejoinRequest {
+            Id = car.Id,
+            LaneId = lane,
+            S = s,
+            Speed = 0f,
+        };
         _renderPool?.ResumeLaneControl(pose.Id, RecoverBlendSeconds);
         car.RejoinPending = true;
+        car.RejoinPendingTicks = 0;
         car.RecoveryLane = lane;
         car.RecoveryS = s;
         car.Recovery = null;
@@ -1160,12 +1554,20 @@ public partial class TrafficDirector : Node3D {
 
     private void AbortRecovery(CarState car, int id, string reason) {
         RecoveryBlockedAborts++;
+        car.RecoverAttempts++;
         GD.Print($"TrafficDirector: recovery aborted id={id} attempt={car.RecoverAttempts} reason={reason}");
         car.Recovery = null;
         car.RecoveryDistance = 0f;
         car.RecoverySpeed = 0f;
         car.RecoveryBlockedSeconds = 0f;
-        // 壳仍是物理接管状态：保持残骸，等下一次尝试或最终回收。
+        // 关键止损：机动前已 TryExitPhysicsOwned（壳回到零重力运动学），中止后若不切回重力接管，
+        // 壳会停在原地以最后一条 2 m/s 机动指令的速度"悬浮"，既不停也不掉 —— 永久死锁。
+        if (_bridge is not null && !_bridge.IsPhysicsOwned(id)) {
+            if (_bridge.TryReenterPhysicsOwned(id, car.ShellGeneration)) {
+                GD.Print($"TrafficDirector: recovery abort re-entered physics takeover id={id} " +
+                         $"(velocities zeroed, gravity restored)");
+            }
+        }
     }
 
     private void FailRecoveryAttempt(CarState car, int id, string reason) {
@@ -1186,10 +1588,11 @@ public partial class TrafficDirector : Node3D {
     /// <summary>
     /// 建壳三步（p0-collision task-13 API）：位姿解算（多点地面探测）→ 碰撞体不重叠检查 → 建壳。
     /// 失败只记计数并跳过本 tick（下一 tick 车已驶离，位姿会变），绝不带着穿透/悬空建壳。
+    /// 返回 true 表示本 tick 建壳成功（调用方据此跳过同 tick 的车道位姿覆盖）。
     /// </summary>
-    private void AcquireShell(CarState car, in PoseSnapshot pose) {
+    private bool AcquireShell(CarState car, in PoseSnapshot pose) {
         if (_bridge is null) {
-            return;
+            return false;
         }
         TrafficModelInfo asset = car.Asset;
         Vector3 position = new(pose.Position.x, pose.Position.y, pose.Position.z);
@@ -1219,13 +1622,17 @@ public partial class TrafficDirector : Node3D {
                 GD.Print($"TrafficDirector: shell spawn pose not clear id={pose.Id} {asset.VehicleName} " +
                          $"reason={clearReason} rejects={ShellUnclearRejects}");
             }
-            return;
+            return false;
         }
         car.ShellGeneration++;
         if (_bridge.SpawnShell(pose.Id, car.ShellGeneration, asset, resolved) is not null) {
             car.HasShell = true;
+            car.PrevTargetRotation = resolved.Rotation;
+            car.HasPrevTargetRotation = true;
             ShellSpawnTotal++;
+            return true;
         }
+        return false;
     }
 
     private void ReleaseShell(CarState car) {
@@ -1295,24 +1702,30 @@ public partial class TrafficDirector : Node3D {
     }
 
     /// <summary>
-    /// OBB 间距检查：候选点与任意已有车的纵向间距 &lt;6.5 m 且横向间距 &lt;2.4 m 视为冲突。
-    /// 真实图高密度下如果出生点贴到邻车，Jolt 第一帧就会把两个运动学壳判成接触 → 误锁存。
+    /// Dynamic OBB spacing check: two bodies clash when their centre distance projected on the candidate's
+    /// forward is below <c>(lenA + lenB)/2 + 0.35 m</c> and the lateral distance is below
+    /// <c>(widA + widB)/2 + 0.15 m</c>. The old fixed 6.5 m / 2.4 m pair was too short for 9 m vans and too
+    /// conservative for 4 m sedans.
     /// </summary>
-    private bool IsSpawnSpacingClear(Vector3 point, int lane, Vec3 laneFrameForward) {
+    private bool IsSpawnSpacingClear(Vector3 point, int lane, Vec3 laneFrameForward, float lengthA, float widthA,
+        float longitudinalPadding = SpawnLongitudinalPadding) {
         Vector3 forward = new(laneFrameForward.x, laneFrameForward.y, laneFrameForward.z);
         if (forward.LengthSquared() < 1e-6f) {
             return true;
         }
         forward = forward.Normalized();
-        return IsSpacingClearAgainstCars(point, forward, -1);
+        return IsSpacingClearAgainstCars(point, forward, -1, lengthA, widthA, longitudinalPadding);
     }
 
-    /// <summary>给定中心点与朝向，检查与"已有车"（可排除指定 serial）的 OBB 间距是否满足最小值。</summary>
-    private bool IsSpacingClearAgainstCars(Vector3 point, Vector3 forward, int excludeSerial) {
+    /// <summary>Given a body centre/heading, check dynamic OBB spacing against every live car except <paramref name="excludeSerial"/>.</summary>
+    private bool IsSpacingClearAgainstCars(Vector3 point, Vector3 forward, int excludeSerial,
+        float lengthA, float widthA, float longitudinalPadding = SpawnLongitudinalPadding) {
         TrafficWorld world = _world;
         if (world is null) {
             return true;
         }
+        lengthA = Mathf.Max(1f, lengthA);
+        widthA = Mathf.Max(0.5f, widthA);
         foreach (KeyValuePair<int, CarState> pair in _cars) {
             if (pair.Key == excludeSerial || pair.Value.Released) {
                 continue;
@@ -1320,11 +1733,15 @@ public partial class TrafficDirector : Node3D {
             if (!world.TryGetPose(pair.Value.Id, out PoseSnapshot pose)) {
                 continue;
             }
+            float lengthB = Mathf.Max(1f, pair.Value.Asset.BodySize.Z);
+            float widthB = Mathf.Max(0.5f, pair.Value.Asset.BodySize.X);
+            float minLong = (lengthA + lengthB) * 0.5f + longitudinalPadding;
+            float minLat = (widthA + widthB) * 0.5f + SpawnLateralPadding;
             var other = new Vector3(pose.Position.x, pose.Position.y, pose.Position.z);
             Vector3 delta = other - point;
             float along = delta.Dot(forward);
             float lateral = (delta - forward * along).Length();
-            if (Mathf.Abs(along) < MinSpawnLongitudinalGap && lateral < MinSpawnLateralGap) {
+            if (Mathf.Abs(along) < minLong && lateral < minLat) {
                 return false;
             }
         }
@@ -1342,10 +1759,41 @@ public partial class TrafficDirector : Node3D {
             new Vector3(half * 2f, half * 2f, half * 2f));
         try {
             car.Lease = _chunks.AcquirePhysicsRegion($"traffic:incident:{car.Id.Id}", bounds);
+            car.LeaseCenter = position;
             IncidentLeasesAcquired++;
         } catch (Exception e) {
             GD.PushWarning($"TrafficDirector: incident lease for #{car.Id.Id} failed: {e.Message}");
         }
+    }
+
+    /// <summary>Release + re-acquire the wreck's chunk-retention lease around its current position.</summary>
+    private void RefreshIncidentLease(CarState car, Vector3 position) {
+        ReleaseIncidentLease(car);
+        AcquireIncidentLease(car, position);
+    }
+
+    /// <summary>
+    /// World-space centre of the physics shell box of a live car. Used by the integration test to prove the
+    /// PMC collision box and the rendered body AABB describe the same car (the old Y-π mirror put them
+    /// 180° apart while every other assertion still passed).
+    /// </summary>
+    public bool TryGetCarShellBoxCenter(int serialId, out Vector3 center) {
+        center = default;
+        if (_bridge is null || !_cars.TryGetValue(serialId, out CarState? car)) {
+            return false;
+        }
+        TrafficPhysicsShell? shell = _bridge.GetShellBody(serialId);
+        if (shell is null || !IsInstanceValid(shell)) {
+            return false;
+        }
+        center = shell.GlobalTransform * car.Asset.CollisionShellCenter;
+        return true;
+    }
+
+    /// <summary>World-space centre of the rendered body AABB (model-space AABB through the visual root).</summary>
+    public bool TryGetCarVisualBodyCenter(int serialId, out Vector3 center) {
+        center = default;
+        return _renderPool is not null && _renderPool.TryGetVisualBodyCenter(serialId, out center);
     }
 
     private void ReleaseIncidentLease(CarState car) {
@@ -1373,10 +1821,14 @@ public partial class TrafficDirector : Node3D {
             _bandMax = Mathf.Max(_bandMax, OffGraphSpawnBandRadius);
         }
         while (budget-- > 0 && live < MaxVehicles) {
-            if (!TryPickSpawnPose(player, out int lane, out float s, out Vector3 point)) {
+            TrafficModelInfo asset = PickAsset();
+            float length = Mathf.Max(2.5f, asset.BodySize.Z);
+            float width = Mathf.Max(1.2f, asset.BodySize.X);
+            float height = Mathf.Max(0.9f, asset.BodySize.Y);
+            if (!TryPickSpawnPose(player, length, width, out int lane, out float s, out Vector3 point)) {
                 SpawnPickFails++;
                 if (SpawnPickFails % 240 == 1 && _laneGraph is not null) {
-                    int nearest = _laneGraph.FindNearestLane(new Vec3(player.X, player.Y, player.Z), 4000f);
+                    int nearest = FindNearestLaneForAnchor(new Vec3(player.X, player.Y, player.Z), 4000f);
                     GD.Print($"TrafficDirector: spawn pick stuck player=({player.X:F1},{player.Y:F1}," +
                              $"{player.Z:F1}) nearestLaneId={nearest} live={live} max={MaxVehicles}");
                 }
@@ -1394,14 +1846,13 @@ public partial class TrafficDirector : Node3D {
                     continue;
                 }
             }
-            TrafficModelInfo asset = _assets[_random.Next(_assets.Count)];
             float speedLimit = _world.Lanes.LaneSpeedLimit[lane];
             float speed = Mathf.Min(Mathf.Max(2f, asset.Speed), speedLimit) * 0.9f;
-            float length = Mathf.Max(2.5f, asset.BodySize.Z);
-            float width = Mathf.Max(1.2f, asset.BodySize.X);
-            float height = Mathf.Max(0.9f, asset.BodySize.Y);
-            // OBB 间距：与已有车的纵向 <6.5 m 且横向 <2.4 m 视为冲突，换点重试（否则出生即判事故）。
-            if (!IsSpawnSpacingClear(point, lane, _world.Lanes.TryGetFrame(lane, s, out Vec3 spawnFrame, out _) ? spawnFrame : default)) {
+            // OBB 间距：与已有车按动态车长/车宽判冲突（见 IsSpacingClearAgainstCars）。
+            // TryGetFrame 的第 4 个参数是前向向量；这里曾误把第 3 个参数（位置）当方向传给间距检查。
+            Vec3 spawnForward = default;
+            _world.Lanes.TryGetFrame(lane, s, out _, out spawnForward);
+            if (!IsSpawnSpacingClear(point, lane, spawnForward, length, width, SpawnCoreGapPadding)) {
                 SpawnRejectsSpacing++;
                 continue;
             }
@@ -1443,12 +1894,13 @@ public partial class TrafficDirector : Node3D {
     /// 玩家始终在一条可行驶路上，因此这条链一定存在，生成点也一定落在玩家要开的路上；
     /// 相比"环带随机探点 + 最近车道 35 m"的写法，在桥梁/高架/稀疏路网不会因四周无路而完全饿死。
     /// </summary>
-    private bool TryPickLaneAheadOfPlayer(Vector3 player, float min, float max, out int lane, out float s, out Vector3 point) {
+    private bool TryPickLaneAheadOfPlayer(Vector3 player, float min, float max, float lengthA, float widthA,
+        out int lane, out float s, out Vector3 point) {
         lane = -1;
         s = 0f;
         point = default;
         var playerVec = new Vec3(player.X, player.Y, player.Z);
-        int current = _laneGraph is null ? -1 : _laneGraph.FindNearestLane(playerVec, 60f);
+        int current = _laneGraph is null ? -1 : FindNearestLaneForAnchor(playerVec, 60f);
         if (current < 0) {
             SpawnPickNoLane++;
             return false;
@@ -1458,7 +1910,7 @@ public partial class TrafficDirector : Node3D {
         for (int depth = 0; depth < 8 && current >= 0; depth++) {
             if (IsSpawnLane(current)
                 && TryPickLanePointInBand(current, player, targetRadius, out float candidateS, out Vector3 candidatePoint)
-                && TryAcceptSpawnCandidate(current, candidateS, candidatePoint)) {
+                && TryAcceptSpawnCandidate(current, candidateS, candidatePoint, lengthA, widthA)) {
                 lane = current;
                 s = candidateS;
                 point = candidatePoint;
@@ -1478,16 +1930,17 @@ public partial class TrafficDirector : Node3D {
     /// 放在拾取循环内部，被拒后才继续找下一个候选（否则同一 lane/同一点会被反复拾取，
     /// 生成预算全花在"被占"上，车流永远铺不满）。
     /// </summary>
-    private bool TryAcceptSpawnCandidate(int lane, float s, Vector3 point) {
+    private bool TryAcceptSpawnCandidate(int lane, float s, Vector3 point, float lengthA, float widthA) {
         if (LaneOccupants.ContainsKey(lane)) {
             SpawnRejectsLaneOccupied++;
             return false;
         }
         Vec3 forward = default;
-        if (_world!.Lanes.TryGetFrame(lane, s, out Vec3 frame, out _)) {
-            forward = frame;
+        // 第 4 个参数才是前向向量（第 3 个是帧位置）；旧写法把位置当方向算 OBB 间距。
+        if (_world!.Lanes.TryGetFrame(lane, s, out _, out Vec3 laneForward)) {
+            forward = laneForward;
         }
-        if (!IsSpawnSpacingClear(point, lane, forward)) {
+        if (!IsSpawnSpacingClear(point, lane, forward, lengthA, widthA, SpawnCoreGapPadding)) {
             SpawnRejectsSpacing++;
             return false;
         }
@@ -1515,7 +1968,8 @@ public partial class TrafficDirector : Node3D {
         return count;
     }
 
-    private bool TryPickSpawnPose(Vector3 player, out int lane, out float s, out Vector3 point) {
+    private bool TryPickSpawnPose(Vector3 player, float lengthA, float widthA, out int lane, out float s,
+        out Vector3 point) {
         lane = -1;
         s = 0f;
         point = default;
@@ -1525,7 +1979,7 @@ public partial class TrafficDirector : Node3D {
         Vector3 center = SpawnBandCenter(player);
         // 真实地图首选：沿玩家所在车道的后继链取点。环带探点在桥/高架/稀疏路网会大面积失败
         // （玩家四周 120–280 m 内只有脚下这一条路），回收后车流补不回来。
-        if (_laneGraph is not null && TryPickLaneAheadOfPlayer(center, min, max, out lane, out s, out point)) {
+        if (_laneGraph is not null && TryPickLaneAheadOfPlayer(center, min, max, lengthA, widthA, out lane, out s, out point)) {
             return true;
         }
         for (int attempt = 0; attempt < 24; attempt++) {
@@ -1538,7 +1992,7 @@ public partial class TrafficDirector : Node3D {
                 float radius = min + (float)_random.NextDouble() * (max - min);
                 var probe = new Vec3(center.X + Mathf.Cos(angle) * radius, center.Y,
                     center.Z + Mathf.Sin(angle) * radius);
-                candidate = _laneGraph.FindNearestLane(probe, 35f);
+                candidate = FindNearestLaneForAnchor(probe, 35f);
                 if (candidate < 0) {
                     SpawnPickNoLane++;
                     continue;
@@ -1551,7 +2005,7 @@ public partial class TrafficDirector : Node3D {
                     SpawnPickBandFails++;
                     continue;
                 }
-                if (!TryAcceptSpawnCandidate(candidate, s, point)) {
+                if (!TryAcceptSpawnCandidate(candidate, s, point, lengthA, widthA)) {
                     continue;
                 }
                 lane = candidate;
@@ -1571,7 +2025,7 @@ public partial class TrafficDirector : Node3D {
             if (distance < min || distance > max) {
                 continue;
             }
-            if (!TryAcceptSpawnCandidate(candidate, centre, world)) {
+            if (!TryAcceptSpawnCandidate(candidate, centre, world, lengthA, widthA)) {
                 continue;
             }
             lane = candidate;
@@ -1588,7 +2042,7 @@ public partial class TrafficDirector : Node3D {
                 if (!TryPickLanePointInBand(candidate, center, (min + max) * 0.5f, out s, out point)) {
                     continue;
                 }
-                if (!TryAcceptSpawnCandidate(candidate, s, point)) {
+                if (!TryAcceptSpawnCandidate(candidate, s, point, lengthA, widthA)) {
                     continue;
                 }
                 lane = candidate;
@@ -1663,6 +2117,35 @@ public partial class TrafficDirector : Node3D {
 
     private static Basis RotationFrom(Vector3 forward, Vector3 up) => BasisFrom(forward, up);
 
+    /// <summary>
+    /// Shortest-arc angular velocity (world, rad/s) that rotates <paramref name="from"/> to
+    /// <paramref name="to"/> over <paramref name="dt"/>. The shell writes this into Jolt so a 30 Hz
+    /// target still carries a physically consistent angular velocity at 60/120 Hz.
+    /// </summary>
+    private static Vector3 ShortestAngularVelocity(Quaternion from, Quaternion to, float dt) {
+        if (!(dt > 1e-6f)) {
+            return Vector3.Zero;
+        }
+        if (from.Dot(to) < 0f) {
+            to = new Quaternion(-to.X, -to.Y, -to.Z, -to.W);
+        }
+        // World-space delta: Godot/quaternion multiplication applies the right operand first, so
+        // `from.Inverse() * to` described the rotation in the body frame and wrote a body-axis angular
+        // velocity into Jolt (which expects world axes). `to * from.Inverse()` is the world increment.
+        Quaternion delta = to * from.Inverse();
+        float w = Mathf.Clamp(delta.W, -1f, 1f);
+        float angle = 2f * Mathf.Acos(w);
+        float sinHalf = Mathf.Sqrt(Mathf.Max(0f, 1f - w * w));
+        if (angle < 1e-5f || sinHalf < 1e-5f) {
+            return Vector3.Zero;
+        }
+        var axis = new Vector3(delta.X / sinHalf, delta.Y / sinHalf, delta.Z / sinHalf);
+        if (!axis.IsFinite()) {
+            return Vector3.Zero;
+        }
+        return axis * (angle / dt);
+    }
+
     /// <summary>四元数→基（Godot C# 没有 <c>Basis(Quaternion)</c> 构造，这里显式转）。</summary>
     public static Basis QuaternionToBasis(Quaternion q) {
         q = q.Normalized();
@@ -1725,6 +2208,23 @@ public partial class TrafficDirector : Node3D {
         }
     }
 
+    /// <summary>
+    /// Debug/self-test isolation: recycle every live car except <paramref name="keepSerialId"/>. Used to
+    /// make a staged recovery scenario deterministic (a shove must not knock an innocent neighbour into a
+    /// second incident that then blocks the target's manoeuvre).
+    /// </summary>
+    public void DespawnVehiclesExcept(int keepSerialId) {
+        _carScratch.Clear();
+        foreach (KeyValuePair<int, CarState> pair in _cars) {
+            if (pair.Key != keepSerialId) {
+                _carScratch.Add(pair.Key);
+            }
+        }
+        for (int i = 0; i < _carScratch.Count; i++) {
+            RequestRecycle(_carScratch[i], chunkUnload: false);
+        }
+    }
+
     /// <summary>完全关闭：解绑事件、释放所有壳/渲染节点、置空核引用。</summary>
     public void Shutdown() {
         if (_shutdown) {
@@ -1740,6 +2240,11 @@ public partial class TrafficDirector : Node3D {
             _bridge.DespawnAll();
         }
         _renderPool?.Clear();
+        // Incident wrecks may still hold a physics-region lease. Release every one before dropping the car
+        // table, otherwise Shutdown leaks the lease (the chunk stays pinned for the rest of the session).
+        foreach (KeyValuePair<int, CarState> pair in _cars) {
+            ReleaseIncidentLease(pair.Value);
+        }
         _cars.Clear();
         _despawnQueue.Clear();
         _pendingIncidents.Clear();

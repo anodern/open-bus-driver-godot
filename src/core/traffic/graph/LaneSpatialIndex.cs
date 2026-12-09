@@ -14,6 +14,7 @@ public sealed class LaneSpatialIndex {
 
     readonly Dictionary<long, int[]> _cells;
     readonly int[] _visited;
+    readonly object _gate = new();
     int _stamp;
 
     LaneSpatialIndex(Dictionary<long, int[]> cells, int laneCount) {
@@ -91,39 +92,48 @@ public sealed class LaneSpatialIndex {
     /// provides the buffer. Results are deduplicated and deterministic (cell order, then lane id).
     /// </summary>
     public int Query(Vec3 position, float radius, Span<int> results) {
-        float r = radius > 0f ? radius : 0f;
-        int cx0 = CellOf(position.x - r);
-        int cx1 = CellOf(position.x + r);
-        int cz0 = CellOf(position.z - r);
-        int cz1 = CellOf(position.z + r);
-        int count = 0;
-        int stamp = ++_stamp;
-        for (int cx = cx0; cx <= cx1; cx++) {
-            for (int cz = cz0; cz <= cz1; cz++) {
-                if (!_cells.TryGetValue(Key(cx, cz), out var ids)) {
-                    continue;
-                }
-
-                for (int i = 0; i < ids.Length; i++) {
-                    int id = ids[i];
-                    if (_visited[id] == stamp) {
+        lock (_gate) {
+            float r = radius > 0f ? radius : 0f;
+            int cx0 = CellOf(position.x - r);
+            int cx1 = CellOf(position.x + r);
+            int cz0 = CellOf(position.z - r);
+            int cz1 = CellOf(position.z + r);
+            int count = 0;
+            // Stamp before the increment so reaching int.MaxValue clears the table and restarts from 1.
+            // The old post-increment guard wrapped to int.MinValue, after which `== int.MaxValue` never
+            // matched again and stale positive stamps could collide with the reused array.
+            if (_stamp == int.MaxValue) {
+                Array.Clear(_visited);
+                _stamp = 0;
+            }
+            int stamp = ++_stamp;
+            for (int cx = cx0; cx <= cx1; cx++) {
+                for (int cz = cz0; cz <= cz1; cz++) {
+                    if (!_cells.TryGetValue(Key(cx, cz), out var ids)) {
                         continue;
                     }
 
-                    _visited[id] = stamp;
-                    if (count < results.Length) {
-                        results[count] = id;
-                    }
+                    for (int i = 0; i < ids.Length; i++) {
+                        int id = ids[i];
+                        if (_visited[id] == stamp) {
+                            continue;
+                        }
 
-                    count++;
+                        _visited[id] = stamp;
+                        if (count < results.Length) {
+                            results[count] = id;
+                        }
+
+                        count++;
+                    }
                 }
             }
-        }
 
-        if (count > results.Length) {
-            count = results.Length;
-        }
+            if (count > results.Length) {
+                count = results.Length;
+            }
 
-        return count;
+            return count;
+        }
     }
 }
