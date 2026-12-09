@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Threading.Tasks;
 using BusDriver.Core;
+using BusDriver.Core.fs;
 using BusDriver.Core.Game;
 using BusDriver.Core.Terminal;
 using BusDriver.Game;
@@ -223,6 +224,7 @@ public partial class UiMapPreviewScene : Control {
 
         RunProjectionChecks();
         RunOverlayChecks();
+        RunRoadMapChecks();
         await RunVisibilityChecksAsync();
 
         Check(UiL10n.Tr(RouteMapOverlay.TitleKey, RouteMapOverlay.TitleFallback).Length > 0,
@@ -319,6 +321,80 @@ public partial class UiMapPreviewScene : Control {
         Check(overlay.Projection != null && overlay.MapRect.HasPoint(overlay.StopMarkers[0]),
             "stop markers live inside the map drawing area");
         Check(RouteMapOverlay.TitleText.Length > 0, "title text is localized");
+    }
+
+    /// <summary>
+    /// City-area map rule: the original map screen fills City rectangles and omits roads whose
+    /// auto city-area bit is set and whose two end nodes are both city nodes. The predicate depends
+    /// only on data, so it is checked against a synthetic MBD here.
+    /// </summary>
+    void RunRoadMapChecks() {
+        MbdNode Node(float x, float z, uint flag) => new() {
+            position = new Vec3(x, 0f, z),
+            flag = flag,
+        };
+
+        const uint CityNode = RoadMapData.CityAreaNodeFlag;
+        const uint AutoRoad = RoadMapData.CityAreaRoadFlag;
+        MbdNode[] nodes = [
+            Node(340f, 230f, CityNode),
+            Node(300f, 200f, CityNode),
+            Node(400f, 300f, CityNode),
+            Node(900f, 900f, 0u),
+            Node(320f, 250f, CityNode),
+            Node(360f, 260f, 0u),
+        ];
+
+        static MbdFile.Road Road(uint start, uint end, uint flag) {
+            var road = new MbdFile.Road(0) {
+                startIndex = start,
+                endIndex = end,
+                flag = flag,
+            };
+            return road;
+        }
+
+        MbdFile map = new() {
+            nodeCount = (uint)nodes.Length,
+            originCount = 6,
+            nodes = nodes,
+            origins = [
+                new MbdFile.City(0) {
+                    nodeIndex = 0,
+                    width = 500f,
+                    height = 500f,
+                    cityName = new Token("part1"),
+                },
+                Road(1, 2, AutoRoad | 0x2000u),  // both ends inside → hidden
+                Road(1, 3, AutoRoad),            // one end outside → kept
+                Road(2, 4, 0x2000u),             // both ends inside but no auto bit → kept
+                Road(1, 5, AutoRoad),            // end node not a city node → kept
+                // Unselected City item (no city_data token): the original map collects no rectangle.
+                new MbdFile.City(1) {
+                    nodeIndex = 0,
+                    width = 500f,
+                    height = 500f,
+                    cityName = new Token(0),
+                },
+            ],
+        };
+
+        RoadMapData? data = RoadMapData.BuildForRoute(map, _controller!.Route, 800f);
+        Check(data != null, "city-area: RoadMapData builds for a synthetic MBD");
+        if (data == null) {
+            return;
+        }
+
+        Check(data.CityCount == 1,
+            "city-area: one selected City rectangle collected (unselected City item ignored)");
+        Check(data.Cities.Count == 1 &&
+              data.Cities[0].WorldBounds.IsEqualApprox(new Rect2(90f, -20f, 500f, 500f)),
+            "city-area: rectangle is centred on the anchor node with width×height extents");
+        Check(data.RoadCount == 4, "city-area: four synthetic roads collected");
+        Check(data.Roads[0].EndsInsideCity, "city-area: both-ends-inside road is hidden");
+        Check(!data.Roads[1].EndsInsideCity, "city-area: one-end-outside road stays visible");
+        Check(!data.Roads[2].EndsInsideCity, "city-area: road without the auto bit stays visible");
+        Check(!data.Roads[3].EndsInsideCity, "city-area: road with a non-city end node stays visible");
     }
 
     async Task RunVisibilityChecksAsync() {

@@ -261,6 +261,8 @@ ui.hud.route,"线路：{0}"
 
 > **地图朝向补充（2026-12-07）**：原版 `material/ui/mission/map.dds` 是**南向上**贴图（world +X → 右、+Z → 下；机场在图片底部而 airport1 站点 world Z 最大，long 系任务起点 `(2314,2430)` 的覆盖层 start 标记也在图片底部中央）。此前 `RouteMapProjection`、经典 HUD 小地图、现代 `HudMiniMap`/`RouteMapOverlay` 都按北向上（+Z 上）投影，导致游戏内地图与任务选择地图/原版贴图上下镜像，长斜线线路（如 long1）最明显。现统一改为南向上：`RouteMapProjection.ProjectXZ`/`Unproject` 的 Z 轴取正、`HeadingToScreenDirection(0°) = (0,1)`、车辆箭头 `(forward.X, forward.Z)`；`ClassicMiniMapPainter` 与 `HudMiniMap` 同步，`HudMiniMap` 罗盘改为 `S`。任务选择地图仍然直接使用原版贴图，未改动。**任务选择底图翻转修复（同日）**：覆盖层为 1024 且 `overlay_offset=0` 的任务（long1..long6/schoolbus4）全高裁切参数恰好等于 PML 的镜像哨兵 `top=1 bottom=0`，底图被翻成北向上而覆盖层标记仍南向上；现全高裁切省略 `top`/`bottom` 属性，`ClassicSequenceTest` 断言 long1 底图 `FlipY=false` 且裁切覆盖整张纹理。
 
+> **城市区域层（2026-12-09）**：`RoadMapData` 按原版语义读取 City origin：把每个 City 的锚点节点 + `width × height` 转成世界 XZ 轴对齐矩形（`RoadMapCity`），并把道路首尾节点的 flag 带入 `RoadPolyline`。`EndsInsideCity` = 道路带自动城市位 `0x00800000` 且**两端节点**都带城市节点位 `0x01000000`。`RouteMapOverlay` 先画城区矩形面、再画道路，并跳过 `EndsInsideCity` 的道路；`HudMiniMap` 同样画城区面并隐藏城内道路，但当被隐藏的道路属于当前线路时退回整条线路直线，保持线路连续。注意：这不是用户勾选的 City road（`0x00080000`）——后者仍只影响道路剖面/人行道/随机街具，不会被保存流程自动改写。`UiMapPreview` 现为 54 checks（新增 8 项合成 MBD 判定：矩形中心/尺寸、两端在城内、仅一端在城内、无自动位、端点非城市节点）。
+
 ### M4 — 结算 + 高分榜 + 名字输入（约 1.5 周）
 
 - `ResultScreen`：迁移 `RouteHud.cs` 的结算段（MISSION FINISHED/得分/排名/未上榜提示）与 `RouteDebriefing` 绑定；`HighScoreScreen` 迁移 `HighScoreBoardScene`（读 `save/<mission>.sii`，`BUSDRIVER_SAVE_DIR` 兼容）；名字输入 `LineEdit`（默认 NoName，中文 IME 验证）；结算→高分榜→返回主菜单路由。

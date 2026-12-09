@@ -74,6 +74,7 @@ public partial class HudMiniMap : Control {
             points[i] = projection.Project(route.Stops[i].Position);
         }
 
+        DrawCityAreas(projection, mapRect, s);
         bool roadRouteDrawn = DrawRoads(projection, route, s);
         if (!roadRouteDrawn) {
             for (int i = 0; i < points.Length - 1; i++) {
@@ -118,6 +119,31 @@ public partial class HudMiniMap : Control {
             8, new Color("687078"));
     }
 
+    void DrawCityAreas(RouteMapProjection projection, Rect2 mapRect, float s) {
+        RoadMapData? roads = _roads;
+        if (roads == null || roads.CityCount == 0) {
+            return;
+        }
+        Rect2 clip = mapRect.Grow(-1f * s);
+        foreach (RoadMapCity city in roads.Cities) {
+            Vector2 a = projection.Project(new Vector3(city.WorldBounds.Position.X, 0,
+                city.WorldBounds.Position.Y));
+            Vector2 b = projection.Project(new Vector3(city.WorldBounds.End.X, 0,
+                city.WorldBounds.End.Y));
+            var screen = new Rect2(
+                Mathf.Min(a.X, b.X),
+                Mathf.Min(a.Y, b.Y),
+                Mathf.Abs(b.X - a.X),
+                Mathf.Abs(b.Y - a.Y));
+            Rect2 visible = screen.Intersection(clip);
+            if (visible.Size.X <= 0f || visible.Size.Y <= 0f) {
+                continue;
+            }
+            DrawRect(visible, new Color("10151a"));
+            DrawRect(visible, new Color("1d242b"), false, Mathf.Max(1f, s));
+        }
+    }
+
     bool DrawRoads(RouteMapProjection projection, RouteDefinition route, float s) {
         RoadMapData? roads = _roads;
         if (roads == null || roads.RoadCount == 0) {
@@ -141,15 +167,23 @@ public partial class HudMiniMap : Control {
         }
 
         bool anyOnRoute = false;
+        bool skippedOnRoute = false;
         foreach (RoadPolyline road in roads.Roads) {
             if (road.Points.Length < 2) {
+                continue;
+            }
+            bool onRoute = DistanceToRoute(road.Points, routeStops) < 22f;
+            if (road.EndsInsideCity) {
+                // City-area roads are represented by the filled city polygon on the original map
+                // screen. The corner minimap also hides them, but remembers whether the active leg
+                // went through one so the fallback route line can keep the route continuous.
+                skippedOnRoute |= onRoute;
                 continue;
             }
             var pts = new Vector2[road.Points.Length];
             for (int i = 0; i < road.Points.Length; i++) {
                 pts[i] = projection.Project(new Vector3(road.Points[i].X, 0, road.Points[i].Y));
             }
-            bool onRoute = DistanceToRoute(road.Points, routeStops) < 22f;
             float width = Mathf.Max(1.5f, road.WidthMeters * projection.Scale * 0.55f);
             if (onRoute) {
                 anyOnRoute = true;
@@ -160,7 +194,7 @@ public partial class HudMiniMap : Control {
                 DrawPolyline(pts, new Color("4e5863"), width, true);
             }
         }
-        return anyOnRoute;
+        return anyOnRoute && !skippedOnRoute;
     }
 
     static float DistanceToRoute(Vector2[] road, Vector2[] stops) {

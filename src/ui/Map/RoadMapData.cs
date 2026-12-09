@@ -13,6 +13,10 @@ public sealed class RoadPolyline {
     public float WidthMeters = 9f;
     public uint Flag;
 
+    /// <summary>Flag word of the start/end map node (city-area membership lives there).</summary>
+    public uint StartNodeFlag;
+    public uint EndNodeFlag;
+
     /// <summary>False for terrain-only road items with no road.def surface material.</summary>
     public bool HasPavement = true;
 
@@ -21,6 +25,22 @@ public sealed class RoadPolyline {
     /// box is unchecked the road must not appear on the minimap.
     /// </summary>
     public bool ShowInUiMap = true;
+
+    /// <summary>
+    /// True when the road is an auto-derived city-area road: it carries the city-area bit and both
+    /// end nodes lie inside a City rectangle. The original map screen draws the city area polygon
+    /// instead of these road lines. This is deliberately not the road dialog's user-editable
+    /// "City road" property (that one changes the road profile, not map drawing).
+    /// </summary>
+    public bool EndsInsideCity =>
+        (Flag & RoadMapData.CityAreaRoadFlag) != 0
+        && (StartNodeFlag & RoadMapData.CityAreaNodeFlag) != 0
+        && (EndNodeFlag & RoadMapData.CityAreaNodeFlag) != 0;
+}
+
+/// <summary>One City origin projected onto the UI map as an axis-aligned world-XZ rectangle.</summary>
+public sealed class RoadMapCity {
+    public Rect2 WorldBounds;
 }
 
 /// <summary>One prefab connector polygon (parking lot, junction, yard) and its origin flags.</summary>
@@ -37,13 +57,26 @@ public sealed class RoadPrefab {
 public sealed class RoadMapData {
     public const float DefaultMarginMeters = 450f;
 
+    /// <summary>
+    /// Auto city-area road bit. The original editor derives it from City rectangles when a map is
+    /// saved in place: any road with at least one node inside a city gets it, and the map screen
+    /// then omits that road when both end nodes are also city nodes. It is not the authored
+    /// "City road" flag (that one selects the wide-sidewalk urban road profile).
+    /// </summary>
+    public const uint CityAreaRoadFlag = 0x00800000;
+
+    /// <summary>Per-node bit marking a node inside a City rectangle (auto-derived on save).</summary>
+    public const uint CityAreaNodeFlag = 0x01000000;
+
     public IReadOnlyList<RoadPolyline> Roads { get; private init; } = Array.Empty<RoadPolyline>();
     public IReadOnlyList<RoadPrefab> Prefabs { get; private init; } = Array.Empty<RoadPrefab>();
+    public IReadOnlyList<RoadMapCity> Cities { get; private init; } = Array.Empty<RoadMapCity>();
     public Rect2 WorldBounds { get; private init; }
     public int RoadCount => Roads.Count;
     public int PrefabCount => Prefabs.Count;
+    public int CityCount => Cities.Count;
 
-    /// <summary>Extracts roads/prefabs inside the route stops' bounding box + margin.</summary>
+    /// <summary>Extracts roads/prefabs inside the route stops' bounding box + margin, plus every selected City rectangle.</summary>
     public static RoadMapData? BuildForRoute(MbdFile? map, RouteDefinition? route,
         float margin = DefaultMarginMeters) {
         if (map == null || route == null || route.Stops.Length == 0) {
@@ -70,8 +103,26 @@ public sealed class RoadMapData {
 
         var roads = new List<RoadPolyline>();
         var prefabs = new List<RoadPrefab>();
+        var cities = new List<RoadMapCity>();
         for (uint i = 0; i < map.originCount; i++) {
             switch (map.origins[i]) {
+                case MbdFile.City city when city.nodeIndex < map.nodes.Length
+                                             && city.cityName is { Value: > 0 }: {
+                    float width = Mathf.Abs(city.width);
+                    float height = Mathf.Abs(city.height);
+                    if (width <= 0f || height <= 0f) {
+                        break;
+                    }
+                    MbdNode anchor = map.nodes[city.nodeIndex];
+                    cities.Add(new RoadMapCity {
+                        WorldBounds = new Rect2(
+                            anchor.position.x - width * 0.5f,
+                            anchor.position.z - height * 0.5f,
+                            width,
+                            height),
+                    });
+                    break;
+                }
                 case MbdFile.Road road: {
                     if (road.startIndex >= map.nodes.Length || road.endIndex >= map.nodes.Length) {
                         break;
@@ -114,6 +165,8 @@ public sealed class RoadMapData {
                         Points = points.ToArray(),
                         WidthMeters = width,
                         Flag = road.flag,
+                        StartNodeFlag = start.flag,
+                        EndNodeFlag = end.flag,
                         HasPavement = !GameFlags.GetFlag(road.flag, (uint)MbdFile.Road.Flag.Terrain) &&
                             !string.IsNullOrEmpty(RoadDefLoader.GetRoadMaterialPath(road.matNum)),
                         ShowInUiMap = !GameFlags.GetFlag(road.flag,
@@ -149,6 +202,7 @@ public sealed class RoadMapData {
         return new RoadMapData {
             Roads = roads,
             Prefabs = prefabs,
+            Cities = cities,
             WorldBounds = new Rect2(minX, minZ, maxX - minX, maxZ - minZ),
         };
     }

@@ -36,6 +36,9 @@ public partial class RouteMapOverlay : CanvasLayer {
     static Color DarkMuted => UiPalette.TextSecondary;
     static Color DarkGold => UiPalette.Accent;
 
+    static readonly Color CityAreaFill = new(0.098f, 0.125f, 0.160f, 0.72f);
+    static readonly Color CityAreaBorder = new(0.22f, 0.27f, 0.32f, 0.85f);
+
     /// <summary>Canvas layer used by the overlay (the mission HUD is 10; the loading overlay is 120).</summary>
     public const int OverlayLayer = 20;
 
@@ -502,6 +505,9 @@ public partial class RouteMapOverlay : CanvasLayer {
         canvas.DrawRect(_mapRect, DarkInset);
         canvas.DrawRect(_mapRect, new Color(0.12f, 0.14f, 0.16f), false, Mathf.Max(1f, s));
 
+        // City areas sit under the road layer: the original map screen fills the City rectangles and
+        // omits the auto-derived intra-city road lines (see RoadPolyline.EndsInsideCity).
+        DrawCityAreas(canvas, s);
         DrawRoads(canvas, s);
 
         // Route polyline: dark underlay + gold line (straight segments; M3 approximation).
@@ -601,6 +607,31 @@ public partial class RouteMapOverlay : CanvasLayer {
         DrawText(canvas, font, new Vector2(x - label.X * 0.5f, bottom.Y + 2f * s), "N", size, DarkMuted);
     }
 
+    void DrawCityAreas(CanvasItem canvas, float s) {
+        RoadMapData? roads = _roads;
+        if (roads == null || _projection == null || roads.CityCount == 0) {
+            return;
+        }
+        Rect2 clip = _mapRect.Grow(-2f * s);
+        foreach (RoadMapCity city in roads.Cities) {
+            Vector2 a = _projection.Project(new Vector3(city.WorldBounds.Position.X, 0,
+                city.WorldBounds.Position.Y));
+            Vector2 b = _projection.Project(new Vector3(city.WorldBounds.End.X, 0,
+                city.WorldBounds.End.Y));
+            var screen = new Rect2(
+                Mathf.Min(a.X, b.X),
+                Mathf.Min(a.Y, b.Y),
+                Mathf.Abs(b.X - a.X),
+                Mathf.Abs(b.Y - a.Y));
+            Rect2 visible = screen.Intersection(clip);
+            if (visible.Size.X <= 0f || visible.Size.Y <= 0f) {
+                continue;
+            }
+            canvas.DrawRect(visible, CityAreaFill);
+            canvas.DrawRect(visible, CityAreaBorder, false, Mathf.Max(1f, 1.1f * s));
+        }
+    }
+
     void DrawRoads(CanvasItem canvas, float s) {
         RoadMapData? roads = _roads;
         if (roads == null || _projection == null) {
@@ -608,7 +639,7 @@ public partial class RouteMapOverlay : CanvasLayer {
         }
         Rect2 clip = _mapRect.Grow(-2f * s);
         foreach (RoadPolyline road in roads.Roads) {
-            if (road.Points.Length < 2) {
+            if (road.Points.Length < 2 || road.EndsInsideCity) {
                 continue;
             }
             Vector2? previous = null;
