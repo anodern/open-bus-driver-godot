@@ -77,7 +77,7 @@ static class RoadOriginProbe {
                 curProfile,
                 current.terrCoef,
                 rowCount,
-                TerrainStripSampler.ResolveSideHeightOffset(current),
+                0f,
                 TerrainNoiseLevel.Percent0,
                 TerrainCrossSectionFrame.None,
                 prevProfile,

@@ -44,6 +44,10 @@ internal static class Program {
             return RoadTransitionTests.Run();
         }
 
+        if (args.Length > 0 && args[0] == "--line-marking-tests") {
+            return LineMarkingTests.Run();
+        }
+
         if (args.Length > 0 && args[0] == "--traffic-sim-tests") {
             return TrafficSimulationCommands.RunTrafficSimTests() == 0 ? 0 : 6;
         }
@@ -191,6 +195,7 @@ internal static class Program {
             int code = TerrainRowLayoutTests.Run();
             code |= TerrainTransitionTests.Run();
             code |= TerrainNoiseProbe.Run();
+            code |= LineMarkingTests.Run();
             return code == 0 ? 0 : 4;
         }
 
@@ -335,6 +340,7 @@ internal static class Program {
         terrainUnit |= TerrainRowLayoutTests.Run();
         terrainUnit |= TerrainTransitionTests.Run();
         terrainUnit |= TerrainNoiseProbe.Run();
+        terrainUnit |= LineMarkingTests.Run();
         terrainUnit |= MissionPointLayoutTest.Run();
         terrainUnit |= SignTests.Run();
         terrainUnit |= VegetationCoreTests.Run();

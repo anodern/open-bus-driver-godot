@@ -53,7 +53,7 @@ static class TerrainBoundaryValidator {
                     currentProfile,
                     side.terrCoef,
                     currentRows,
-                    TerrainStripSampler.ResolveSideHeightOffset(side),
+                    0f,
                     side.terrQuad,
                     TerrainNoiseSampler.Resolve(current.flag, isLeft),
                     TerrainCrossSectionFrame.None);

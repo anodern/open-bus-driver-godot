@@ -223,7 +223,8 @@ public static class PrefabTerrainMeshBuilder {
         var columns = new List<Vector3[]>(edge.Count);
 
         for (int i = 0; i < edge.Count; i++) {
-            float t = last > 0 ? i / (float)last : 0f;
+            // Row direction parameter is r / rows; the last row is the exact end direction.
+            float t = i / (float)edge.Count;
             var dir = i == 0 ? dirA : i == last ? dirB : SlerpDirection(dirA, dirB, t);
             if (dir.LengthSquared() < 1e-8f) {
                 dir = i == 0 ? dirB : dirA;

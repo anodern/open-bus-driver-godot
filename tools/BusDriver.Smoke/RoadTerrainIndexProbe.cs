@@ -92,7 +92,7 @@ static class RoadTerrainIndexProbe {
                     profile,
                     coef,
                     rowCount,
-                    TerrainStripSampler.ResolveSideHeightOffset(side),
+                    0f,
                     TerrainNoiseSampler.Resolve(road.flag, isLeft),
                     ResolveNoiseFrame(mbd, road, isLeft),
                     blendProfile,

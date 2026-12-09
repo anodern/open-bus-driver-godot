@@ -9,6 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\..\src\core\**\*.cs" LinkBase="core" />
+    <Compile Include="..\..\src\roads\RoadLineUvMapper.cs" Link="roads\RoadLineUvMapper.cs" />
     <Compile Include="..\..\src\third_party\SimpleJSON\SimpleJSON.cs" Link="third_party\SimpleJSON\SimpleJSON.cs" />
     <Compile Include="..\..\src\third_party\SimpleJSON\SimpleJSONBinary.cs" Link="third_party\SimpleJSON\SimpleJSONBinary.cs" />
     <!-- AsStringList / AsStringArray helpers used by Unit.GetStringList live in the .NET types

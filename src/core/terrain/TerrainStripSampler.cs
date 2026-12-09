@@ -91,13 +91,4 @@ public static class TerrainStripSampler {
 
         return rows;
     }
-
-    /// <summary>
-    /// Bus Driver 2007 road shoulder mesh matches legacy RoadMeshGenerator: profile height × coef only.
-    /// RoadData.height is not applied to the terrain strip (field may serve other editor systems).
-    /// </summary>
-    public static float ResolveSideHeightOffset(MbdFile.RoadData sideData) {
-        _ = sideData;
-        return 0f;
-    }
 }
