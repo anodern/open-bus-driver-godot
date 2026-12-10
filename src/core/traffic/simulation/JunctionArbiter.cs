@@ -44,6 +44,8 @@ public sealed class JunctionArbiter {
     /// brake/re-grant every 2 ticks.
     /// </summary>
     private readonly bool[] _holderEntered;
+    /// <summary>Exit road lane that the holder's still-unreached body will occupy (the cross-tick reservation key).</summary>
+    private readonly int[] _holderExitLanes;
     private readonly bool[] _unknownOccupant;
     /// <summary>Signal state per dense signal port (traffic lights key on ports, not physical junctions).</summary>
     private readonly bool[] _portSignalStop;
@@ -51,7 +53,13 @@ public sealed class JunctionArbiter {
     private readonly int[] _requestCount;
     private readonly int[] _requestStart;
     private int[] _requestSlots;
-    /// <summary>Exit-lane metres reserved by grants made earlier in the same <see cref="Arbitrate"/> pass.</summary>
+    /// <summary>
+    /// Exit-lane metres reserved by live holders whose body has not reached that exit lane yet. The ledger
+    /// is rebuilt from the current holders at the start of every <see cref="Arbitrate"/> pass (so a
+    /// released/removed holder frees its space immediately) and shared by all competing requests, not just
+    /// the grants of one pass. Once the holder's body is on the exit lane the occupancy snapshot represents
+    /// it and the reservation is dropped, so every metre is counted exactly once.
+    /// </summary>
     private readonly float[] _exitReservedMeters;
     private readonly int[] _exitReservedStamp;
     private int _exitStamp;
@@ -119,6 +127,7 @@ public sealed class JunctionArbiter {
         _holderMovements = new int[count * _maxHolders];
         _holderPorts = new int[count * _maxHolders];
         _holderEntered = new bool[count * _maxHolders];
+        _holderExitLanes = new int[count * _maxHolders];
         _unknownOccupant = new bool[count];
         int portCount = Math.Max(1, lanes.SignalPortCount);
         _portSignalStop = new bool[portCount];
@@ -131,6 +140,7 @@ public sealed class JunctionArbiter {
         for (int i = 0; i < _holderIds.Length; i++) {
             _holderIds[i] = TrafficId.None;
             _holderPorts[i] = -1;
+            _holderExitLanes[i] = -1;
         }
     }
 
@@ -141,6 +151,7 @@ public sealed class JunctionArbiter {
         Array.Clear(_holderMovements);
         Array.Fill(_holderPorts, -1);
         Array.Clear(_holderEntered);
+        Array.Fill(_holderExitLanes, -1);
         Array.Clear(_holderCount);
         Array.Clear(_portSignalStop);
         Array.Clear(_portSignalKnown);
@@ -315,6 +326,7 @@ public sealed class JunctionArbiter {
                 if (!id.IsValid) {
                     _holderPorts[baseIndex + i] = -1;
                     _holderEntered[baseIndex + i] = false;
+                    _holderExitLanes[baseIndex + i] = -1;
                     continue;
                 }
                 bool exists = store.TryFind(id, out int slot) && store.State[slot] == TrafficEntityState.Active;
@@ -340,9 +352,11 @@ public sealed class JunctionArbiter {
                     // cross-port movement and was denied as a conflict.
                     _holderPorts[baseIndex + write] = _holderPorts[baseIndex + i];
                     _holderEntered[baseIndex + write] = entered;
+                    _holderExitLanes[baseIndex + write] = _holderExitLanes[baseIndex + i];
                     write++;
                 } else {
                     _holderEntered[baseIndex + i] = false;
+                    _holderExitLanes[baseIndex + i] = -1;
                     if (exists && store.JunctionHeld[slot] == j) {
                         store.JunctionHeld[slot] = -1;
                         store.JunctionRequestTick[slot] = -1;
@@ -353,6 +367,7 @@ public sealed class JunctionArbiter {
                 _holderIds[baseIndex + i] = TrafficId.None;
                 _holderPorts[baseIndex + i] = -1;
                 _holderEntered[baseIndex + i] = false;
+                _holderExitLanes[baseIndex + i] = -1;
             }
             _holderCount[j] = write;
         }
@@ -526,11 +541,10 @@ public sealed class JunctionArbiter {
             _requestCount[junction]++;
         }
 
-        _exitStamp++;
-        if (_exitStamp == int.MaxValue) {
-            Array.Clear(_exitReservedStamp);
-            _exitStamp = 1;
-        }
+        // Capacity already committed to live holders (across ticks) must be visible before any new request
+        // is judged; grants made below add to the same ledger.
+        BeginReservationLedger(store, occupancy);
+
         for (int j = 0; j < JunctionCount; j++) {
             int start = _requestStart[j];
             int count = _requestCount[j];
@@ -562,11 +576,6 @@ public sealed class JunctionArbiter {
                 continue;
             }
             SortRequests(store, start, count);
-            _exitStamp++;
-            if (_exitStamp == int.MaxValue) {
-                Array.Clear(_exitReservedStamp);
-                _exitStamp = 1;
-            }
             for (int k = 0; k < count; k++) {
                 if (holders >= _maxHolders) {
                     int remaining = count - k;
@@ -621,6 +630,7 @@ public sealed class JunctionArbiter {
                 _holderMovements[baseIndex + holders] = movement;
                 _holderPorts[baseIndex + holders] = port;
                 _holderEntered[baseIndex + holders] = false;
+                _holderExitLanes[baseIndex + holders] = exitLane;
                 holders++;
                 store.JunctionHeld[slot] = j;
                 store.JunctionRequestTick[slot] = -1;
@@ -690,11 +700,47 @@ public sealed class JunctionArbiter {
     }
 
     /// <summary>
+    /// Rebuilds the exit-capacity ledger from the live holders. A holder still reserves its full vehicle
+    /// length (plus <see cref="TrafficSimSettings.JunctionExitMargin"/>) on the exit lane until the
+    /// occupancy snapshot actually contains its body on that lane; from then on the body span represents it
+    /// and the reservation is dropped, so downstream capacity is never counted twice.
+    /// </summary>
+    private void BeginReservationLedger(VehicleStore store, LaneOccupancy occupancy) {
+        _exitStamp++;
+        if (_exitStamp == int.MaxValue) {
+            Array.Clear(_exitReservedStamp);
+            _exitStamp = 1;
+        }
+        float margin = Math.Max(0f, _settings.JunctionExitMargin);
+        for (int j = 0; j < JunctionCount; j++) {
+            int baseIndex = j * _maxHolders;
+            int count = _holderCount[j];
+            for (int i = 0; i < count; i++) {
+                int exitLane = _holderExitLanes[baseIndex + i];
+                if (exitLane < 0) {
+                    continue;
+                }
+                TrafficId id = _holderIds[baseIndex + i];
+                if (!id.IsValid || !store.TryFind(id, out int slot)
+                    || store.State[slot] != TrafficEntityState.Active) {
+                    continue;
+                }
+                // The body is already painted on the exit lane: occupancy owns that capacity from now on.
+                if (occupancy.HasVehicleEntry(exitLane, id.Id)) {
+                    continue;
+                }
+                ReserveExit(exitLane, store.Length[slot] + margin);
+            }
+        }
+    }
+
+    private float ReservedMeters(int lane) =>
+        _exitReservedStamp[lane] == _exitStamp ? _exitReservedMeters[lane] : 0f;
+
+    /// <summary>
     /// Full-vehicle + margin room on the road lane after the junction connector. The connector chain is
     /// followed until a lane that leaves the physical junction (<c>LaneJunction != j</c>), because the
-    /// prefab may have several connector segments before the actual exit. Grants made earlier in the same
-    /// <see cref="Arbitrate"/> pass reserve their vehicle length on the exit lane, so two cars cannot be
-    /// released into a one-car exit in one tick.
+    /// prefab may have several connector segments before the actual exit.
     /// </summary>
     private bool HasExitRoom(VehicleStore store, LaneOccupancy occupancy, int slot, int junction,
         out int exitLane) {
@@ -723,7 +769,7 @@ public sealed class JunctionArbiter {
             return false;
         }
         float required = store.Length[slot] + Math.Max(0f, _settings.JunctionExitMargin);
-        float reserved = _exitReservedStamp[exitLane] == _exitStamp ? _exitReservedMeters[exitLane] : 0f;
+        float reserved = ReservedMeters(exitLane);
         float probe = required + reserved;
         float free = occupancy.FreeDistanceAhead(
             exitLane,

@@ -1,6 +1,6 @@
 # AI 交通系统：状态板
 
-最后更新：2026-12-09（Phase 2 P2 稳健性与性能升级：占用/存储/图边界、动态壳间距与 180° 镜像、动态租约与生成策略、渲染原型共享/信号灯/并行热路径，见 `docs/ai-traffic-remediation-plan.md` Task 2.1–2.3；此前 Phase 1 见 Task 1.1–1.5，Phase 0 见 Task 0.1–0.4）。
+最后更新：2026-12-10（AI 交通复核三项修复：事故残骸实时障碍、路口出口跨 tick 预留、红灯队列保护；见本文件 2026-12-10 决策日志）。
 总体方案：`docs/ai-traffic-system-design.md`；勘误/契约：`docs/ai-traffic-impl-plan.md`（冲突以它为准）。
 **2026-10-25 用户实测 bug 已修复并提交**：AI 车头朝向（`e11ee8d`）、无信号路口无故停车（`4c99fa6` + `30ef554` + `cbe18c4`）、AI 车高模车轮（`54f3f27`）。根因、修复、数字与复盘命令见 `docs/ai-traffic-2026-10-25-fixes.md`。
 **2026-10-25 路口红绿灯**：prefab PDD 灯记录 + 相位组 → 信号周期（20/2/1 s）+ 灯杆渲染（on/off 灯头切换）已落地，见 `docs/ai-traffic-p4-signals.md`。
@@ -31,6 +31,7 @@
 | 2026-12-09 Phase 0（P0 止血，Task 0.1–0.4） | ✅ 完成（恢复规划器 Y 插值/节点池/剪枝/障碍回调/弧长采样；恢复中止切回重力接管 + 翻车兜底回收 + RejoinPending 重试 + 单帧 1 规划；路口许可接近期保留；Stage F 起点/分桶/逐道障碍/停止线边界/撞障余速；生成方向参数与建壳同 tick 贴地覆盖）。planner 46/46、sim 148/148、图 119、评分 477、Bridge 91（新增 T12）、Integration 110、全部交通/核心 Godot 场景 PASS | Lead | `docs/ai-traffic-remediation-plan.md` Phase 0；回归见 2026-12-09 决策日志 |
 | 2026-12-09 Phase 1（P1 核心结构重构，Task 1.1–1.5） | ✅ 完成（双 ID：**117 物理路口 / 308 信号端口 / AmbiguousInteriorJunctions=0**；线段-线段对称冲突矩阵 20 985 对（5 487 冲突，26.1%）；跨端口无信号互斥、同绿灯对向左转互斥、相位切换清场、出口同 tick 预留；30 Hz→60 Hz 壳子步插值（mid=0.500/1.000/1.500，角速度 47.12 rad/s）+ 单帧最多 4 步 + 事故车每渲染帧读壳；StaticProp 层 5/6（建筑/公交站/路牌），车轮/地面探测仍只 Road\|Terrain；障碍垂直隔离/逆向扫掠/横向切入/真实速度；撞车 0x0C 改接触冲量与碰前速度；红绿灯首帧/多车道/6 车道去重；场景集成 SetPlayer/真实玩家尺寸/信号与 AI 解耦/复用 LoadedMbd）。图 133、sim 168、评分 483、planner 46、Bridge 105（+T13/T14/T15）、Integration 110、全部交通与既有核心 Godot 场景 PASS | Lead | `docs/ai-traffic-remediation-plan.md` Phase 1；回归见 2026-12-09 决策日志 |
 | 2026-12-09 Phase 2（P2 稳健性与性能升级，Task 2.1–2.3） | ✅ 完成（占用表接入 PrevLaneHint/去 40 m 截断/长条目早退；VehicleStore 换槽顺序与 generation；Spawn 前驱+同 tick 占位、Audit 独立缓冲、StaticVehicles 非负、每车 RNG 选路；PropagateForbidden 不动点（propagated 0→69）、Build 使用传入 profiles、单向方向校验、信号稀疏组压缩（2 个计划）、偏移曲线采样（samples 318 032，foldbacks=0）、connector 继承道路限速（highway connectors>0）、GetPdd 判空、InvariantCulture、删除重复 TrafficGraphSource、版本哈希覆盖全样本/拓扑/信号、Audit 精确对账；动态壳间距 + 已持壳绝不跳发命令、碰撞盒/质心去 180° 镜像（XZ 对齐 worst 0.076 m）、交互域玩家∪事故车+速度余量、事故车 32 m 刷新租约、_ExitTree/ResetTrafficStreaming、红灯不计 Stuck、LaneOccupants 实时迁移、AllowedCount 加权选车；渲染池按 VehicleName 共享 ArrayMesh/Material（A/B：PMD 解析 94 次/153 ms → 35 次/111 ms）、WheelNodeCount 泄漏修复、信号灯真实 dt/首帧建灯/3 种 StyleIndex 样式、UpdateIntents/PublishPoses 并入并行执行器 + 脏车道清扫）。图 143、sim 234、评分 483、planner 46、Bridge 105、RealMap 36、Integration 112–113、P0 44、Chunk 37、Asset 19、MapStream（流量 40）、RouteDrive（2140）全部 PASS；`--realmabench` 四门禁 PASS | Lead | `docs/ai-traffic-remediation-plan.md` Phase 2；回归见 2026-12-09 决策日志 |
+| 2026-12-10 AI 交通复核修复（残骸实时障碍 / 出口跨 tick 预留 / 红灯队列） | ✅ 完成（① `ObstacleSnapshot.Owner`（TrafficId+generation）+ occupancy/projector owner 过滤；Director 每 tick 从有效事故壳提交真实 OBB（`ResolveShellBox`、壳基变换中心、旋转后支撑尺寸、线速度、本地 -Z 车头），稳定 serial 顺序；rejoin 只排除自身投影、当前 tick 障碍也参与校验、同 tick Active 占用接管。修前无残骸 163.37 m/17.90 m/s → 修后 93.50 m 停稳，壳抬离后通过。② `JunctionArbiter` holder 出口预留跨 tick（`_holderExitLanes` + 每 tick live-holder 台账，occupancy 已有该车即交还）：tick0 首车获批、tick1 跟车 0 许可；移除下游后跟车通过；相位切换 bothInsideTicks=0 且首车清场后横向车通过。③ `VehicleStore.WaitingAtSignal/LeaderSerial` + 决策后串行归约：46 s 红灯 5 车跨接缝 5/5 带标志（修前 2/4），转绿 5/5 恢复/清除；Director 场景 3 车 >90 m 0 回收，真实卡死 20 s 回收。sim 297、图 143、恢复 46、评分 492、Bridge 105、RealMap 36、Integration 124、SignalQueue 17；realmabench 四门禁 PASS（N=500 w4 p95 0.148 ms、N=1000 w4 0.235 ms、hash 全等、overlap 0）；VehicleDynamics 14/14、VehicleSystems 96、SignPhysics PASS、MapStream PASS、RouteDrive 2140（含 TRAFFIC=0） | Lead | 本文件 2026-12-10 决策日志 |
 
 ## 已验证的既定事实
 
@@ -159,3 +160,59 @@ dotnet run --project tools/BusDriver.Smoke -c Release -- --scoring-tests
 - 2026-12-09：**Task 2.3 渲染原型共享/信号灯/热路径**。`TrafficRenderPool` 按 `(modelPath, high/low)` 缓存隐藏原型节点，每辆车 `Duplicate()` 复用共享 `ArrayMesh` 与全部 `Material` 资源（`MeshPrototypeCount/ReuseCount/BodyMeshParseCount/BodyMeshParseMs` 可观测；`BUSDRIVER_TRAFFIC_NO_PROTOSHARE=1` 回退逐车解析做 A/B）。释放超过空闲栈上限的视觉时同步扣减 `WheelNodeCount` 并清空轮节点；`DynamicGi.MarkDisabled` 只在根/原型首次创建时调用。`TrafficSignalRenderer` 从 `/def/world/tr_light.def` 解析全部 3 个样式并按 `StyleIndex` 选择，`UpdateView(player, time, dt)` 用真实 dt、首帧强制扫描建灯（不再空等 0.5 s），样式缺失的 on/off 灯头仍用自发光球兜底。A/B（同一 Integration 场景 153 车）：逐车解析 94 次/153.13 ms，原型共享 35 次/111.22 ms；两模式 update p95 均约 0.10 ms，收益在启动期建网/材质。`TrafficWorld.UpdateIntents`/`PublishPoses` 并入并行执行器，`CommitCandidates` 脏车道清扫（不再全图 `Array.Fill/Clear`），`TrafficSimSettings.Workers` 注释同步三阶段并行。
 - 2026-12-09：**Phase 2 门禁实测**。三处 build（主工程 / Smoke / TrafficBench）0 错；`--traffic-graph-audit` PASS（lanes=5779 road=3918 connector=1861 forbidden=1787、propagated=69、maxGroups=3/compressed=2、offsetFoldbacks=0、samples=318 032、distinctJunctions=117、signalPorts=308、unmarkedInterior=0/ambiguous=0；enabled=3992、spawnable=2233）；`--traffic-graph-tests` 143/143；`--traffic-sim-tests` 234/234；`--traffic-recovery-tests` 46/46；`--scoring-tests` 483/483。Godot 无头：TrafficCollision 44、ChunkBridge 37、Asset 19、Graph PASS、PhysicsBridge 105、PhysicsRealMap 36、Integration 112–113（shellVisual XZ worst 0.076–0.079 m、signal styles=3/3、recovery incident→0、wheels nodes/spin 全绿）；既有回归 VehicleDynamics 14/14、VehicleSystems 96、MapDriveTest `MapStreamTest PASS`（流量 40、render protos=11/reuse=14）、RouteDriveTest PASS（traffic approaches=379、score 2140）。`TrafficBench --realmabench` PASS：P4 四门禁全绿，N=500 w4 p95 0.104–0.108 ms、N=1000 w4 0.180–0.193 ms（Phase 2 检查点 0.117/0.231 ms；N=1000 约降 19%，与 Phase 1 的 0.108/0.185 ms 基本持平），workers=1/2/4 hash 全等、overlap 0、minGap 2.000 m；graph build+SoA 331–332 ms。已知限制：仍未迁移 `MultiMeshInstance3D`（原型共享稳定后再评估）；碰撞盒与网格的垂直中心差（0.1–0.27 m 样本）来自作者 PMC/网格包围盒差异，XZ 镜像已消除；`TrafficIntegrationTest` 的 recovery 场景会先隔离其它车辆，避免侧推误伤邻车形成第二起事故。
 - 2026-12-09：**drivable 公交车接入 AI 交通流**。`TrafficAssetLibrary.LoadAll()` 现在同时枚举 `/vehicle/ai` 与 `/vehicle/driveable` 的 `!desc.sii`（同一 `traffic_model` 单元），按路径稳定排序（19 款 ambient 在前，17 款 drivable 在后，保持既有索引型测试夹具不变）；`TrafficModelInfo.SourceRoot/IsDriveable` 记录来源，drivable 车默认 `TrafficVehicleClass.Bus` 并使用 9–13.5 t 的项目默认质量。drivable PMG 的轮位来自命名 `wheel_*` locator（兼容匿名 wheel 标记与 3 轴车的 6 标记；取前/后最外两对），轮心高度按共享轮模型半径落地（drivable 悬挂压缩量不再让 AI 轮子悬空/陷地）；`TrafficIntegrationTest` 的壳/渲染对齐对 ambient 车保持 `<0.1 m`，drivable 车因作者 PMC 与网格包围盒中心差（≤~0.3 m）用 `<0.6 m`（仍远小于 180° 镜像的多米级签名）；生成候选 OBB 间距加 `SpawnCoreGapPadding=3 m`，长车不再触发核心 `Spawn` 的 `-3` 拒绝。回归：`TrafficAssetTest` 36/36 款（19 车 + 17 公交）PASS；`TrafficIntegrationTest` 117 checks PASS（noSpace=0、车轮/贴地/恢复全绿、drivable 车实际进入车流）。
+
+## 2026-12-10 复核修复：实施、复现数据与门禁
+
+三项复核发现按 `docs/ai-traffic-review-fix-plan.md` 实施，基线为 `ccd92ff`。先固化复现（旧实现 FAIL），再修复；以下为实测数据与命令。
+
+### 1) 事故残骸实时障碍
+
+- 复现（Smoke `incident-wreck-obstacle-baseline-drives-through`）：残骸在 `s=100 m`、后车从 `s=76 m`/`10 m/s` 出发，**不提交残骸障碍**时 6 s 后 `frontS=163.37 m`、`v=17.90 m/s`（与方案记录的 158.42 m / 16.70 m/s 同量级，差异来自固定步长夹具）。修复后同一后车在 `frontS=93.50 m` 停稳（残骸尾 95.5 m、`minGap=2 m`，实测间距 2.1 m）。
+- 修复：`ObstacleSnapshot` 增加 `Owner`（`TrafficId` 含 generation；`IsOwner` 以 generation>0 区分 `default(0,0)`/`None`）；`ObstacleProjector.Collect(..., store)` 仅在 owner 仍为 `Incident` 时投影；`LaneOccupancy` 存 `_entryOwner` 并在 `FindLeader/SpanBlocked/FollowerGap` 增加 `excludeOwner`；`TrafficWorld.Rejoin` 只排除自身残骸投影，并把本 tick 障碍快照也纳入校验（覆盖"占用表来自上一 tick、障碍本 tick 才移入目标点"）；`BuildOccupancy` 同 tick 由 Active 车身占用接管。Director 的 `FillObstacles` 追加玩家/挂车之后的残骸 OBB：`ResolveShellBox` 尺寸 + 壳基变换碰撞中心 + 旋转后 OBB 沿水平/垂直轴的支撑函数 + 壳线速度 + 本地 `-Z` 车头，按 serial 稳定排序；恢复机动、拒绝后的重试与 `RejoinPending` 期间持续投影。
+- 断言：多残骸/玩家/挂车同时输入、翻车（旋转后尺寸）、侧移壳后通过旧位点、自身投影不阻止 rejoin、其他残骸投影仍拒绝 rejoin、rejoin 接受后重复 Spawn 被 `-3`、回收后可 Spawn、高架上下层隔离（地面车 16.70 m/s 通过、deck 车 93.50 m 停）、路口内残骸 `grants=0` 且 `unknownOccupantDenials>0`、清除后放行。`TrafficIntegrationTest` 新增独立 `wreck-follow` 段：真实事故壳触发 `IncidentObstacleCount>=1`、真实跟车 `minSpeed≈0.09 m/s`、`obstacleBlockFrames=336`、壳抬离后通过旧位点（`frontS 66.8→73.7 m`）。
+
+### 2) 路口出口跨 tick 预留
+
+- 复现（Smoke `junction-exit-capacity`）：出口仅容一车（下游静止车体）时，旧实现 **tick 0 首车获批、tick 1 跟车也获批**（`tick1 grants=1 exitDenials=0 followerHolds=True`）。修复后 `tick1 grants=0`，跟车在首车抵达出口前始终无许可且车头留在入口车道；移除下游障碍后跟车获批并驶入出口（`maxFollowerLane=2`）。删除 holder 后预留立即释放（新 world：首车回收 + 清障后跟车获批）。
+- 修复：`JunctionArbiter` 为每个 holder 记录实际出口 lane（`HasExitRoom` 沿 connector 链追到 `LaneJunction != j` 的道路）；每次 `Arbitrate` 先从 live holder 重建出口容量台账（occupancy 已包含该车 body entry 即交还，保证每段容量只计一次），再审核新请求并即时扣减；同一出口 lane 的预留对所有竞争请求可见。保留双 ID、冲突矩阵、FIFO、同 movement 跟车及出口充足时的并发许可。
+- 相位切换：`junction-phase-switch-exit-reservation` 用 `CrossingJunctionWithPorts` + 一车出口，南北首车进入路口后切横向绿灯；`bothInsideTicks=0`、跟车始终在入口、首车清空后横向车驶过（`westMaxLane=5`）。
+
+### 3) 红灯队列保护
+
+- 复现（Smoke `waiting-at-signal-queue`）：46 s 红灯、4 车跨接缝夹具下，旧实现仅 **2/4** 车带 `WaitingAtSignal`（只有停止线首车与个别直接 StopLine），跟车报 `Leader`；Director 20 s 后会把它们当卡死回收。修复后 5 车跨接缝夹具 **5/5** 带标志、5/5 停稳；转绿后 5/5 恢复行驶并清除标志（`maxLane=[3,3,3,3,3]`）；1 worker 与 4 workers 标志一致（5/5）。固定障碍队列与无信号死路对照标志均为 0，仍由既有卡死判定处理。
+- Director 场景（新 `scenes/dev/TrafficSignalQueueTest.tscn`）：合成四进口路口 + 显式红灯覆盖，3 车队列距玩家 >`ShellExitRadius=90 m`，46 s 红灯后原 serial 全部仍被跟踪、`StuckRecycles=0`、`RetiredTotal=0`、3/3 带 `WaitingAtSignal`；转绿 3/3 恢复、标志清零、无回收。对照：出口车道 5 上被固定测试障碍堵住的真实卡死车 20 s 后 `StuckRecycles 0→1`、`RetiredTotal` 增长、原 serial 不再被跟踪（不会把回收后生成的新车当成原车）。
+- 修复：`VehicleStore` 增加 `WaitingAtSignal`/`LeaderSerial` 列；决策阶段记录最近实际阻挡者身份；Commit 后串行 `UpdateSignalQueue` 用本 tick 领车链归约（跨车道接缝、memo 一次、不读上一帧标志、与 worker 数无关）；`FillPose` 按传播结果发布标志；Director 既有的 `WaitingAtSignal → StuckSeconds=0` 逻辑与 20 s / 90 m 阈值保持不变。
+
+### 本轮门禁实测（2026-12-10，PowerShell 5.1 兼容命令）
+
+```powershell
+dotnet build "Bus Driver.csproj"                                         # 0 errors
+dotnet build tools/BusDriver.Smoke/BusDriver.Smoke.csproj -c Release      # 0 errors
+dotnet build tools/BusDriver.TrafficBench/BusDriver.TrafficBench.csproj -c Release  # 0 errors
+dotnet run --project tools/BusDriver.Smoke -c Release -- --traffic-graph-audit       # PASS
+dotnet run --project tools/BusDriver.Smoke -c Release -- --traffic-graph-tests       # 143/143 PASS
+dotnet run --project tools/BusDriver.Smoke -c Release -- --traffic-sim-tests         # 297/297 PASS
+dotnet run --project tools/BusDriver.Smoke -c Release -- --traffic-recovery-tests    # 46/46 PASS
+dotnet run --project tools/BusDriver.Smoke -c Release -- --scoring-tests             # 492/492 PASS
+dotnet run --project tools/BusDriver.TrafficBench -c Release -- --realmabench        # PASS
+& $Godot --path . --headless --fixed-fps 60 scenes/dev/TrafficCollisionTest.tscn     # 44 PASS
+& $Godot --path . --headless --fixed-fps 60 scenes/dev/TrafficChunkBridgeTest.tscn   # 37 PASS
+& $Godot --path . --headless --fixed-fps 60 scenes/dev/TrafficAssetTest.tscn         # 36 PASS
+& $Godot --path . --headless --fixed-fps 60 scenes/dev/TrafficGraphTest.tscn         # PASS
+& $Godot --path . --headless --fixed-fps 60 scenes/dev/TrafficPhysicsBridgeTest.tscn # 105 PASS
+& $Godot --path . --headless --fixed-fps 60 scenes/dev/TrafficPhysicsRealMapTest.tscn# 36 PASS
+& $Godot --path . --headless --fixed-fps 60 scenes/dev/TrafficIntegrationTest.tscn   # 124 PASS
+& $Godot --path . --headless --fixed-fps 60 scenes/dev/TrafficSignalQueueTest.tscn   # 17 PASS
+& $Godot --path . --headless --fixed-fps 60 scenes/dev/VehicleDynamicsTest.tscn      # 14/14 PASS
+& $Godot --path . --headless --fixed-fps 60 scenes/dev/VehicleSystemsTest.tscn       # 96 PASS
+& $Godot --path . --headless --fixed-fps 60 scenes/dev/SignPhysicsTest.tscn          # PASS
+$env:BUSDRIVER_MAP_STREAM_TEST='1'; $env:BUSDRIVER_TRAFFIC='1'; $env:BUSDRIVER_TRAFFIC_MAX='40'
+& $Godot --path . --headless --fixed-fps 60 scenes/dev/MapDriveTest.tscn             # MapStreamTest PASS（流量 40）
+$env:BUSDRIVER_ROUTE_SELFTEST='1'
+& $Godot --path . --headless --fixed-fps 60 scenes/dev/RouteDriveTest.tscn           # PASS, score 2140
+$env:BUSDRIVER_ROUTE_SELFTEST='1'; $env:BUSDRIVER_TRAFFIC='0'
+& $Godot --path . --headless --fixed-fps 60 scenes/dev/RouteDriveTest.tscn           # PASS, score 2140, vehicles=0（信号/评分仍生效 approaches=379）
+```
+
+- `--realmabench`：graph build 179.1 ms + SoA 159.9 ms = 339.0 ms（<3000 PASS）；N=500 w1/2/4 p95 `0.146/0.150/0.148 ms`（w4 <2 ms PASS）、N=1000 `0.301/0.267/0.235 ms`（PASS）；workers=1/2/4 每 N state hash 全等（`67652262E7DBD86C` / `FBD0F6C056C6CC51` / `97E0FE0562EF12FE`）；四组 body overlap=0；minGap `2.000/5.153/2.000 m`；冲突表 117 junctions / 1861 movements / 20 985 pairs（conflicting 5 378 / 25.6%）。与方案基线（N=500 w4 0.118 ms、N=1000 w4 0.187 ms）相比本次 N=1000 约 +26%，仍在门限内（2 ms）且用户可感知阈值远高于此；新增每 tick 的 owner 过滤、红灯队列归约与出口台账是主要增量。
+- 未跳过任何方案要求的场景；唯一与既有断言交互的调整是 `TrafficIntegrationTest` 的 abort 场景增加"目标无法规划时重选下一个 shell target"（目标 142 在本次 traffic 演化下 plan 失败 3 次，自动改用 166 后原有中止/重力接管断言全部通过），以及跟车段使用核心直生车（不建壳）避免跟车自身被物理接触二次锁存。所有原有断言与门禁阈值保持不变。

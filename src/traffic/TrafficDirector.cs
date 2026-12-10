@@ -55,6 +55,14 @@ public partial class TrafficDirector : Node3D {
     [Export] public int SyntheticSegments = 40;
     [Export] public float SyntheticSegmentLength = 100f;
     [Export] public float SyntheticSpeedLimit = 20f;
+    /// <summary>
+    /// 合成图拓扑：<c>chain</c>（默认直线链，见 <see cref="SyntheticGraphs.Chain"/>）或
+    /// <c>junction</c>（四进口十字路口，junction id 为 <see cref="SyntheticJunctionId"/>；用于
+    /// 无头路口/信号灯场景自检）。
+    /// </summary>
+    [Export] public string SyntheticLayout = "chain";
+    /// <summary><c>SyntheticLayout=junction</c> 时使用的物理路口 id（与信号端口 id 相同）。</summary>
+    [Export] public int SyntheticJunctionId = 900;
 
     [Export] public int MaxVehicles = 120;
     [Export] public float TickRate = 30f;
@@ -147,6 +155,21 @@ public partial class TrafficDirector : Node3D {
     public int GraphSampleCount => _laneGraph?.Samples.Length ?? 0;
     public float GraphBuildMs { get; private set; }
     public float WorldBuildMs { get; private set; }
+
+    /// <summary>本次 tick 提交给核心的障碍数（玩家 + 挂车 + 测试障碍 + 事故残骸壳）。</summary>
+    public int LastObstacleCount { get; private set; }
+    /// <summary>本次 tick 由有效事故壳生成、已提交给核心的残骸障碍数（诊断/场景自检用）。</summary>
+    public int IncidentObstacleCount { get; private set; }
+
+    /// <summary>
+    /// 场景自检用：没有 prefab 信号计划的合成图没有 <see cref="TrafficSignalController"/>，测试场景可
+    /// 显式给一个路口持续喂绿灯/红灯。<see cref="SignalOverrideEnabled"/> 为 false 时不生效。
+    /// </summary>
+    public bool SignalOverrideEnabled { get; set; }
+    /// <summary>被覆盖的信号端口/路口 id（合成图默认 <see cref="SyntheticJunctionId"/>）。</summary>
+    public int SignalOverrideJunctionId { get; set; } = -1;
+    /// <summary>覆盖的灯色。</summary>
+    public JunctionSignalState SignalOverrideState { get; set; }
 
     public int VehicleCount => _world?.VehicleCount ?? 0;
     public int ActiveVehicleCount => _world?.ActiveVehicleCount ?? 0;
@@ -340,7 +363,11 @@ public partial class TrafficDirector : Node3D {
     private Random _random = new(20251024);
 
     private TrafficTickInput _input;
-    private readonly ObstacleSnapshot[] _obstacles = new ObstacleSnapshot[4];
+    private ObstacleSnapshot[] _obstacles = new ObstacleSnapshot[8];
+    private readonly JunctionSignal[] _signalOverrideSignals = new JunctionSignal[1];
+    private bool _hasTestObstacle;
+    private ObstacleSnapshot _testObstacle;
+    private readonly List<int> _incidentObstacleIds = new();
     private readonly IncidentRequest[] _incidents = new IncidentRequest[64];
     private readonly TrafficId[] _despawns = new TrafficId[64];
     private readonly RejoinRequest[] _rejoins = new RejoinRequest[16];
@@ -479,8 +506,11 @@ public partial class TrafficDirector : Node3D {
             var buildWatch = Stopwatch.StartNew();
             ITrafficGraphSource source;
             if (UseSyntheticGraph) {
-                source = SyntheticGraphs.Chain(Math.Max(2, SyntheticSegments),
-                    Math.Max(20f, SyntheticSegmentLength), Math.Max(2f, SyntheticSpeedLimit));
+                source = string.Equals(SyntheticLayout, "junction", StringComparison.OrdinalIgnoreCase)
+                    ? SyntheticGraphs.CrossJunction(120f, 14f, 200f, Math.Max(2f, SyntheticSpeedLimit),
+                        SyntheticJunctionId)
+                    : SyntheticGraphs.Chain(Math.Max(2, SyntheticSegments),
+                        Math.Max(20f, SyntheticSegmentLength), Math.Max(2f, SyntheticSpeedLimit));
                 _laneGraph = null;
             } else {
                 GamePaths.MountGameData();
@@ -864,6 +894,13 @@ public partial class TrafficDirector : Node3D {
             _signalController.Update(_simTime);
             _input.Signals = _signalController.SignalsArray;
             _input.SignalCount = _signalController.SignalCount;
+        } else if (SignalOverrideEnabled && SignalOverrideJunctionId >= 0) {
+            _signalOverrideSignals[0] = new JunctionSignal {
+                JunctionId = SignalOverrideJunctionId,
+                State = SignalOverrideState,
+            };
+            _input.Signals = _signalOverrideSignals;
+            _input.SignalCount = 1;
         } else {
             _input.SignalCount = 0;
         }
@@ -987,16 +1024,129 @@ public partial class TrafficDirector : Node3D {
     }
 
     private int FillObstacles() {
-        if (!SpawnPlayerObstacle || _playerBody is not PhysicsBody3D body || !IsInstanceValid(body)) {
+        int count = 0;
+        if (SpawnPlayerObstacle && _playerBody is PhysicsBody3D body && IsInstanceValid(body)) {
+            count = WriteObstacle(body, 0, kind: 0);
+            // An articulated trailer is its own rigid body: one OBB for the tractor alone leaves the trailer
+            // invisible to the core, so AI drives through (or brakes far too late for) the towed unit.
+            if (count > 0) {
+                count += WriteAttachedTrailerObstacles(body, count);
+            }
+        }
+        if (_hasTestObstacle) {
+            EnsureObstacleCapacity(count + 1);
+            _obstacles[count++] = _testObstacle;
+        }
+        // Incident wrecks are real obstacles too: the core removed their frozen lane span at takeover, so
+        // without this snapshot AI would drive through the wreck lying next to them. The shell supplies the
+        // real collision box, pose and velocity; stable order (serial ascending) keeps the tick input
+        // deterministic when several wrecks are present.
+        count += WriteIncidentObstacles(count);
+        LastObstacleCount = count;
+        return count;
+    }
+
+    /// <summary>Grows the reusable obstacle buffer and re-points the tick input at it.</summary>
+    private void EnsureObstacleCapacity(int required) {
+        if (_obstacles.Length >= required) {
+            return;
+        }
+        int size = Math.Max(4, _obstacles.Length);
+        while (size < required) {
+            size *= 2;
+        }
+        Array.Resize(ref _obstacles, size);
+        _input.Obstacles = _obstacles;
+    }
+
+    /// <summary>
+    /// Appends one obstacle per live incident shell. Valid shells only (bridge state readable, generation
+    /// matches the Director's shell handle): recovery manoeuvres, rejected rejoins and RejoinPending keep
+    /// submitting the wrecks exactly where the physics body currently is.
+    /// </summary>
+    private int WriteIncidentObstacles(int index) {
+        IncidentObstacleCount = 0;
+        if (_bridge is null || _cars.Count == 0) {
             return 0;
         }
-        int count = WriteObstacle(body, 0, kind: 0);
-        // An articulated trailer is its own rigid body: one OBB for the tractor alone leaves the trailer
-        // invisible to the core, so AI drives through (or brakes far too late for) the towed unit.
-        if (count < _obstacles.Length) {
-            count += WriteAttachedTrailerObstacles(body, count);
+        _incidentObstacleIds.Clear();
+        foreach (KeyValuePair<int, CarState> pair in _cars) {
+            CarState car = pair.Value;
+            if (!car.Released && car.Incident && car.HasShell) {
+                _incidentObstacleIds.Add(pair.Key);
+            }
         }
-        return count;
+        if (_incidentObstacleIds.Count == 0) {
+            return 0;
+        }
+        _incidentObstacleIds.Sort();
+        int written = 0;
+        for (int i = 0; i < _incidentObstacleIds.Count; i++) {
+            int serial = _incidentObstacleIds[i];
+            if (!_cars.TryGetValue(serial, out CarState? car) || car.Released || !car.Incident || !car.HasShell) {
+                continue;
+            }
+            if (!_bridge.TryGetState(serial, out TrafficShellState state)
+                || state.Generation != car.ShellGeneration) {
+                continue;
+            }
+            EnsureObstacleCapacity(index + written + 1);
+            if (WriteIncidentObstacle(car, state, index + written)) {
+                written++;
+            }
+        }
+        IncidentObstacleCount = written;
+        return written;
+    }
+
+    /// <summary>
+    /// Builds the obstacle from the incident shell's actual transform: collision-box centre transformed by
+    /// the shell basis, horizontal support extents of the rotated box (so a rolled body still occupies its
+    /// real footprint and height), and the shell's linear velocity. The AI shell's local -Z is its nose
+    /// (the model/vehicle convention); when the body points straight up/down the nose is degenerate and a
+    /// stable body axis is used for the horizontal heading.
+    /// </summary>
+    private bool WriteIncidentObstacle(CarState car, in TrafficShellState state, int index) {
+        if (index < 0 || index >= _obstacles.Length) {
+            return false;
+        }
+        TrafficPhysicsBridge.ResolveShellBox(car.Asset, out Vector3 size, out Vector3 boxCenter);
+        Basis basis = QuaternionToBasis(state.Rotation);
+        Vector3 worldCentre = state.Position + basis * boxCenter;
+        Vector3 nose = -basis.Z;
+        Vector3 forward = new(nose.X, 0f, nose.Z);
+        if (forward.LengthSquared() < 1e-4f) {
+            forward = new Vector3(basis.X.X, 0f, basis.X.Z);
+        }
+        if (forward.LengthSquared() < 1e-4f) {
+            forward = new Vector3(basis.Y.X, 0f, basis.Y.Z);
+        }
+        if (forward.LengthSquared() < 1e-4f) {
+            forward = new Vector3(0f, 0f, 1f);
+        }
+        forward = forward.Normalized();
+        Vector3 right = new(-forward.Z, 0f, forward.X);
+        Vector3 half = size * 0.5f;
+
+        // Support function of the rotated OBB along one world axis (exact horizontal/vertical extent).
+        float Support(Vector3 axis) =>
+            Mathf.Abs(axis.Dot(basis.X)) * half.X
+            + Mathf.Abs(axis.Dot(basis.Y)) * half.Y
+            + Mathf.Abs(axis.Dot(basis.Z)) * half.Z;
+        float halfLength = Mathf.Max(0.1f, Support(forward));
+        float halfWidth = Mathf.Max(0.1f, Support(right));
+        float halfHeight = Mathf.Max(0.1f, Support(Vector3.Up));
+
+        ObstacleSnapshot obstacle = ObstacleSnapshot.Create(
+            new Vec3(worldCentre.X, worldCentre.Y, worldCentre.Z),
+            new Vec3(forward.X, forward.Y, forward.Z),
+            halfLength, halfWidth, halfHeight,
+            new Vec3(state.LinearVelocity.X, state.LinearVelocity.Y, state.LinearVelocity.Z));
+        obstacle.Kind = 2;
+        obstacle.ExternalId = car.Id.Id;
+        obstacle.Owner = car.Id;
+        _obstacles[index] = obstacle;
+        return true;
     }
 
     /// <summary>
@@ -1005,7 +1155,11 @@ public partial class TrafficDirector : Node3D {
     /// of emitting a zero-size box (which the projector then cannot intersect).
     /// </summary>
     private int WriteObstacle(PhysicsBody3D body, int index, int kind) {
-        if (index < 0 || index >= _obstacles.Length || !IsInstanceValid(body)) {
+        if (index < 0 || !IsInstanceValid(body)) {
+            return 0;
+        }
+        EnsureObstacleCapacity(index + 1);
+        if (index >= _obstacles.Length) {
             return 0;
         }
         Vector3 position = body.GlobalPosition;
@@ -1871,22 +2025,69 @@ public partial class TrafficDirector : Node3D {
                 }
                 continue;
             }
-            if (!_world.TryGetId(serial, out TrafficId id)) {
+            if (!RegisterSpawnedCar(serial, asset, lane)) {
                 continue;
             }
-            if (!_world.TryGetPose(id, out PoseSnapshot pose)) {
-                continue;
-            }
-            var car = new CarState { Id = id, Asset = asset, Lane = lane };
-            _cars[serial] = car;
-            LaneOccupants[lane] = serial;
-            SpawnedTotal++;
             live++;
-            Vector3 position = new(pose.Position.x, pose.Position.y, pose.Position.z);
-            Vector3 forward = new(pose.Forward.x, pose.Forward.y, pose.Forward.z);
-            Vector3 up = new(pose.Up.x, pose.Up.y, pose.Up.z);
-            _renderPool?.Acquire(serial, asset, new Transform3D(RotationFrom(forward, up), position));
         }
+    }
+
+    /// <summary>
+    /// Adopts a serial already spawned in the core world (Directed car state + lane bookkeeping + render
+    /// visual). Shared by the production spawner and the deterministic scene-test hook
+    /// <see cref="SpawnCarAt"/>.
+    /// </summary>
+    private bool RegisterSpawnedCar(int serial, TrafficModelInfo asset, int lane) {
+        if (_world is null || !_world.TryGetId(serial, out TrafficId id)
+            || !_world.TryGetPose(id, out PoseSnapshot pose)) {
+            return false;
+        }
+        var car = new CarState { Id = id, Asset = asset, Lane = lane };
+        _cars[serial] = car;
+        LaneOccupants[lane] = serial;
+        SpawnedTotal++;
+        Vector3 position = new(pose.Position.x, pose.Position.y, pose.Position.z);
+        Vector3 forward = new(pose.Forward.x, pose.Forward.y, pose.Forward.z);
+        Vector3 up = new(pose.Up.x, pose.Up.y, pose.Up.z);
+        _renderPool?.Acquire(serial, asset, new Transform3D(RotationFrom(forward, up), position));
+        return true;
+    }
+
+    /// <summary>
+    /// 场景自检专用：在指定 lane/s 确定性生成一辆 Director 管理的车（绕过生成带/视距/间距规则）。
+    /// 生产生成永远走 <see cref="TrySpawn"/>；这里只用于红灯队列/卡死回收等需要固定位置的场景测试。
+    /// 返回 serial id，失败为负的 <see cref="TrafficWorld.Spawn"/> 拒绝码。
+    /// </summary>
+    public int SpawnCarAt(int lane, float s, float speed, float length = 0f, float width = 0f,
+        float height = 0f) {
+        if (_world is null || _spawnLanes.Length == 0) {
+            return -1;
+        }
+        TrafficModelInfo asset = PickAsset();
+        var request = SpawnRequest.Create(lane, s, speed);
+        request.Length = length > 0f ? length : Mathf.Max(2.5f, asset.BodySize.Z);
+        request.Width = width > 0f ? width : Mathf.Max(1.2f, asset.BodySize.X);
+        request.Height = height > 0f ? height : Mathf.Max(0.9f, asset.BodySize.Y);
+        request.AllowVisible = true;
+        request.SkipGapCheck = true;
+        int serial = _world.Spawn(request);
+        if (serial < 0) {
+            return serial;
+        }
+        return RegisterSpawnedCar(serial, asset, lane) ? serial : -2;
+    }
+
+    /// <summary>
+    /// 场景自检专用：把一个固定障碍（例如卡死对照用的静止车体）追加到每 tick 的障碍输入。
+    /// 传入 <see cref="ObstacleSnapshot.Create"/> 生成的快照；<see cref="ClearTestObstacle"/> 移除。
+    /// </summary>
+    public void SetTestObstacle(in ObstacleSnapshot obstacle) {
+        _testObstacle = obstacle;
+        _hasTestObstacle = true;
+    }
+
+    public void ClearTestObstacle() {
+        _hasTestObstacle = false;
     }
 
     /// <summary>

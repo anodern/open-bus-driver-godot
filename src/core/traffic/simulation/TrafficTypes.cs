@@ -18,6 +18,13 @@ public readonly struct TrafficId : IEquatable<TrafficId> {
 
     public bool IsValid => Id >= 0;
 
+    /// <summary>
+    /// True for a real spawned entity handle (serial + nonzero generation). The struct's <c>default</c>
+    /// value (0/0) is not a real handle: spawns start at generation 1, so it is used as the "no owner"
+    /// sentinel for obstacle snapshots and occupancy entries.
+    /// </summary>
+    public bool IsOwner => Id >= 0 && Generation > 0;
+
     public static TrafficId None => new(-1, 0);
 
     public bool Equals(TrafficId other) => Id == other.Id && Generation == other.Generation;
@@ -215,6 +222,12 @@ public struct ObstacleSnapshot {
     /// <summary>0 = player, 1 = dynamic incident body, ...</summary>
     public int Kind;
     public int ExternalId;
+    /// <summary>
+    /// Owning traffic entity when the obstacle is an incident wreck (invalid for the player / trailer /
+    /// static test bodies). The core uses it to (a) let a rejoin ignore its own projected wreck and
+    /// (b) retire the projection in the same tick the vehicle returns to <see cref="TrafficEntityState.Active"/>.
+    /// </summary>
+    public TrafficId Owner;
 
     public static ObstacleSnapshot Create(
         Vec3 center,
@@ -234,6 +247,7 @@ public struct ObstacleSnapshot {
             HalfWidth = halfWidth > 0f ? halfWidth : 0.1f,
             HalfHeight = halfHeight > 0f ? halfHeight : 0.1f,
             Velocity = velocity,
+            Owner = TrafficId.None,
         };
     }
 }

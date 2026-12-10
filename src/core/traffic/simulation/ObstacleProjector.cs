@@ -21,6 +21,7 @@ public sealed class ObstacleProjector {
     private float[] _intervalFront = Array.Empty<float>();
     private float[] _intervalTail = Array.Empty<float>();
     private float[] _intervalSpeed = Array.Empty<float>();
+    private TrafficId[] _intervalOwner = Array.Empty<TrafficId>();
     private int _intervalCount;
 
     public int IntervalCount => _intervalCount;
@@ -34,6 +35,9 @@ public sealed class ObstacleProjector {
     /// <summary>Near edge of the interval along the lane (the side traffic approaches).</summary>
     public float IntervalTail(int index) => _intervalTail[index];
 
+    /// <summary>Traffic entity that owns the obstacle projection (invalid for player / trailer / test bodies).</summary>
+    public TrafficId IntervalOwner(int index) => _intervalOwner[index];
+
     public int ObstacleCount { get; private set; }
 
     public int ProjectedObstacleCount { get; private set; }
@@ -46,9 +50,17 @@ public sealed class ObstacleProjector {
         _intervalFront = new float[256];
         _intervalTail = new float[256];
         _intervalSpeed = new float[256];
+        _intervalOwner = new TrafficId[256];
+        Array.Fill(_intervalOwner, TrafficId.None);
     }
 
-    public void Collect(in TrafficTickInput input, float dt) {
+    /// <summary>
+    /// Projects every provided obstacle. When <paramref name="store"/> is supplied, an obstacle owned by a
+    /// traffic entity is only projected while that entity is still <see cref="TrafficEntityState.Incident"/>:
+    /// the same tick a rejected/ accepted rejoin turns the wreck back into an Active vehicle its body span
+    /// takes over the occupancy and the projection must disappear (no double barrier, no ghost wreck).
+    /// </summary>
+    public void Collect(in TrafficTickInput input, float dt, VehicleStore? store = null) {
         _intervalCount = 0;
         ObstacleCount = 0;
         ProjectedObstacleCount = 0;
@@ -59,6 +71,11 @@ public sealed class ObstacleProjector {
         float prediction = Math.Max(0, _settings.ObstaclePredictionTicks) * Math.Max(dt, 0f);
         for (int o = 0; o < count; o++) {
             ref readonly ObstacleSnapshot obstacle = ref input.Obstacles[o];
+            if (store is not null && obstacle.Owner.IsOwner
+                && (!store.TryFind(obstacle.Owner, out int ownerSlot)
+                    || store.State[ownerSlot] != TrafficEntityState.Incident)) {
+                continue;
+            }
             Project(in obstacle, prediction);
             ObstacleCount++;
         }
@@ -158,7 +175,7 @@ public sealed class ObstacleProjector {
             if (float.IsNegativeInfinity(intervalFront) || float.IsPositiveInfinity(intervalTail)) {
                 continue;
             }
-            AddInterval(lane, intervalFront, intervalTail, intervalSpeed);
+            AddInterval(lane, intervalFront, intervalTail, intervalSpeed, obstacle.Owner);
             projectedAny = true;
         }
         if (projectedAny) {
@@ -170,18 +187,20 @@ public sealed class ObstacleProjector {
         return _lanes.TryGetFrame(lane, s, out _, out Vec3 forward) ? forward : new Vec3(0f, 0f, 1f);
     }
 
-    private void AddInterval(int lane, float front, float tail, float speed) {
+    private void AddInterval(int lane, float front, float tail, float speed, TrafficId owner) {
         if (_intervalCount >= _intervalLane.Length) {
             int size = _intervalLane.Length * 2;
             Array.Resize(ref _intervalLane, size);
             Array.Resize(ref _intervalFront, size);
             Array.Resize(ref _intervalTail, size);
             Array.Resize(ref _intervalSpeed, size);
+            Array.Resize(ref _intervalOwner, size);
         }
         _intervalLane[_intervalCount] = lane;
         _intervalFront[_intervalCount] = front;
         _intervalTail[_intervalCount] = tail;
         _intervalSpeed[_intervalCount] = speed;
+        _intervalOwner[_intervalCount] = owner;
         _intervalCount++;
     }
 
@@ -194,7 +213,7 @@ public sealed class ObstacleProjector {
     public void EmitInto(LaneOccupancy occupancy) {
         for (int i = 0; i < _intervalCount; i++) {
             occupancy.EmitInterval(_intervalLane[i], _intervalFront[i], _intervalTail[i], _intervalSpeed[i],
-                OccupancyKind.Obstacle, -1 - i);
+                OccupancyKind.Obstacle, -1 - i, _intervalOwner[i]);
         }
     }
 }

@@ -61,6 +61,13 @@ public sealed class TrafficWorld {
     private readonly List<int> _dirtyLanes = new();
     private readonly List<int> _bucketLanes = new();
     private int _dirtyStampValue = 1;
+
+    // Red-light queue propagation scratch (capacity-sized, zero allocation per tick).
+    private readonly byte[] _queueState;
+    private readonly int[] _queueLeaderSlot;
+    private readonly int[] _queuePath;
+    /// <summary>Follower speed below which a blocked vehicle can inherit the stop-line wait flag.</summary>
+    private const float SignalQueueSlowSpeed = 0.5f;
     private PoseSnapshot[] _publishTarget = Array.Empty<PoseSnapshot>();
     private int _intentTick;
 
@@ -111,6 +118,9 @@ public sealed class TrafficWorld {
         // unpainted (no accepted tail) and is reset back to this sentinel after each commit's dirty pass.
         Array.Fill(_limit, float.PositiveInfinity);
         _dirtyStamp = new int[laneCount];
+        _queueState = new byte[Math.Max(1, settings.MaxVehicles)];
+        _queueLeaderSlot = new int[Math.Max(1, settings.MaxVehicles)];
+        _queuePath = new int[Math.Max(1, settings.MaxVehicles)];
 
 
         _pendingDespawns = new TrafficId[Math.Max(64, Math.Min(settings.MaxVehicles + 64, 8192))];
@@ -205,7 +215,7 @@ public sealed class TrafficWorld {
             if (_occupancy.SpanBlocked(frontLane, tail, frontS, _settings.SafetyTolerance)) {
                 return -3;
             }
-            if (_occupancy.FindLeader(frontLane, frontS, -1, _settings.MaxSuccessorDepth, _settings.LookaheadDistance, out float leaderDist, out _, out _, out _)
+            if (_occupancy.FindLeader(frontLane, frontS, -1, _settings.MaxSuccessorDepth, _settings.LookaheadDistance, out float leaderDist, out _, out _, out _, out _)
                 && leaderDist < _settings.DefaultMinGap) {
                 return -3;
             }
@@ -390,6 +400,10 @@ public sealed class TrafficWorld {
         DecideAll();
         mark = StageEnd(timing, mark, ref _times.Decisions);
         CommitCandidates();
+        // Queue propagation reads the committed lane positions + this tick's leader links. It runs after
+        // the (optionally parallel) decision stage, serially, so worker count and range order can never
+        // change the published flag.
+        UpdateSignalQueue();
         mark = StageEnd(timing, mark, ref _times.Commit);
         RecycleSink();
         mark = StageEnd(timing, mark, ref _times.Recycle);
@@ -465,6 +479,8 @@ public sealed class TrafficWorld {
                 _vehicles.Speed[slot] = 0f;
                 _vehicles.Accel[slot] = 0f;
                 _vehicles.CandValid[slot] = false;
+                _vehicles.WaitingAtSignal[slot] = false;
+                _vehicles.LeaderSerial[slot] = -1;
                 int junction = _vehicles.JunctionHeld[slot];
                 if (junction >= 0) {
                     _vehicles.JunctionHeld[slot] = -1;
@@ -479,6 +495,11 @@ public sealed class TrafficWorld {
         // The core validates the requested pose itself now (finite values / junction-interior lane /
         // overlap or too-small gap with an Active body): a rejected request leaves the entity Incident.
         if (input.Rejoins is not null && input.RejoinCount > 0) {
+            // Rejoin validation runs against the occupancy snapshot of the previous tick, but obstacle
+            // snapshots may have moved since then (a wreck sliding to the target, the player driving onto
+            // it). Project this tick's obstacles once so the validation sees their current poses; the
+            // regular BuildOccupancy below re-collects the same input for the tick's main occupancy.
+            _projector.Collect(in input, _lastStep, _vehicles);
             int rejoinCount = Math.Min(input.RejoinCount, input.Rejoins.Length);
             for (int i = 0; i < rejoinCount; i++) {
                 ref readonly RejoinRequest request = ref input.Rejoins[i];
@@ -549,18 +570,37 @@ public sealed class TrafficWorld {
         float tail = centre - half;
 
         float minGap = PositiveOr(_vehicles.MinGap[slot], _settings.DefaultMinGap);
+        TrafficId self = _vehicles.GetId(slot);
         if (_hasPublished) {
-            if (_occupancy.SpanBlocked(lane, tail, frontS, _settings.SafetyTolerance)) {
+            // Only this vehicle's own wreck projection may be ignored: every other obstacle, active body
+            // and minimum gap still has to clear (the wreck is being placed back onto shared road).
+            if (_occupancy.SpanBlocked(lane, tail, frontS, _settings.SafetyTolerance, self)) {
                 _stats.StaleRequests++;
                 return false;
             }
             if (_occupancy.FindLeader(lane, frontS, -1, _settings.MaxSuccessorDepth,
-                    MathF.Max(minGap, _settings.LookaheadDistance), out float leaderDistance, out _, out _, out _)
+                    MathF.Max(minGap, _settings.LookaheadDistance), out float leaderDistance, out _, out _, out _,
+                    out _, self)
                 && leaderDistance < minGap) {
                 _stats.StaleRequests++;
                 return false;
             }
-            if (_occupancy.FollowerGap(lane, tail) < minGap) {
+            if (_occupancy.FollowerGap(lane, tail, self) < minGap) {
+                _stats.StaleRequests++;
+                return false;
+            }
+        }
+        // Current-tick obstacles: the occupancy above is one tick old, so a body that just slid onto the
+        // target point would otherwise be missed. Skip only the requesting wreck's own projection.
+        for (int i = 0; i < _projector.IntervalCount; i++) {
+            if (_projector.IntervalLane(i) != lane) {
+                continue;
+            }
+            TrafficId owner = _projector.IntervalOwner(i);
+            if (owner.IsOwner && owner.Equals(self)) {
+                continue;
+            }
+            if (frontS + minGap > _projector.IntervalTail(i) && tail - minGap < _projector.IntervalFront(i)) {
                 _stats.StaleRequests++;
                 return false;
             }
@@ -604,6 +644,8 @@ public sealed class TrafficWorld {
         _vehicles.CandBarrierDist[slot] = float.PositiveInfinity;
         _vehicles.CandReason[slot] = (byte)TrafficBlockReason.None;
         _vehicles.CandValid[slot] = true;
+        _vehicles.WaitingAtSignal[slot] = false;
+        _vehicles.LeaderSerial[slot] = -1;
 
         ComputePose(slot, out Vec3 position, out Vec3 forward, out int centreLane, out float centreS);
         _vehicles.CentreLane[slot] = centreLane;
@@ -640,7 +682,7 @@ public sealed class TrafficWorld {
                     _vehicles.PrevLaneHint[slot]);
             }
         }
-        _projector.Collect(input, dt);
+        _projector.Collect(input, dt, _vehicles);
         _projector.CountInto(_occupancy);
         _occupancy.AllocateLanes(_projector.IntervalCount);
         for (int slot = 0; slot < _vehicles.Count; slot++) {
@@ -763,7 +805,10 @@ public sealed class TrafficWorld {
             float vDesired = ComputeDesiredSpeed(slot, lane, intent);
             bool found = _occupancy.FindLeader(lane, s, intent, _settings.MaxSuccessorDepth,
                 _settings.LookaheadDistance, out float leaderDistance, out float leaderSpeed, out OccupancyKind leaderKind,
-                out bool overlapping);
+                out bool overlapping, out int leaderEntryId);
+            // Keep the actual blocker identity: the red-light queue propagation follows this link instead of
+            // guessing from distances or a previous tick's flag.
+            _vehicles.LeaderSerial[slot] = found && leaderKind == OccupancyKind.Vehicle ? leaderEntryId : -1;
 
             float aMax = PositiveOr(_vehicles.MaxAccel[slot], _settings.DefaultMaxAccel);
             float comfort = PositiveOr(_vehicles.ComfortDecel[slot], _settings.DefaultComfortDecel);
@@ -1046,6 +1091,94 @@ public sealed class TrafficWorld {
             _bucketCount[lane] = 0;
         }
         _bucketLanes.Clear();
+    }
+
+    /// <summary>
+    /// Publishes <see cref="PoseSnapshot.Flags"/> <c>WaitingAtSignal</c> for the whole blocked red-light
+    /// queue, not only the car sitting on the stop line. A follower inherits the flag when it is slow
+    /// (&lt; <see cref="SignalQueueSlowSpeed"/>) and its real leader chain (recorded from this tick's
+    /// occupancy, across lane seams) ends at a car whose own candidate reason is <c>StopLine</c>. The
+    /// chain is resolved once per tick with memoisation, so the result is independent of slot order and
+    /// worker count and never reads the previous tick's flag. Non-signal queues (a parked body, a dead
+    /// end, a green junction blocked by a downstream jam) have no stop-line termination and therefore
+    /// keep the regular stuck-recycle behaviour.
+    /// </summary>
+    private void UpdateSignalQueue() {
+        int count = _vehicles.Count;
+        for (int slot = 0; slot < count; slot++) {
+            _queueState[slot] = 0;
+            _queueLeaderSlot[slot] = -1;
+            _vehicles.WaitingAtSignal[slot] = false;
+            if (_vehicles.State[slot] != TrafficEntityState.Active) {
+                continue;
+            }
+            int leaderSerial = _vehicles.LeaderSerial[slot];
+            if (leaderSerial >= 0 && _vehicles.TryFindSerial(leaderSerial, out TrafficId leaderId)
+                && _vehicles.TryFind(leaderId, out int leaderSlot)
+                && leaderSlot >= 0 && leaderSlot < count
+                && _vehicles.State[leaderSlot] == TrafficEntityState.Active) {
+                _queueLeaderSlot[slot] = leaderSlot;
+            }
+        }
+
+        for (int start = 0; start < count; start++) {
+            if (_vehicles.State[start] != TrafficEntityState.Active || _queueState[start] != 0) {
+                continue;
+            }
+            int cur = start;
+            int pathLength = 0;
+            bool waiting = false;
+            while (true) {
+                if ((uint)cur >= (uint)count || _vehicles.State[cur] != TrafficEntityState.Active) {
+                    waiting = false;
+                    break;
+                }
+                byte state = _queueState[cur];
+                if (state == 1) {
+                    // Cycle (should not happen on a forward leader graph): treat as not waiting.
+                    waiting = false;
+                    break;
+                }
+                if (state == 2) {
+                    waiting = true;
+                    break;
+                }
+                if (state == 3) {
+                    waiting = false;
+                    break;
+                }
+                if (_vehicles.CandValid[cur]
+                    && _vehicles.CandReason[cur] == (byte)TrafficBlockReason.StopLine) {
+                    _queueState[cur] = 2;
+                    waiting = true;
+                    break;
+                }
+                if (_vehicles.Speed[cur] >= SignalQueueSlowSpeed) {
+                    _queueState[cur] = 3;
+                    waiting = false;
+                    break;
+                }
+                int next = _queueLeaderSlot[cur];
+                if (next < 0 || next == cur || pathLength >= _queuePath.Length) {
+                    _queueState[cur] = 3;
+                    waiting = false;
+                    break;
+                }
+                _queueState[cur] = 1;
+                _queuePath[pathLength++] = cur;
+                cur = next;
+            }
+            byte final = waiting ? (byte)2 : (byte)3;
+            for (int i = 0; i < pathLength; i++) {
+                _queueState[_queuePath[i]] = final;
+            }
+        }
+
+        for (int slot = 0; slot < count; slot++) {
+            if (_vehicles.State[slot] == TrafficEntityState.Active && _queueState[slot] == 2) {
+                _vehicles.WaitingAtSignal[slot] = true;
+            }
+        }
     }
 
     private void CommitSlot(int slot) {
@@ -1351,8 +1484,9 @@ public sealed class TrafficWorld {
         TrafficPoseFlags flags = _vehicles.Flags[slot];
         if (_vehicles.State[slot] == TrafficEntityState.Incident) {
             flags |= TrafficPoseFlags.CollisionTakeover;
-        } else if (_vehicles.CandReason[slot] == (byte)TrafficBlockReason.StopLine) {
-            // Stopped on a red signal stop line: the Director must not count the wait as stuck.
+        } else if (_vehicles.WaitingAtSignal[slot]) {
+            // Stop-line car and every blocked low-speed follower (propagated by UpdateSignalQueue): the
+            // Director must not count the red phase as a stuck jam for any of them.
             flags |= TrafficPoseFlags.WaitingAtSignal;
         }
         pose = new PoseSnapshot {

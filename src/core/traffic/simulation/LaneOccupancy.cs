@@ -30,6 +30,8 @@ public sealed class LaneOccupancy {
     private OccupancyKind[] _entryKind = Array.Empty<OccupancyKind>();
     private int[] _entryId = Array.Empty<int>();
     private int[] _entryLane = Array.Empty<int>();
+    /// <summary>Owning traffic entity for obstacle entries (invalid for vehicle/player/trailer entries).</summary>
+    private TrafficId[] _entryOwner = Array.Empty<TrafficId>();
 
     // CSR over lanes.
     private int[] _laneStart = Array.Empty<int>();
@@ -50,6 +52,7 @@ public sealed class LaneOccupancy {
     private float[] _tmpSpeed = Array.Empty<float>();
     private OccupancyKind[] _tmpKind = Array.Empty<OccupancyKind>();
     private int[] _tmpId = Array.Empty<int>();
+    private TrafficId[] _tmpOwner = Array.Empty<TrafficId>();
 
 
 
@@ -83,12 +86,14 @@ public sealed class LaneOccupancy {
         Array.Resize(ref _entryKind, size);
         Array.Resize(ref _entryId, size);
         Array.Resize(ref _entryLane, size);
+        Array.Resize(ref _entryOwner, size);
         Array.Resize(ref _sortKeys, size);
         Array.Resize(ref _tmpFront, size);
         Array.Resize(ref _tmpTail, size);
         Array.Resize(ref _tmpSpeed, size);
         Array.Resize(ref _tmpKind, size);
         Array.Resize(ref _tmpId, size);
+        Array.Resize(ref _tmpOwner, size);
     }
 
 
@@ -184,15 +189,17 @@ public sealed class LaneOccupancy {
         }
     }
 
-    public void EmitInterval(int lane, float front, float tail, float speed, OccupancyKind kind, int id) {
+    public void EmitInterval(int lane, float front, float tail, float speed, OccupancyKind kind, int id,
+        TrafficId owner = default) {
         if (front <= tail) {
             return;
         }
-        Emit(lane, front, tail, speed, kind, id);
+        Emit(lane, front, tail, speed, kind, id, owner);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void Emit(int lane, float front, float tail, float speed, OccupancyKind kind, int id) {
+    private void Emit(int lane, float front, float tail, float speed, OccupancyKind kind, int id,
+        TrafficId owner = default) {
         int pos = _laneCursor[lane]++;
         if (pos >= _entryFront.Length) {
             return;
@@ -203,6 +210,7 @@ public sealed class LaneOccupancy {
         _entryKind[pos] = kind;
         _entryId[pos] = id;
         _entryLane[pos] = lane;
+        _entryOwner[pos] = kind == OccupancyKind.Obstacle && owner.IsOwner ? owner : TrafficId.None;
         float entryLength = front - tail;
         if (entryLength > _maxEntryLength) {
             _maxEntryLength = entryLength;
@@ -231,6 +239,7 @@ public sealed class LaneOccupancy {
                 _tmpSpeed[i] = _entrySpeed[src];
                 _tmpKind[i] = _entryKind[src];
                 _tmpId[i] = _entryId[src];
+                _tmpOwner[i] = _entryOwner[src];
             }
             for (int i = 0; i < count; i++) {
                 int dst = start + i;
@@ -239,6 +248,7 @@ public sealed class LaneOccupancy {
                 _entrySpeed[dst] = _tmpSpeed[i];
                 _entryKind[dst] = _tmpKind[i];
                 _entryId[dst] = _tmpId[i];
+                _entryOwner[dst] = _tmpOwner[i];
             }
         }
     }
@@ -261,7 +271,10 @@ public sealed class LaneOccupancy {
     /// Nearest occupant ahead of the front bumper at (lane, s), walking successors (preferred first).
     /// <paramref name="leaderTailDistance"/> is the signed distance from the bumper to the leader tail
     /// (negative when the vehicle already overlaps it). Returns false when nothing blocks before
-    /// <paramref name="maxDistance"/> or the chain ends at a sink.
+    /// <paramref name="maxDistance"/> or the chain ends at a sink. <paramref name="leaderEntryId"/> is the
+    /// entry id of the nearest blocking entry (vehicle serial for a vehicle, negative for an obstacle).
+    /// <paramref name="excludeOwner"/> skips obstacle entries projected from that traffic entity (used by a
+    /// wreck's own rejoin so its projection does not reject the manoeuvre it just completed).
     /// </summary>
     public bool FindLeader(
         int lane,
@@ -272,11 +285,14 @@ public sealed class LaneOccupancy {
         out float leaderTailDistance,
         out float leaderSpeed,
         out OccupancyKind leaderKind,
-        out bool overlapping) {
+        out bool overlapping,
+        out int leaderEntryId,
+        TrafficId excludeOwner = default) {
         leaderTailDistance = float.PositiveInfinity;
         leaderSpeed = 0f;
         leaderKind = OccupancyKind.Vehicle;
         overlapping = false;
+        leaderEntryId = -1;
         float baseDist = 0f;
         int cur = lane;
         float curS = s;
@@ -299,6 +315,7 @@ public sealed class LaneOccupancy {
                 float bestTail = float.PositiveInfinity;
                 float bestSpeed = 0f;
                 OccupancyKind bestKind = OccupancyKind.Vehicle;
+                int bestId = -1;
                 int scanned = 0;
                 int limit = start + count;
                 for (int k = lo; k < limit && scanned < LeaderScanMax; k++, scanned++) {
@@ -309,16 +326,21 @@ public sealed class LaneOccupancy {
                     if (!float.IsPositiveInfinity(bestTail) && _entryFront[k] > bestTail + _maxEntryLength) {
                         break;
                     }
+                    if (IsExcludedOwner(k, excludeOwner)) {
+                        continue;
+                    }
                     if (_entryTail[k] < bestTail) {
                         bestTail = _entryTail[k];
                         bestSpeed = _entrySpeed[k];
                         bestKind = _entryKind[k];
+                        bestId = _entryId[k];
                     }
                 }
                 if (!float.IsPositiveInfinity(bestTail)) {
                     leaderTailDistance = baseDist + (bestTail - curS);
                     leaderSpeed = bestSpeed;
                     leaderKind = bestKind;
+                    leaderEntryId = bestId;
                     overlapping = leaderTailDistance <= 0f;
                     return true;
                 }
@@ -338,19 +360,31 @@ public sealed class LaneOccupancy {
         return false;
     }
 
+    /// <summary>True when the entry at <paramref name="index"/> is an obstacle owned by <paramref name="owner"/>.</summary>
+    private bool IsExcludedOwner(int index, in TrafficId owner) {
+        if (!owner.IsOwner || _entryKind[index] != OccupancyKind.Obstacle) {
+            return false;
+        }
+        TrafficId entryOwner = _entryOwner[index];
+        return entryOwner.IsOwner && entryOwner.Equals(owner);
+    }
+
     /// <summary>
     /// Distance from the front bumper to the nearest occupant tail along the path, capped at
     /// <paramref name="maxDistance"/>. A sink with no occupant returns <paramref name="maxDistance"/>.
     /// </summary>
-    public float FreeDistanceAhead(int lane, float s, int preferred, int maxDepth, float maxDistance) {
-        if (FindLeader(lane, s, preferred, maxDepth, maxDistance, out float dist, out _, out _, out _)) {
+    public float FreeDistanceAhead(int lane, float s, int preferred, int maxDepth, float maxDistance,
+        TrafficId excludeOwner = default) {
+        if (FindLeader(lane, s, preferred, maxDepth, maxDistance, out float dist, out _, out _, out _, out _,
+                excludeOwner)) {
             return dist < 0f ? 0f : dist;
         }
         return maxDistance;
     }
 
     /// <summary>True when any occupant interval touches [tail, front] expanded by <paramref name="padding"/>.</summary>
-    public bool SpanBlocked(int lane, float tail, float front, float padding) {
+    public bool SpanBlocked(int lane, float tail, float front, float padding,
+        TrafficId excludeOwner = default) {
         int start = _laneStart[lane];
         int count = _laneCount[lane];
         if (count == 0) {
@@ -373,6 +407,9 @@ public sealed class LaneOccupancy {
             if (_entryFront[k] > front + padding + _maxEntryLength) {
                 break;
             }
+            if (IsExcludedOwner(k, excludeOwner)) {
+                continue;
+            }
             if (_entryTail[k] < front + padding && _entryFront[k] > probe) {
                 return true;
             }
@@ -381,7 +418,7 @@ public sealed class LaneOccupancy {
     }
 
     /// <summary>Gap from <paramref name="tailS"/> back to the nearest occupant front (inf = none).</summary>
-    public float FollowerGap(int lane, float tailS) {
+    public float FollowerGap(int lane, float tailS, TrafficId excludeOwner = default) {
         int start = _laneStart[lane];
         int count = _laneCount[lane];
         if (count == 0) {
@@ -402,6 +439,9 @@ public sealed class LaneOccupancy {
         for (int k = lo - 1; k >= start && scanned < LeaderScanMax; k--, scanned++) {
             if (_entryFront[k] < tailS - FollowerScanWindow) {
                 break;
+            }
+            if (IsExcludedOwner(k, excludeOwner)) {
+                continue;
             }
             if (_entryFront[k] <= tailS && _entryFront[k] > bestFront) {
                 bestFront = _entryFront[k];
@@ -456,6 +496,21 @@ public sealed class LaneOccupancy {
         }
         tail = bestTail;
         return true;
+    }
+
+    /// <summary>True when the lane's occupancy already contains a body entry for the given vehicle serial.</summary>
+    public bool HasVehicleEntry(int lane, int serialId) {
+        if (lane < 0 || lane >= _lanes.LaneCount) {
+            return false;
+        }
+        int start = _laneStart[lane];
+        int count = _laneCount[lane];
+        for (int k = start; k < start + count; k++) {
+            if (_entryKind[k] == OccupancyKind.Vehicle && _entryId[k] == serialId) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>Per-junction occupancy counts (vehicles + obstacles). <paramref name="counts"/> is zeroed here.</summary>

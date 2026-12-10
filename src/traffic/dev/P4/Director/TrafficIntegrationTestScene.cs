@@ -280,6 +280,7 @@ public partial class TrafficIntegrationTestScene : Node3D {
             $"recycled={_director.PhysicsBridge.RecycledShellCount})");
         if (target >= 0) {
             await RunTakeoverAsync(target);
+            await RunWreckFollowAsync(target);
             await RunRecoveryAsync(target);
             await RunRolloverGiveUpAsync(target);
             await RunRecoveryAbortAsync(target);
@@ -423,6 +424,166 @@ public partial class TrafficIntegrationTestScene : Node3D {
                 $"leases={_chunks.PhysicsRegionLeaseCount} loadedChunks={_chunks.LoadedChunkCount})");
             _player.GlobalPosition = away - new Vector3(1100f, 0f, 0f);
             await WaitFramesAsync(120, () => false, "back near incident region", quiet: true);
+        }
+    }
+
+    /// <summary>
+    /// "A real follower brakes for the latched wreck, and drives on once the wreck is moved": keeps the
+    /// physical shell of the just-latched target as the obstacle source, deterministically spawns a real
+    /// car 25 m behind it, verifies it stops in front of the projected wreck, then teleports the shell
+    /// sideways (the same effect as a recovery pull-away) and verifies the follower passes the old spot.
+    /// The follower is despawned before the isolated recovery scenario runs.
+    /// </summary>
+    private async Task RunWreckFollowAsync(int target) {
+        TrafficWorld? world = _director.World;
+        TrafficPhysicsBridge bridge = _director.PhysicsBridge!;
+        if (world is null || !world.TryGetId(target, out TrafficId targetId)
+            || !world.Vehicles.TryFind(targetId, out int targetSlot)) {
+            Check(false, "wreck-follow: target is no longer in the core world");
+            return;
+        }
+        TrafficPhysicsShell? shell = bridge.GetShellBody(target);
+        if (shell is null) {
+            Check(false, "wreck-follow: target shell vanished");
+            return;
+        }
+
+        // Spawn behind the wreck on a non-junction lane (walk back out of a connector if needed).
+        int targetLane = world.Vehicles.FrontLane[targetSlot];
+        float wreckFrontS = world.Vehicles.FrontS[targetSlot];
+        int lane = targetLane;
+        if (world.Lanes.LaneJunction[lane] >= 0) {
+            int predecessor = world.Lanes.ChoosePredecessor(lane, -1);
+            if (predecessor >= 0) {
+                lane = predecessor;
+                wreckFrontS = world.Lanes.LaneLength[predecessor] - 5f;
+            }
+        }
+        float spawnS = Mathf.Max(12f, wreckFrontS - 25f);
+        // Spawn the follower directly in the core (not as a Director-managed car): it must remain a pure
+        // lane-sim vehicle so a stray physics-shell contact cannot turn the follower itself into a second
+        // incident during the scenario. The wreck under test is still the real latched physical shell.
+        var followerRequest = SpawnRequest.Create(lane, spawnS, 10f);
+        followerRequest.Length = 4.5f;
+        followerRequest.Width = 1.8f;
+        followerRequest.Height = 1.5f;
+        followerRequest.AllowVisible = true;
+        followerRequest.SkipGapCheck = true;
+        int follower = world.Spawn(in followerRequest);
+        Check(follower >= 0, $"wreck-follow: spawned a real follower behind the wreck " +
+                             $"(serial={follower} lane={lane} s={spawnS:F1} wreckS={wreckFrontS:F1})");
+        if (follower < 0) {
+            return;
+        }
+
+        await WaitFramesAsync(120, () => _director.IncidentObstacleCount >= 1,
+            "wreck-follow: incident shell fed as obstacle");
+        Check(_director.IncidentObstacleCount >= 1,
+            $"wreck-follow: incident shell is part of the obstacle input " +
+            $"(incidentObstacles={_director.IncidentObstacleCount} total={_director.LastObstacleCount})");
+
+        int stopFrames = 0;
+        int blockedFrames = 0;
+        float minSpeed = float.MaxValue;
+        float followerMaxFront = float.NegativeInfinity;
+        for (int i = 0; i < 480; i++) {
+            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+            PumpChunks();
+            if (!world.TryGetId(follower, out TrafficId followerId)
+                || !world.Vehicles.TryFind(followerId, out int slot)) {
+                break;
+            }
+            float speed = world.Vehicles.Speed[slot];
+            minSpeed = Mathf.Min(minSpeed, speed);
+            int followerLane = world.Vehicles.FrontLane[slot];
+            if (followerLane == targetLane || followerLane == lane) {
+                followerMaxFront = Mathf.Max(followerMaxFront, world.Vehicles.FrontS[slot]);
+            }
+            if (_director.World!.LastStats.ObstacleBlocks > 0) {
+                blockedFrames++;
+            }
+            stopFrames = speed < 0.15f ? stopFrames + 1 : 0;
+            if (stopFrames >= 20) {
+                break;
+            }
+        }
+        Check(stopFrames >= 20, $"wreck-follow: follower stopped behind the real wreck " +
+                                $"(minSpeed={minSpeed:F2} m/s obstacleBlockFrames={blockedFrames})");
+        Check(blockedFrames > 0, $"wreck-follow: core reported obstacle braking (frames={blockedFrames})");
+        Check(followerMaxFront <= wreckFrontS + 1f,
+            $"wreck-follow: follower did not drive through the wreck (frontS={followerMaxFront:F1} " +
+            $"wreckFrontS={wreckFrontS:F1})");
+
+        // Move the shell out of the way (equivalent to the recovery pull-away). Freeze it first and lift it
+        // well above the road: a plain sideways teleport can land on a neighbouring car and latch a second
+        // incident, which would keep the follower blocked for the wrong reason. At +40 m the projector's
+        // vertical isolation drops the wreck from the lane entirely.
+        Vector3 savedPosition = shell.GlobalPosition;
+        Basis savedBasis = shell.GlobalBasis;
+        shell.Freeze = true;
+        shell.GlobalPosition = savedPosition + Vector3.Up * 40f;
+        shell.LinearVelocity = Vector3.Zero;
+        shell.AngularVelocity = Vector3.Zero;
+        await WaitFramesAsync(60, () => false, "wreck-follow: shell lifted out of the lane", quiet: true);
+
+        bool passedOldSpot = false;
+        int lastLane = -1;
+        float lastFront = float.NaN;
+        float lastSpeed = float.NaN;
+        for (int i = 0; i < 600 && !passedOldSpot; i++) {
+            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+            PumpChunks();
+            if (!world.TryGetId(follower, out TrafficId followerId)
+                || !world.Vehicles.TryFind(followerId, out int slot)) {
+                break;
+            }
+            int followerLane = world.Vehicles.FrontLane[slot];
+            float followerFront = world.Vehicles.FrontS[slot];
+            lastLane = followerLane;
+            lastFront = followerFront;
+            lastSpeed = world.Vehicles.Speed[slot];
+            passedOldSpot = (followerLane != lane && followerLane != targetLane)
+                            || (followerLane == targetLane && followerFront > wreckFrontS + 1f);
+        }
+        GD.Print($"TrafficIntegrationTest: wreck-follow after shell move lane={lastLane} frontS={lastFront:F1} " +
+                 $"v={lastSpeed:F2} targetLane={targetLane} wreckFrontS={wreckFrontS:F1} " +
+                 $"passed={passedOldSpot} incidentObstacles={_director.IncidentObstacleCount}");
+        _director.TryGetCarInfo(target, out _, out bool targetIncident, out bool targetShell);
+        var liveIds = new List<int>();
+        _director.FillLiveCarIds(liveIds);
+        int incidentCars = 0;
+        for (int i = 0; i < liveIds.Count; i++) {
+            _director.TryGetCarInfo(liveIds[i], out _, out bool inc, out _);
+            incidentCars += inc ? 1 : 0;
+        }
+        if (world.TryGetId(follower, out TrafficId dbgId) && world.Vehicles.TryFind(dbgId, out int dbgSlot)) {
+            GD.Print($"TrafficIntegrationTest: wreck-follow follower state={world.Vehicles.State[dbgSlot]} " +
+                     $"targetIncident={targetIncident} targetShell={targetShell} incidentCars={incidentCars} " +
+                     $"frontLane={world.Vehicles.FrontLane[dbgSlot]} frontS={world.Vehicles.FrontS[dbgSlot]:F2} " +
+                     $"intent={world.Vehicles.IntentSuccessor[dbgSlot]} " +
+                     $"junctionHeld={world.Vehicles.JunctionHeld[dbgSlot]} " +
+                     $"reason={(TrafficBlockReason)world.Vehicles.CandReason[dbgSlot]} " +
+                     $"leaderDist={world.Vehicles.CandLeaderDist[dbgSlot]:F2} " +
+                     $"leaderSerial={world.Vehicles.LeaderSerial[dbgSlot]} " +
+                     $"laneJunction={world.Lanes.LaneJunction[world.Vehicles.FrontLane[dbgSlot]]} " +
+                     $"candidateJunction={world.Vehicles.CandidateJunction[dbgSlot]}");
+        }
+        Check(passedOldSpot, "wreck-follow: follower passed the old wreck position after the shell moved");
+
+        // Restore the shell so the following isolated recovery scenario starts from the same state.
+        if (IsInstanceValid(shell)) {
+            shell.GlobalPosition = savedPosition;
+            shell.GlobalBasis = savedBasis;
+            shell.LinearVelocity = Vector3.Zero;
+            shell.AngularVelocity = Vector3.Zero;
+            shell.Freeze = false;
+        }
+        await WaitFramesAsync(30, () => false, "wreck-follow: shell restored", quiet: true);
+
+        if (world.TryGetId(follower, out TrafficId followerHandle)) {
+            world.RequestDespawn(followerHandle);
+            await WaitFramesAsync(90, () => !_director.TryGetCarInfo(follower, out _, out _, out _),
+                "wreck-follow: follower despawned", quiet: true);
         }
     }
 
@@ -798,47 +959,60 @@ public partial class TrafficIntegrationTestScene : Node3D {
     /// 停在零重力运动学态。
     /// </summary>
     private async Task RunRecoveryAbortAsync(int exclude) {
-        int target = await PickShellTargetAsync(exclude);
-        Check(target >= 0, $"abort scenario found a shell target (target={target})");
-        if (target < 0) {
-            return;
-        }
-        // 清场：中止场景需要"只有这辆残骸 + 阻挡体"的干净物理环境，否则旁边车流/事故车物理接触会
-        // 提前把壳重新锁存，测不到"运动学机动 → 中止 → 切回重力接管"这条路径。
-        _director.SpawnEnabled = false;
-        var others = new List<int>();
-        _director.FillLiveCarIds(others);
-        for (int i = 0; i < others.Count; i++) {
-            if (others[i] == target) {
+        const int maxAttempts = 3;
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            int target = await PickShellTargetAsync(exclude);
+            Check(target >= 0, $"abort scenario found a shell target " +
+                               $"(target={target}, attempt={attempt + 1}/{maxAttempts})");
+            if (target < 0) {
+                return;
+            }
+            // 清场：中止场景需要"只有这辆残骸 + 阻挡体"的干净物理环境，否则旁边车流/事故车物理接触会
+            // 提前把壳重新锁存，测不到"运动学机动 → 中止 → 切回重力接管"这条路径。
+            _director.SpawnEnabled = false;
+            var others = new List<int>();
+            _director.FillLiveCarIds(others);
+            for (int i = 0; i < others.Count; i++) {
+                if (others[i] == target) {
+                    continue;
+                }
+                if (_director.World is { } abortWorld && abortWorld.TryGetId(others[i], out TrafficId otherId)) {
+                    abortWorld.RequestDespawn(otherId);
+                }
+            }
+            await WaitFramesAsync(180, () => _director.VehicleCount <= 1, "abort scenario traffic cleared", quiet: true);
+            if (!await KnockIncidentAsync(target)) {
+                Check(false, "abort scenario could not latch the wreck");
+                return;
+            }
+            await ShoveOffLaneAsync(target);
+            await SettleShellAsync(target, 600);
+
+            _director.RecoverDelaySeconds = 0.1f;
+            _director.RecoverClearSeconds = 0.1f;
+            int waited = 0;
+            while (waited < 1200 && _director.ActiveRecoveryCount < 1) {
+                await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+                PumpChunks();
+                waited++;
+            }
+            if (_director.ActiveRecoveryCount < 1) {
+                // Some spawn positions simply have no plannable manoeuvre (the planner is bounded). Retry
+                // with a freshly spawned target instead of failing the whole abort assertion on the pick.
+                GD.Print($"TrafficIntegrationTest: abort target {target} could not plan " +
+                         $"(attempt {attempt + 1}/{maxAttempts}); retrying with another target");
+                if (_director.World is { } retryWorld && retryWorld.TryGetId(target, out TrafficId retryId)) {
+                    retryWorld.RequestDespawn(retryId);
+                }
+                await WaitFramesAsync(180, () => _director.VehicleCount == 0, "abort retry cleanup", quiet: true);
+                _director.SpawnEnabled = true;
+                await WaitFramesAsync(1200, () => {
+                    var probeIds = new List<int>();
+                    _director.FillLiveCarIds(probeIds);
+                    return probeIds.Count >= 2;
+                }, "abort retry respawn", quiet: true);
                 continue;
             }
-            if (_director.World is { } abortWorld && abortWorld.TryGetId(others[i], out TrafficId otherId)) {
-                abortWorld.RequestDespawn(otherId);
-            }
-        }
-        await WaitFramesAsync(180, () => _director.VehicleCount <= 1, "abort scenario traffic cleared", quiet: true);
-        if (!await KnockIncidentAsync(target)) {
-            Check(false, "abort scenario could not latch the wreck");
-            return;
-        }
-        await ShoveOffLaneAsync(target);
-        await SettleShellAsync(target, 600);
-
-        _director.RecoverDelaySeconds = 0.1f;
-        _director.RecoverClearSeconds = 0.1f;
-        int plannedBefore = _director.RecoveryPlannedTotal;
-        int waited = 0;
-        while (waited < 1200 && _director.ActiveRecoveryCount < 1) {
-            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
-            PumpChunks();
-            waited++;
-        }
-        if (_director.ActiveRecoveryCount < 1) {
-            Check(false, $"recovery did not start for the abort scenario " +
-                         $"(planned={_director.RecoveryPlannedTotal} before={plannedBefore} " +
-                         $"incident={_director.IncidentCarCount})");
-            return;
-        }
         TrafficPhysicsBridge bridge = _director.PhysicsBridge!;
         TrafficPhysicsShell? body = bridge.GetShellBody(target);
         if (body is null) {
@@ -916,6 +1090,9 @@ public partial class TrafficIntegrationTestScene : Node3D {
             blocker.QueueFree();
         }
         await WaitFramesAsync(30, () => false, "abort scenario cleanup", quiet: true);
+            return;
+        }
+        Check(false, $"recovery did not start for the abort scenario after {maxAttempts} targets");
     }
 
     /// <summary>

@@ -73,6 +73,17 @@ public sealed class VehicleStore {
     public readonly float[] CandBarrierDist;
     public readonly byte[] CandReason;
     public readonly bool[] CandValid;
+    /// <summary>
+    /// Published red-light queue membership for the last decision/commit tick. It is true for the car on
+    /// the stop line and for every low-speed follower whose leader chain terminates at that car; the
+    /// Director uses it to keep a waiting queue out of the stuck-recycle timer.
+    /// </summary>
+    public readonly bool[] WaitingAtSignal;
+    /// <summary>
+    /// Vehicle serial of the nearest actual blocking leader seen by the last decision (obstacles and
+    /// no-leader are -1). Used to propagate <see cref="WaitingAtSignal"/> down the real queue.
+    /// </summary>
+    public readonly int[] LeaderSerial;
 
     // Junction bookkeeping.
     public readonly int[] JunctionHeld;
@@ -131,6 +142,8 @@ public sealed class VehicleStore {
         CandBarrierDist = new float[capacity];
         CandReason = new byte[capacity];
         CandValid = new bool[capacity];
+        WaitingAtSignal = new bool[capacity];
+        LeaderSerial = new int[capacity];
         JunctionHeld = new int[capacity];
         JunctionRequestTick = new int[capacity];
         CandidateJunction = new int[capacity];
@@ -199,6 +212,8 @@ public sealed class VehicleStore {
         CandBarrierDist[slot] = float.PositiveInfinity;
         CandReason[slot] = (byte)TrafficBlockReason.None;
         CandValid[slot] = true;
+        WaitingAtSignal[slot] = false;
+        LeaderSerial[slot] = -1;
         JunctionHeld[slot] = -1;
         JunctionRequestTick[slot] = -1;
         CandidateJunction[slot] = -1;
@@ -320,6 +335,8 @@ public sealed class VehicleStore {
         CandBarrierDist[to] = CandBarrierDist[from];
         CandReason[to] = CandReason[from];
         CandValid[to] = CandValid[from];
+        WaitingAtSignal[to] = WaitingAtSignal[from];
+        LeaderSerial[to] = LeaderSerial[from];
         JunctionHeld[to] = JunctionHeld[from];
         JunctionRequestTick[to] = JunctionRequestTick[from];
         CandidateJunction[to] = CandidateJunction[from];

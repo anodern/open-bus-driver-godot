@@ -25,6 +25,7 @@ internal static partial class TrafficSimulationTests {
         TestSameGreenOpposingLeftTurnConflict();
         TestPhaseSwitchClearsResidualHolder();
         TestExitCapacityReservation();
+        TestPhaseSwitchWithExitReservation();
         TestJunctionNoStopAb();
         TestExitBlocked();
         TestSuddenObstacle();
@@ -32,6 +33,7 @@ internal static partial class TrafficSimulationTests {
         TestIncidentRejoin();
         TestRejoinValidation();
         TestIncidentGhostOccupancy();
+        TestIncidentWreckObstacleAndRejoin();
         TestJunctionPermitRetention();
         TestJunctionHolderPortCompaction();
         TestJunctionSegmentDistanceDegenerate();
@@ -42,6 +44,7 @@ internal static partial class TrafficSimulationTests {
         TestLaneOccupancyHintsAndWindows();
         TestSpawnChecksEveryPredecessor();
         TestWaitingAtSignalWithLeaderAcrossJunction();
+        TestWaitingAtSignalQueuePropagation();
         TestVehicleStoreSwapMapConsistency();
         TestSpawnSameTickAndStaticStats();
         TestIntentRngDeterministic();
@@ -65,6 +68,17 @@ internal static partial class TrafficSimulationTests {
 
     private static int MaxLaneReached(TrafficWorld world, int serialId) {
         return TrySlotOf(world, serialId, out int slot) ? world.Vehicles.FrontLane[slot] : -1;
+    }
+
+    /// <summary>Incident-wreck obstacle snapshot: same geometry path the Director feeds from a physics shell.</summary>
+    private static ObstacleSnapshot WreckObstacle(TrafficId owner, Vec3 center, Vec3 forward,
+        float halfLength, float halfWidth, float halfHeight, Vec3 velocity) {
+        ObstacleSnapshot obstacle = ObstacleSnapshot.Create(center, forward, halfLength, halfWidth, halfHeight,
+            velocity);
+        obstacle.Kind = 2;
+        obstacle.ExternalId = owner.Id;
+        obstacle.Owner = owner;
+        return obstacle;
     }
 
     // ------------------------------------------------------------------ cross lane
@@ -493,9 +507,12 @@ internal static partial class TrafficSimulationTests {
     }
 
     /// <summary>
-    /// Same-tick exit capacity: two cars of the same movement are granted together only if the exit lane
-    /// offers room for both. The first grant reserves its vehicle length on the exit, so a one-car exit
-    /// cannot receive two permits in one arbitration pass.
+    /// Exit capacity must hold across ticks, not only inside one <c>Arbitrate</c> pass. The fixture's exit
+    /// lane fits exactly one car (a parked body closes it right after the junction mouth), so:
+    /// tick 0 grants the leader, tick 1 and every following tick deny the follower (the leader's exit
+    /// space stays reserved until its body actually reaches the exit). Removing the downstream body then
+    /// lets the follower through. A second fixture drops the holder while it still reserves the exit and
+    /// checks that the reservation is released with it.
     /// </summary>
     private static void TestExitCapacityReservation() {
         Console.WriteLine("[junction-exit-capacity]");
@@ -522,7 +539,176 @@ internal static partial class TrafficSimulationTests {
         bool followerHolds = world.Arbiter.IsHolder(0, followerId);
         Check("exit-capacity-only-first-entered", leaderHolds && !followerHolds,
             $"leaderHolds={leaderHolds} followerHolds={followerHolds} holders={world.Arbiter.HolderCount(0)}");
-        _ = follower;
+
+        // The exact cross-tick regression: the reservation must survive into tick 1.
+        output = Step(world, 1, ref input);
+        Check("exit-capacity-tick1-denied",
+            output.Stats.JunctionGrants == 0 && !world.Arbiter.IsHolder(0, followerId),
+            $"tick1 grants={output.Stats.JunctionGrants} exitDenials={output.Stats.JunctionExitDenials} " +
+            $"followerHolds={world.Arbiter.IsHolder(0, followerId)}");
+
+        // Keep stepping until the leader's front bumper actually reaches the exit lane. The follower must
+        // never receive a permit and must stay on the approach lane (front bumper outside the junction).
+        int ticksToExit = 0;
+        bool followerEverHeld = false;
+        bool followerStayedOutside = true;
+        for (int tick = 2; tick < 500; tick++) {
+            output = Step(world, tick, ref input);
+            followerEverHeld |= world.Arbiter.IsHolder(0, followerId);
+            if (TrySlotOf(world, follower, out int followerSlot)
+                && world.Vehicles.FrontLane[followerSlot] != 0) {
+                followerStayedOutside = false;
+            }
+            if (TrySlotOf(world, leader, out int leaderSlot) && world.Vehicles.FrontLane[leaderSlot] == 2) {
+                ticksToExit = tick;
+                break;
+            }
+        }
+        Check("exit-capacity-waits-until-leader-reaches-exit",
+            ticksToExit > 1 && !followerEverHeld && followerStayedOutside,
+            $"ticksToExit={ticksToExit} followerEverHeld={followerEverHeld} " +
+            $"followerStayedOutside={followerStayedOutside}");
+
+        // The exit is still physically blocked, so the reservation hand-off to occupancy must keep denying
+        // the follower for a while (tail of the leader never clears the parked body).
+        int blockedTicks = 0;
+        for (int tick = ticksToExit + 1; tick < ticksToExit + 150; tick++) {
+            output = Step(world, tick, ref input);
+            if (world.Arbiter.IsHolder(0, followerId)) {
+                blockedTicks = -1;
+                break;
+            }
+        }
+        Check("exit-capacity-blocked-exit-keeps-follower-out", blockedTicks == 0,
+            $"blockedTicks={blockedTicks} followerHolds={world.Arbiter.IsHolder(0, followerId)}");
+
+        // Clear the downstream body: the leader pulls away and the follower must be granted/pass.
+        input.ObstacleCount = 0;
+        bool followerGranted = false;
+        int maxFollowerLane = 0;
+        for (int tick = ticksToExit + 151; tick < ticksToExit + 900; tick++) {
+            output = Step(world, tick, ref input);
+            followerGranted |= world.Arbiter.IsHolder(0, followerId);
+            if (TrySlotOf(world, follower, out int slot)) {
+                maxFollowerLane = Math.Max(maxFollowerLane, world.Vehicles.FrontLane[slot]);
+            }
+            if (followerGranted && maxFollowerLane >= 2) {
+                break;
+            }
+        }
+        Check("exit-capacity-follower-granted-after-clear", followerGranted,
+            $"followerGranted={followerGranted} maxFollowerLane={maxFollowerLane}");
+        Check("exit-capacity-follower-passed-exit", maxFollowerLane >= 2,
+            $"maxFollowerLane={maxFollowerLane} (2 = exit lane)");
+        Check("exit-capacity-no-overlap", world.AuditOverlaps(out _) == 0, "post-run overlap audit");
+
+        // Removing a holder must release its reservation immediately (no stale cross-tick capacity).
+        TrafficWorld releaseWorld = new(SyntheticGraphs.CrossJunction(120f, 14f, 200f), settings);
+        int releaseLeader = SpawnAt(releaseWorld, 0, 100f, 0f);
+        int releaseFollower = SpawnAt(releaseWorld, 0, 88f, 0f);
+        TrafficTickInput releaseInput = TrafficTickInput.Create();
+        releaseInput.Obstacles = obstacles;
+        releaseInput.ObstacleCount = 1;
+        Step(releaseWorld, 0, ref releaseInput);
+        TrafficId releaseFollowerId = HandleOf(releaseWorld, releaseFollower);
+        bool deniedBeforeRelease = !releaseWorld.Arbiter.IsHolder(0, releaseFollowerId);
+        Check("exit-capacity-release-setup-denied", deniedBeforeRelease,
+            $"followerHolds={releaseWorld.Arbiter.IsHolder(0, releaseFollowerId)}");
+        Check("exit-capacity-release-despawn", releaseWorld.RequestDespawn(HandleOf(releaseWorld, releaseLeader)),
+            "leader despawn accepted");
+        releaseInput.ObstacleCount = 0;
+        TrafficTickOutput releaseOutput = Step(releaseWorld, 1, ref releaseInput);
+        // The follower also needs to have entered the request window by this tick; it has (spawned 88 m in
+        // a 120 m lane). It must now be granted: the removed holder no longer reserves the exit.
+        Check("exit-capacity-released-with-holder",
+            releaseWorld.Arbiter.IsHolder(0, releaseFollowerId) || releaseOutput.Stats.JunctionGrants >= 1,
+            $"followerHolds={releaseWorld.Arbiter.IsHolder(0, releaseFollowerId)} " +
+            $"grants={releaseOutput.Stats.JunctionGrants}");
+    }
+
+    /// <summary>
+    /// Phase switch combined with a one-car exit: the same-direction follower is denied while the first
+    /// holder approaches/occupies the exit. After the phase turns red for that approach, the follower
+    /// remains at the entry (no permit) and the crossing movement gets the junction only once the holder
+    /// has physically cleared it.
+    /// </summary>
+    private static void TestPhaseSwitchWithExitReservation() {
+        Console.WriteLine("[junction-phase-switch-exit-reservation]");
+        TrafficSimSettings settings = NewSettings();
+        settings.MaxVehicles = 32;
+        TrafficWorld world = new(SyntheticGraphs.CrossingJunctionWithPorts(120f, 14f, 200f), settings);
+        int southLeader = SpawnAt(world, 0, 80f, 12f);
+        int southFollower = SpawnAt(world, 0, 66f, 12f);
+        int westCar = SpawnAt(world, 3, 80f, 12f);
+        // Close the north exit right after the junction mouth (same fixture as the capacity test).
+        ObstacleSnapshot[] obstacles = {
+            ObstacleSnapshot.Create(new Vec3(0f, 0f, 24.25f), new Vec3(0f, 0f, 1f), 2.25f, 1.25f, 1.5f,
+                Vec3.Zero),
+        };
+        JunctionSignal[] signals = {
+            new() { JunctionId = 0, State = JunctionSignalState.Allow },
+            new() { JunctionId = 1, State = JunctionSignalState.Stop },
+        };
+        TrafficTickInput input = TrafficTickInput.Create();
+        input.Obstacles = obstacles;
+        input.ObstacleCount = 1;
+        input.Signals = signals;
+        input.SignalCount = 2;
+
+        TrafficId leaderId = HandleOf(world, southLeader);
+        TrafficId followerId = HandleOf(world, southFollower);
+        // Run until the leader is inside the junction; the follower must not have entered.
+        bool leaderInside = false;
+        bool followerHeld = false;
+        int maxFollowerLane = 0;
+        for (int tick = 0; tick < 300 && !leaderInside; tick++) {
+            Step(world, tick, ref input);
+            followerHeld |= world.Arbiter.IsHolder(0, followerId);
+            if (TrySlotOf(world, southFollower, out int followerSlot)) {
+                maxFollowerLane = Math.Max(maxFollowerLane, world.Vehicles.FrontLane[followerSlot]);
+            }
+            leaderInside = TrySlotOf(world, southLeader, out int leaderSlot)
+                           && world.Lanes.LaneJunction[world.Vehicles.FrontLane[leaderSlot]] >= 0;
+        }
+        Check("phase-exit-leader-inside", leaderInside, "south leader reached the junction");
+        Check("phase-exit-follower-outside", !followerHeld && maxFollowerLane == 0,
+            $"followerHeld={followerHeld} maxFollowerLane={maxFollowerLane}");
+
+        // Switch phases while the leader is still inside. The west car is green but must wait for clearance.
+        signals[0] = new JunctionSignal { JunctionId = 0, State = JunctionSignalState.Stop };
+        signals[1] = new JunctionSignal { JunctionId = 1, State = JunctionSignalState.Allow };
+        int bothInsideTicks = 0;
+        bool westEnteredBeforeClear = false;
+        bool leaderCleared = false;
+        int westMaxLane = 0;
+        for (int tick = 301; tick < 1200; tick++) {
+            Step(world, tick, ref input);
+            bool leaderInsideNow = TrySlotOf(world, southLeader, out int leaderSlot)
+                                   && world.Lanes.LaneJunction[world.Vehicles.FrontLane[leaderSlot]] >= 0;
+            bool westInside = TrySlotOf(world, westCar, out int westSlot)
+                              && world.Lanes.LaneJunction[world.Vehicles.FrontLane[westSlot]] >= 0;
+            if (leaderInsideNow && westInside) {
+                bothInsideTicks++;
+            }
+            if (westInside && !leaderCleared) {
+                westEnteredBeforeClear = true;
+            }
+            if (!leaderInsideNow) {
+                leaderCleared = true;
+            }
+            westMaxLane = Math.Max(westMaxLane, MaxLaneReached(world, westCar));
+            if (leaderCleared && westMaxLane >= 5) {
+                break;
+            }
+        }
+        Check("phase-exit-never-both-inside", bothInsideTicks == 0 && !westEnteredBeforeClear,
+            $"bothInsideTicks={bothInsideTicks} westEnteredBeforeClear={westEnteredBeforeClear}");
+        Check("phase-exit-follower-still-outside", maxFollowerLane == 0,
+            $"maxFollowerLane={maxFollowerLane}");
+        Check("phase-exit-west-passes-after-clear", westMaxLane >= 5,
+            $"westMaxLane={westMaxLane} (5 = east exit)");
+        Check("phase-exit-leader-cleared", leaderCleared, "south leader left the junction");
+        Check("phase-exit-no-overlap", world.AuditOverlaps(out _) == 0, "post-run overlap audit");
     }
 
     /// <summary>
@@ -952,7 +1138,7 @@ internal static partial class TrafficSimulationTests {
         far.AllocateLanes(1);
         far.EmitInterval(0, 60f, 55f, 0f, OccupancyKind.Vehicle, 11);
         far.EndBuild();
-        bool found = far.FindLeader(0, 0f, -1, 12, 100f, out float tailDistance, out _, out _, out _);
+        bool found = far.FindLeader(0, 0f, -1, 12, 100f, out float tailDistance, out _, out _, out _, out _);
         Check("leader-not-truncated-at-40m", found && MathF.Abs(tailDistance - 55f) < 0.01f,
             $"found={found} tailDistance={tailDistance:F2}");
 
@@ -1295,6 +1481,215 @@ internal static partial class TrafficSimulationTests {
             $"auditViolations={auditViolations} survivor={survivor} " +
             $"incident={StillIncident(auditWorld, auditWreck)} " +
             "(the wreck's frozen 93..103 span overlaps the survivor 95..105)");
+    }
+
+    /// <summary>
+    /// Incident wrecks must be fed to the core as real-time obstacles (the Director used to submit only the
+    /// player/trailer, so the frozen wreck was invisible and followers drove through it). The tests below
+    /// cover the real geometry path: a following car brakes before the projected wreck, a side push clears
+    /// the old position, a wreck's own projection cannot block its rejoin, other wrecks still can, and an
+    /// overpass / in-junction wreck only affects the lane it really occupies.
+    /// </summary>
+    private static void TestIncidentWreckObstacleAndRejoin() {
+        Console.WriteLine("[incident-wreck-obstacle]");
+
+        // Reproduction baseline (the pre-fix Director behaviour): the latched wreck is invisible, so the
+        // same follower drives straight through its position. The plan's field measurement was
+        // s=158.42 m / 16.70 m/s after 6 s; the exact value here depends on the fixed 30 Hz fixture.
+        TrafficWorld noObstacle = new(SyntheticGraphs.Straight(400f), NewSettings());
+        int ghostWreck = SpawnAt(noObstacle, 0, 100f, 0f, 9f);
+        int ghostFollower = SpawnAt(noObstacle, 0, 76f, 10f);
+        TrafficTickInput ghostInput = TrafficTickInput.Create();
+        ghostInput.Incidents = new[] { new IncidentRequest { Id = HandleOf(noObstacle, ghostWreck), ImpactSpeed = 12f } };
+        ghostInput.IncidentCount = 1;
+        for (int tick = 0; tick < 180; tick++) {
+            Step(noObstacle, tick, ref ghostInput);
+        }
+        (_, float ghostSpeed, float ghostFront) = LeadState(noObstacle, ghostFollower);
+        Check("wreck-obstacle-baseline-drives-through", ghostFront > 150f && ghostSpeed > 15f,
+            $"no obstacle: frontS={ghostFront:F2} v={ghostSpeed:F2} after 6 s (reproduces the reported " +
+            "158.42 m / 16.70 m/s drive-through)");
+
+        // (a) Straight lane: wreck at s=100, follower from s=76 at 10 m/s. Without the obstacle the follower
+        // covered 82 m in 6 s and was still at ~16.7 m/s; with the real wreck it must stop ~2 m behind it.
+        TrafficWorld world = new(SyntheticGraphs.Straight(400f), NewSettings());
+        int wreck = SpawnAt(world, 0, 100f, 0f, 9f);
+        int follower = SpawnAt(world, 0, 76f, 10f);
+        TrafficId wreckId = HandleOf(world, wreck);
+        TrafficTickInput input = TrafficTickInput.Create();
+        input.Incidents = new[] { new IncidentRequest { Id = wreckId, ImpactSpeed = 12f } };
+        input.IncidentCount = 1;
+        // Player and a coupled trailer are separate ownerless obstacles; keep them off-lane so they prove
+        // the multi-source array works without changing this assertion.
+        ObstacleSnapshot[] obstacles = {
+            WreckObstacle(wreckId, new Vec3(0f, 0f, 100f), new Vec3(0f, 0f, 1f), 4.5f, 1.25f, 1.5f, Vec3.Zero),
+            ObstacleSnapshot.Create(new Vec3(20f, 0f, 60f), new Vec3(0f, 0f, 1f), 6f, 1.3f, 1.6f, Vec3.Zero),
+            ObstacleSnapshot.Create(new Vec3(24f, 0f, 60f), new Vec3(0f, 0f, 1f), 5f, 1.2f, 1.4f, Vec3.Zero),
+        };
+        input.Obstacles = obstacles;
+        input.ObstacleCount = obstacles.Length;
+        int blockTicks = 0;
+        for (int tick = 0; tick < 180; tick++) {
+            TrafficTickOutput output = Step(world, tick, ref input);
+            if (output.Stats.ObstacleBlocks > 0) {
+                blockTicks++;
+            }
+        }
+        (_, float followerSpeed, float followerFront) = LeadState(world, follower);
+        float gapToWreck = 95.5f - followerFront;
+        Check("wreck-obstacle-follower-stops", followerSpeed < 0.2f,
+            $"v={followerSpeed:F3} frontS={followerFront:F2} (no obstacle: ~158 m / 16.7 m/s after 6 s)");
+        Check("wreck-obstacle-gap-kept", gapToWreck >= 1.5f && gapToWreck <= 3.0f,
+            $"gapToWreck={gapToWreck:F2} m (minGap 2 m)");
+        Check("wreck-obstacle-blocks-reported", blockTicks > 0, $"obstacleBlockTicks={blockTicks}");
+
+        // Side push: the wreck's collision box leaves the lane; the follower drives through the old spot.
+        obstacles[0] = WreckObstacle(wreckId, new Vec3(9f, 0f, 100f), new Vec3(0f, 0f, 1f), 4.5f, 1.25f, 1.5f,
+            new Vec3(6f, 0f, 0f));
+        for (int tick = 180; tick < 480; tick++) {
+            Step(world, tick, ref input);
+        }
+        (_, float releasedSpeed, float releasedFront) = LeadState(world, follower);
+        Check("wreck-obstacle-released-passes-old-spot", releasedFront > 105f && releasedSpeed > 3f,
+            $"frontS={releasedFront:F2} v={releasedSpeed:F2} after the wreck was pushed aside");
+        Check("wreck-obstacle-no-overlap", world.AuditOverlaps(out _) == 0, "post-run overlap audit");
+
+        // (b) The wreck's own projection must not block its own rejoin; after the same tick the active
+        // vehicle span must take over the occupancy (a duplicate spawn on the spot is rejected).
+        TrafficWorld selfWorld = new(SyntheticGraphs.Straight(400f), NewSettings());
+        int selfWreck = SpawnAt(selfWorld, 0, 100f, 0f);
+        TrafficId selfId = HandleOf(selfWorld, selfWreck);
+        ObstacleSnapshot[] selfObstacle = {
+            WreckObstacle(selfId, new Vec3(0f, 0f, 100f), new Vec3(0f, 0f, 1f), 2.25f, 1.25f, 1.5f, Vec3.Zero),
+        };
+        TrafficTickInput selfInput = TrafficTickInput.Create();
+        selfInput.Incidents = new[] { new IncidentRequest { Id = selfId, ImpactSpeed = 8f } };
+        selfInput.IncidentCount = 1;
+        selfInput.Obstacles = selfObstacle;
+        selfInput.ObstacleCount = 1;
+        Step(selfWorld, 0, ref selfInput);
+        selfInput.Incidents = Array.Empty<IncidentRequest>();
+        selfInput.IncidentCount = 0;
+        selfInput.Rejoins = new[] { new RejoinRequest { Id = selfId, LaneId = 0, S = 100f, Speed = 0f } };
+        selfInput.RejoinCount = 1;
+        Step(selfWorld, 1, ref selfInput);
+        bool selfRejoined = !StillIncident(selfWorld, selfWreck)
+                            && TrySlotOf(selfWorld, selfWreck, out int selfSlot)
+                            && selfWorld.Vehicles.State[selfSlot] == TrafficEntityState.Active;
+        Check("rejoin-own-wreck-obstacle-ignored", selfRejoined,
+            $"rejoined={selfRejoined} (the previous occupancy only contained its own projected wreck)");
+        SpawnRequest duplicate = SpawnRequest.Create(0, 100f, 0f);
+        duplicate.AllowVisible = true;
+        int duplicateCode = selfWorld.Spawn(in duplicate);
+        Check("rejoin-active-span-takes-over-occupancy", duplicateCode == -3,
+            $"spawnCode={duplicateCode} (one effective occupancy: the Active vehicle, not wreck+vehicle)");
+
+        // Recycling the rejoined car clears that occupancy again (the spot becomes spawnable).
+        selfWorld.RequestDespawn(selfId);
+        TrafficTickInput afterDespawn = TrafficTickInput.Create();
+        Step(selfWorld, 2, ref afterDespawn);
+        SpawnRequest afterCode = SpawnRequest.Create(0, 100f, 0f);
+        afterCode.AllowVisible = true;
+        int recycledCode = selfWorld.Spawn(in afterCode);
+        Check("rejoin-recycled-occupancy-cleared", recycledCode >= 0,
+            $"spawnCode={recycledCode} after the rejoined car was recycled");
+
+        // (c) Another incident wreck's projection still rejects the rejoin (only the mover's own is ignored).
+        TrafficWorld pairWorld = new(SyntheticGraphs.Straight(400f), NewSettings());
+        int moverWreck = SpawnAt(pairWorld, 0, 60f, 0f);
+        int blockerWreck = SpawnAt(pairWorld, 0, 140f, 0f);
+        TrafficId moverId = HandleOf(pairWorld, moverWreck);
+        TrafficId blockerId = HandleOf(pairWorld, blockerWreck);
+        TrafficTickInput pairInput = TrafficTickInput.Create();
+        pairInput.Incidents = new[] {
+            new IncidentRequest { Id = moverId, ImpactSpeed = 8f },
+            new IncidentRequest { Id = blockerId, ImpactSpeed = 8f },
+        };
+        pairInput.IncidentCount = 2;
+        pairInput.Obstacles = new[] {
+            WreckObstacle(moverId, new Vec3(0f, 0f, 60f), new Vec3(0f, 0f, 1f), 2.25f, 1.25f, 1.5f, Vec3.Zero),
+            WreckObstacle(blockerId, new Vec3(0f, 0f, 140f), new Vec3(0f, 0f, 1f), 2.25f, 1.25f, 1.5f,
+                Vec3.Zero),
+        };
+        pairInput.ObstacleCount = 2;
+        Step(pairWorld, 0, ref pairInput);
+        pairInput.Incidents = Array.Empty<IncidentRequest>();
+        pairInput.IncidentCount = 0;
+        pairInput.Rejoins = new[] { new RejoinRequest { Id = moverId, LaneId = 0, S = 140f, Speed = 0f } };
+        pairInput.RejoinCount = 1;
+        Step(pairWorld, 1, ref pairInput);
+        Check("rejoin-other-wreck-obstacle-rejects", StillIncident(pairWorld, moverWreck),
+            $"mover stayed Incident={StillIncident(pairWorld, moverWreck)} (target occupied by another wreck)");
+        // Moving the target to free road must succeed with both projections still submitted.
+        pairInput.Rejoins = new[] { new RejoinRequest { Id = moverId, LaneId = 0, S = 200f, Speed = 0f } };
+        pairInput.RejoinCount = 1;
+        Step(pairWorld, 2, ref pairInput);
+        Check("rejoin-free-target-accepted", !StillIncident(pairWorld, moverWreck),
+            $"mover rejoined at s=200 (other wreck projection no longer overlaps)");
+
+        // (d) Overpass isolation: the deck wreck must not brake the road underneath.
+        var builder = new SyntheticGraphBuilder();
+        int groundLane = builder.AddStraightLane(new Vec3(0f, 0f, 0f), new Vec3(0f, 0f, 1f), 400f);
+        int deckLane = builder.AddStraightLane(new Vec3(0f, 10f, 0f), new Vec3(0f, 0f, 1f), 400f);
+        TrafficWorld deckWorld = new(builder.Build(), NewSettings());
+        int deckWreck = SpawnAt(deckWorld, deckLane, 100f, 0f, 9f);
+        int deckFollower = SpawnAt(deckWorld, deckLane, 76f, 10f);
+        int groundCar = SpawnAt(deckWorld, groundLane, 76f, 10f);
+        TrafficId deckWreckId = HandleOf(deckWorld, deckWreck);
+        TrafficTickInput deckInput = TrafficTickInput.Create();
+        deckInput.Incidents = new[] { new IncidentRequest { Id = deckWreckId, ImpactSpeed = 8f } };
+        deckInput.IncidentCount = 1;
+        deckInput.Obstacles = new[] {
+            WreckObstacle(deckWreckId, new Vec3(0f, 10f, 100f), new Vec3(0f, 0f, 1f), 4.5f, 1.25f, 1.5f,
+                Vec3.Zero),
+        };
+        deckInput.ObstacleCount = 1;
+        for (int tick = 0; tick < 180; tick++) {
+            Step(deckWorld, tick, ref deckInput);
+        }
+        (_, float deckSpeed, float deckFront) = LeadState(deckWorld, deckFollower);
+        (_, float groundSpeed, float groundFront) = LeadState(deckWorld, groundCar);
+        Check("wreck-overpass-deck-brakes", deckSpeed < 0.2f && deckFront < 96f,
+            $"deck v={deckSpeed:F2} frontS={deckFront:F2}");
+        Check("wreck-overpass-ground-unaffected", groundSpeed > 8f && groundFront > 105f,
+            $"ground v={groundSpeed:F2} frontS={groundFront:F2} (must pass under the deck wreck)");
+
+        // (e) A wreck inside a junction connector blocks every grant until it is removed.
+        TrafficSimSettings junctionSettings = NewSettings();
+        junctionSettings.MaxVehicles = 32;
+        TrafficWorld junctionWorld = new(SyntheticGraphs.CrossJunction(120f, 14f, 200f), junctionSettings);
+        int junctionWreck = SpawnAt(junctionWorld, 1, 7f, 0f, 6f);
+        int approacher = SpawnAt(junctionWorld, 0, 100f, 0f);
+        TrafficId junctionWreckId = HandleOf(junctionWorld, junctionWreck);
+        TrafficTickInput junctionInput = TrafficTickInput.Create();
+        junctionInput.Incidents = new[] { new IncidentRequest { Id = junctionWreckId, ImpactSpeed = 8f } };
+        junctionInput.IncidentCount = 1;
+        junctionInput.Obstacles = new[] {
+            WreckObstacle(junctionWreckId, new Vec3(0f, 0f, 7f), new Vec3(0f, 0f, 1f), 3f, 1.25f, 1.5f,
+                Vec3.Zero),
+        };
+        junctionInput.ObstacleCount = 1;
+        int blockedGrants = 0;
+        int unknownDenials = 0;
+        for (int tick = 0; tick < 180; tick++) {
+            TrafficTickOutput output = Step(junctionWorld, tick, ref junctionInput);
+            blockedGrants += output.Stats.JunctionGrants;
+            unknownDenials += output.Stats.JunctionUnknownOccupantDenials;
+        }
+        (_, float approachSpeed, float approachFront) = LeadState(junctionWorld, approacher);
+        Check("wreck-in-junction-blocks-grant", blockedGrants == 0 && unknownDenials > 0,
+            $"grants={blockedGrants} unknownOccupantDenials={unknownDenials}");
+        Check("wreck-in-junction-holds-approach", approachSpeed < 3f && approachFront <= 120.5f,
+            $"v={approachSpeed:F2} frontS={approachFront:F2} (front bumper stays outside the junction)");
+        junctionInput.ObstacleCount = 0;
+        int grantsAfterClear = 0;
+        for (int tick = 180; tick < 480; tick++) {
+            TrafficTickOutput output = Step(junctionWorld, tick, ref junctionInput);
+            grantsAfterClear += output.Stats.JunctionGrants;
+        }
+        Check("wreck-in-junction-cleared-grants", grantsAfterClear > 0, $"grants={grantsAfterClear}");
+        Check("wreck-in-junction-no-overlap", junctionWorld.AuditOverlaps(out _) == 0,
+            "post-run overlap audit");
     }
 
     /// <summary>
@@ -1649,6 +2044,180 @@ internal static partial class TrafficSimulationTests {
             $"stopLineReasonSeen={waitingFlag} poseWaitingFlag={poseFlag}");
         Check("waiting-signal-stopped-at-line", followerSpeed < 0.3f && followerFront <= 120.5f,
             $"v={followerSpeed:F3} frontS={followerFront:F2}");
+    }
+
+    /// <summary>
+    /// Red-light queue protection: only the first car on the stop line used to carry
+    /// <see cref="TrafficPoseFlags.WaitingAtSignal"/>; every follower reported `Leader`, so the Director
+    /// recycled a perfectly waiting queue after <c>StuckDespawnSeconds</c> (20 s). The core must hand the
+    /// wait down the blocked low-speed queue, across lane seams, for the whole red phase (46 s here), and
+    /// clear it as soon as the light turns green. Non-signal queues (parked body / dead end) must never
+    /// inherit the flag — they stay subject to the regular stuck recycle.
+    /// </summary>
+    private static void TestWaitingAtSignalQueuePropagation() {
+        Console.WriteLine("[waiting-at-signal-queue]");
+        TrafficSimSettings settings = NewSettings();
+        settings.MaxVehicles = 32;
+        settings.AutoRecycleSink = false;
+        TrafficWorld world = new(SignalQueueSeamGraph(out int approachA, out int approachB, out int exitLane),
+            settings);
+        // Five cars: the queue packs from the stop line backwards across the A/B seam (lane B is the last
+        // 30 m before the stop line, so the last body's tail stays on A while its front is already on B).
+        int car1 = SpawnAt(world, approachB, 27f, 0f);
+        int car2 = SpawnAt(world, approachB, 15f, 0f);
+        int car3 = SpawnAt(world, approachA, 60f, 0f);
+        int car4 = SpawnAt(world, approachA, 48f, 0f);
+        int car5 = SpawnAt(world, approachA, 36f, 0f);
+        int[] cars = { car1, car2, car3, car4, car5 };
+        TrafficTickInput input = TrafficTickInput.Create();
+        JunctionSignal[] signals = { new() { JunctionId = 900, State = JunctionSignalState.Stop } };
+        input.Signals = signals;
+        input.SignalCount = 1;
+
+        // 46 s red at 30 Hz. Keep the phase red the whole time; the queue settles within ~10 s.
+        for (int tick = 0; tick < 46 * 30; tick++) {
+            Step(world, tick, ref input);
+        }
+
+        int waiting = 0;
+        int stopped = 0;
+        bool spansSeam = false;
+        string seamDetail = "";
+        for (int i = 0; i < cars.Length; i++) {
+            if (!TrySlotOf(world, cars[i], out int slot)) {
+                continue;
+            }
+            if (world.TryGetPose(HandleOf(world, cars[i]), out PoseSnapshot pose)
+                && (pose.Flags & TrafficPoseFlags.WaitingAtSignal) != 0) {
+                waiting++;
+            }
+            if (world.Vehicles.Speed[slot] < 0.2f) {
+                stopped++;
+            }
+            seamDetail += $" [{i}]lane={world.Vehicles.FrontLane[slot]} s={world.Vehicles.FrontS[slot]:F2} " +
+                          $"len={world.Vehicles.Length[slot]:F2} v={world.Vehicles.Speed[slot]:F2};";
+            if (world.Vehicles.FrontLane[slot] == approachB
+                && world.Vehicles.FrontS[slot] - world.Vehicles.Length[slot] < 0f) {
+                spansSeam = true;
+            }
+        }
+        Check("signal-queue-all-stopped", stopped == cars.Length, $"stopped={stopped}/{cars.Length}");
+        Check("signal-queue-all-waiting", waiting == cars.Length,
+            $"waiting={waiting}/{cars.Length} (only the stop-line leader used to be flagged)");
+        Check("signal-queue-spans-seam", spansSeam,
+            $"a queued body straddled the approach seam and still got the inherited flag;{seamDetail}");
+        int sequentialWaiting = waiting;
+
+        // Green: every car must resume and the inherited flag must be gone.
+        signals[0] = new JunctionSignal { JunctionId = 900, State = JunctionSignalState.Allow };
+        bool[] moved = new bool[cars.Length];
+        bool[] flagCleared = new bool[cars.Length];
+        int[] maxLane = new int[cars.Length];
+        for (int tick = 46 * 30; tick < 46 * 30 + 900; tick++) {
+            Step(world, tick, ref input);
+            for (int i = 0; i < cars.Length; i++) {
+                if (!TrySlotOf(world, cars[i], out int slot)) {
+                    continue;
+                }
+                moved[i] |= world.Vehicles.Speed[slot] > 0.8f;
+                maxLane[i] = Math.Max(maxLane[i], world.Vehicles.FrontLane[slot]);
+                if (world.TryGetPose(HandleOf(world, cars[i]), out PoseSnapshot pose)
+                    && (pose.Flags & TrafficPoseFlags.WaitingAtSignal) == 0) {
+                    flagCleared[i] = true;
+                }
+            }
+        }
+        int resumed = 0;
+        int cleared = 0;
+        for (int i = 0; i < cars.Length; i++) {
+            resumed += moved[i] ? 1 : 0;
+            cleared += flagCleared[i] ? 1 : 0;
+        }
+        Check("signal-queue-green-resumes", resumed == cars.Length, $"resumed={resumed}/{cars.Length}");
+        Check("signal-queue-green-clears-flag", cleared == cars.Length, $"cleared={cleared}/{cars.Length}");
+        Check("signal-queue-green-passes-line", maxLane[0] >= 2 || maxLane[1] >= 2,
+            $"maxLane=[{string.Join(",", maxLane)}] (2 = exit lane)");
+
+        // Worker count must not change the published flag: the propagation runs after the parallel
+        // decision stage and reads only this tick's committed state.
+        TrafficSimSettings parallel = NewSettings();
+        parallel.MaxVehicles = 32;
+        parallel.AutoRecycleSink = false;
+        parallel.Workers = 4;
+        parallel.MinVehiclesForParallel = 0;
+        TrafficWorld parallelWorld = new(SignalQueueSeamGraph(out _, out _, out _), parallel);
+        int[] parallelCars = {
+            SpawnAt(parallelWorld, approachB, 27f, 0f),
+            SpawnAt(parallelWorld, approachB, 15f, 0f),
+            SpawnAt(parallelWorld, approachA, 60f, 0f),
+            SpawnAt(parallelWorld, approachA, 48f, 0f),
+            SpawnAt(parallelWorld, approachA, 36f, 0f),
+        };
+        TrafficTickInput parallelInput = TrafficTickInput.Create();
+        JunctionSignal[] parallelSignals = { new() { JunctionId = 900, State = JunctionSignalState.Stop } };
+        parallelInput.Signals = parallelSignals;
+        parallelInput.SignalCount = 1;
+        for (int tick = 0; tick < 600; tick++) {
+            Step(parallelWorld, tick, ref parallelInput);
+        }
+        int sequentialFlags = sequentialWaiting;
+        int parallelFlags = CountWaitingFlags(parallelWorld, parallelCars);
+        Check("signal-queue-worker-independent", sequentialFlags == parallelFlags && parallelFlags == cars.Length,
+            $"sequential={sequentialFlags} parallel(4)={parallelFlags}");
+
+        // Control 1: a queue blocked by a fixed body has no signal cause -> never WaitingAtSignal.
+        TrafficWorld blocked = new(SyntheticGraphs.Straight(400f), NewSettings());
+        int blockedCar = SpawnAt(blocked, 0, 120f, 0f);
+        ObstacleSnapshot[] parked = {
+            ObstacleSnapshot.Create(new Vec3(0f, 0f, 160f), new Vec3(0f, 0f, 1f), 2.25f, 1.25f, 1.5f,
+                Vec3.Zero),
+        };
+        TrafficTickInput blockedInput = TrafficTickInput.Create();
+        blockedInput.Obstacles = parked;
+        blockedInput.ObstacleCount = 1;
+        for (int tick = 0; tick < 600; tick++) {
+            Step(blocked, tick, ref blockedInput);
+        }
+        Check("signal-queue-blocked-body-not-waiting",
+            CountWaitingFlags(blocked, new[] { blockedCar }) == 0,
+            $"blockedCarFlag={blocked.TryGetPose(HandleOf(blocked, blockedCar), out PoseSnapshot bp) && (bp.Flags & TrafficPoseFlags.WaitingAtSignal) != 0}");
+
+        // Control 2: a real dead end (no signal at all) queues behind the path end and must stay clear.
+        TrafficWorld deadEnd = new(SyntheticGraphs.Chain(2, 100f), settings);
+        int lead = SpawnAt(deadEnd, 1, 80f, 0f);
+        int follow = SpawnAt(deadEnd, 1, 66f, 0f);
+        TrafficTickInput deadInput = TrafficTickInput.Create();
+        for (int tick = 0; tick < 600; tick++) {
+            Step(deadEnd, tick, ref deadInput);
+        }
+        int deadFlags = CountWaitingFlags(deadEnd, new[] { lead, follow });
+        Check("signal-queue-dead-end-not-waiting", deadFlags == 0, $"deadEndFlags={deadFlags}");
+        _ = exitLane;
+    }
+
+    /// <summary>Two-lane approach with a seam before the signalised junction (queue can straddle it).</summary>
+    private static ITrafficGraphSource SignalQueueSeamGraph(out int approachA, out int approachB, out int exitLane) {
+        var builder = new SyntheticGraphBuilder();
+        approachA = builder.AddStraightLane(Vec3.Zero, new Vec3(0f, 0f, 1f), 70f);
+        approachB = builder.AddStraightLane(new Vec3(0f, 0f, 70f), new Vec3(0f, 0f, 1f), 30f);
+        int connector = builder.AddStraightLane(new Vec3(0f, 0f, 100f), new Vec3(0f, 0f, 1f), 14f, 3.5f, 20f,
+            TrafficLaneKind.Connector, 900);
+        exitLane = builder.AddStraightLane(new Vec3(0f, 0f, 114f), new Vec3(0f, 0f, 1f), 200f);
+        builder.AddSuccessor(approachA, approachB);
+        builder.AddSuccessor(approachB, connector);
+        builder.AddSuccessor(connector, exitLane);
+        return builder.Build();
+    }
+
+    private static int CountWaitingFlags(TrafficWorld world, int[] serials) {
+        int count = 0;
+        for (int i = 0; i < serials.Length; i++) {
+            if (world.TryGetId(serials[i], out TrafficId id) && world.TryGetPose(id, out PoseSnapshot pose)
+                && (pose.Flags & TrafficPoseFlags.WaitingAtSignal) != 0) {
+                count++;
+            }
+        }
+        return count;
     }
 
     /// <summary>Stage F commit safety in the two shapes the old implementation got wrong: (a) a candidate crossing a
